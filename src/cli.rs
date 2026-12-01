@@ -1366,10 +1366,11 @@ fn nonunique_from_arg(nonunique: NonUniqueArg) -> NonUnique {
 
 /// Output shows fractional weights when explicitly requested
 /// (`--fractional`/`--fraction`) or when `--nonunique fraction` produced
-/// fractional contributions: kira computes `1/(n*nh)` per feature for the
-/// ambiguous/multimapping split, and the fractional vector must reach the
-/// writers, not only the integer one. Exact equivalence with HTSeq 2.0.5
-/// is UNVERIFIED (no live reference run is possible on this host).
+/// fractional contributions, and the fractional vector must reach the
+/// writers, not only the integer one. Weights (verified against a live
+/// HTSeq 2.0.5 run): HTSeq `--nonunique fraction` gives `1/n` per distinct
+/// feature without dividing by NH; the featureCounts `--fraction` filter
+/// (`filters.fractional`) keeps `1/(n*nh)`.
 fn output_fractional(filters: &Filters, nonunique: NonUnique) -> bool {
     filters.fractional || nonunique == NonUnique::Fraction
 }

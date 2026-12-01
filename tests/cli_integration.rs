@@ -316,21 +316,22 @@ fn count_sam_and_bam_agree() {
 }
 
 /// The reads.sam fixture must be spec-valid SAM: for every record the SEQ
-/// and QUAL lengths match the CIGAR reference span. Real HTSeq-count
-/// 2.0.5 reads 0 records from a SAM whose SEQ/QUAL do not match its CIGAR.
+/// and QUAL lengths match the CIGAR query span (M/I/S/=/X). Real
+/// HTSeq-count 2.0.5 reads 0 records from a SAM whose SEQ/QUAL do not
+/// match its CIGAR.
 #[test]
 fn fixture_reads_sam_is_spec_valid() {
     let sam = fs::read_to_string(fixture("reads.sam")).expect("fixture sam");
     for line in sam.lines().filter(|l| !l.starts_with('@')) {
         let fields: Vec<&str> = line.split('\t').collect();
         assert!(fields.len() >= 11, "fixture SAM line: {line}");
-        let ref_len: usize = parse_cigar(fields[5])
+        let query_len: usize = parse_cigar(fields[5])
             .iter()
-            .filter(|(_, code)| matches!(code, 0 | 2 | 3 | 7 | 8)) // M D N = X
+            .filter(|(_, code)| matches!(code, 0 | 1 | 4 | 7 | 8)) // M I S = X
             .map(|(len, _)| usize::try_from(*len).expect("cigar length"))
             .sum();
-        assert_eq!(fields[9].len(), ref_len, "SEQ vs CIGAR: {line}");
-        assert_eq!(fields[10].len(), ref_len, "QUAL vs CIGAR: {line}");
+        assert_eq!(fields[9].len(), query_len, "SEQ vs CIGAR: {line}");
+        assert_eq!(fields[10].len(), query_len, "QUAL vs CIGAR: {line}");
     }
 }
 
@@ -452,10 +453,10 @@ fn nonunique_fraction_prints_fractional_counts() {
         concat!(
             "@HD\tVN:1.6\n",
             "@SQ\tSN:chr1\tLN:4000\n",
-            "m1\t0\tchr1\t101\t30\t50M\t*\t0\t0\tACGT\tIIII\tNH:i:2\n",
-            "m1\t0\tchr1\t2001\t30\t50M\t*\t0\t0\tACGT\tIIII\tNH:i:2\n",
-            "m2\t0\tchr1\t901\t30\t50M\t*\t0\t0\tACGT\tIIII\tNH:i:2\n",
-            "m2\t0\tchr1\t3001\t30\t50M\t*\t0\t0\tACGT\tIIII\tNH:i:2\n",
+            "m1\t0\tchr1\t101\t30\t50M\t*\t0\t0\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\tNH:i:2\n",
+            "m1\t0\tchr1\t2001\t30\t50M\t*\t0\t0\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\tNH:i:2\n",
+            "m2\t0\tchr1\t901\t30\t50M\t*\t0\t0\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\tNH:i:2\n",
+            "m2\t0\tchr1\t3001\t30\t50M\t*\t0\t0\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\tNH:i:2\n",
         ),
     )
     .expect("write sam");
@@ -562,7 +563,7 @@ fn nonunique_fraction_counts_fractionally_across_multi_feature_overlap() {
             "@SQ\tSN:chr1\tLN:4000\n",
             // No NH tag: a unique alignment covering 200-259, inside the
             // G1/G2 overlap; hand calc 1/len(fs) = 1/2 = 0.5 per gene.
-            "q1\t0\tchr1\t200\t30\t60M\t*\t0\t0\tACGT\tIIII\n",
+            "q1\t0\tchr1\t200\t30\t60M\t*\t0\t0\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n",
         ),
     )
     .expect("write sam");
@@ -769,7 +770,7 @@ fn count_multiple_bams_produce_ordered_columns() {
         concat!(
             "@HD\tVN:1.6\n",
             "@SQ\tSN:chr1\tLN:4000\n",
-            "read6\t0\tchr1\t1001\t30\t50M\t*\t0\t0\tACGT\tIIII\tNH:i:1\n",
+            "read6\t0\tchr1\t1001\t30\t50M\t*\t0\t0\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\tNH:i:1\n",
         ),
     )
     .expect("write sam2");
