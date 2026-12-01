@@ -315,6 +315,25 @@ fn count_sam_and_bam_agree() {
     );
 }
 
+/// The reads.sam fixture must be spec-valid SAM: for every record the SEQ
+/// and QUAL lengths match the CIGAR reference span. Real HTSeq-count
+/// 2.0.5 reads 0 records from a SAM whose SEQ/QUAL do not match its CIGAR.
+#[test]
+fn fixture_reads_sam_is_spec_valid() {
+    let sam = fs::read_to_string(fixture("reads.sam")).expect("fixture sam");
+    for line in sam.lines().filter(|l| !l.starts_with('@')) {
+        let fields: Vec<&str> = line.split('\t').collect();
+        assert!(fields.len() >= 11, "fixture SAM line: {line}");
+        let ref_len: usize = parse_cigar(fields[5])
+            .iter()
+            .filter(|(_, code)| matches!(code, 0 | 2 | 3 | 7 | 8)) // M D N = X
+            .map(|(len, _)| usize::try_from(*len).expect("cigar length"))
+            .sum();
+        assert_eq!(fields[9].len(), ref_len, "SEQ vs CIGAR: {line}");
+        assert_eq!(fields[10].len(), ref_len, "QUAL vs CIGAR: {line}");
+    }
+}
+
 /// Thread counts must not change a single byte of the output.
 #[test]
 fn count_is_deterministic_across_thread_counts() {
