@@ -1,0 +1,565 @@
+//! End-to-end CLI tests against the real binary.
+//!
+//! Text fixtures live in `tests/fixtures/`; the BAM and the corrupt KCI
+//! files are generated at test time from the same fixture reads so SAM and
+//! BAM inputs stay equivalent by construction.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const BIN: &str = env!("CARGO_BIN_EXE_kira-count");
+
+/// Process-unique temporary directory, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("kira-cli-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join(name)
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Runs the real binary; returns (exit code, stdout, stderr).
+fn run_cli(args: &[&str]) -> (i32, String, String) {
+    let output = Command::new(BIN)
+        .args(args)
+        .output()
+        .expect("spawn kira-count");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn assert_success(code: i32, stderr: &str, context: &str) {
+    assert_eq!(code, 0, "{context} failed: {stderr}");
+}
+
+/// One BGZF member wrapping `data`, per the BGZF specification.
+fn bgzf_block(data: &[u8]) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+
+    let mut compressed = Vec::new();
+    {
+        let mut encoder = DeflateEncoder::new(&mut compressed, Compression::fast());
+        encoder.write_all(data).expect("deflate write");
+        encoder.finish().expect("deflate finish");
+    }
+    let total = 18 + compressed.len() + 8;
+    let bsize = (total - 1) as u16;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff]);
+    out.extend_from_slice(&6u16.to_le_bytes());
+    out.extend_from_slice(b"BC");
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&bsize.to_le_bytes());
+    out.extend_from_slice(&compressed);
+    out.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out
+}
+
+/// Canonical 28-byte BGZF EOF marker block.
+const BGZF_EOF: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// BAM 4-bit base packing (first base in the high nibble).
+fn packed_seq(seq: &str) -> Vec<u8> {
+    let nibble = |c: char| -> u8 {
+        match c {
+            'A' => 1,
+            'C' => 2,
+            'G' => 4,
+            'T' => 8,
+            _ => 15,
+        }
+    };
+    let mut chars = seq.chars();
+    let mut out = Vec::with_capacity(seq.len().div_ceil(2));
+    while let Some(first) = chars.next() {
+        let second = chars.next();
+        out.push(nibble(first) << 4 | second.map_or(0, nibble));
+    }
+    out
+}
+
+fn cigar_op_code(op: char) -> u8 {
+    match op {
+        'M' => 0,
+        'I' => 1,
+        'D' => 2,
+        'N' => 3,
+        'S' => 4,
+        'H' => 5,
+        'P' => 6,
+        '=' => 7,
+        'X' => 8,
+        other => panic!("unsupported CIGAR op {other}"),
+    }
+}
+
+/// Parses a simple `50M2N10M`-style CIGAR into `(length, bam_code)` ops.
+fn parse_cigar(text: &str) -> Vec<(u32, u8)> {
+    let mut ops = Vec::new();
+    let mut number = String::new();
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            number.push(c);
+            continue;
+        }
+        let len: u32 = number.parse().expect("cigar op length");
+        number.clear();
+        ops.push((len, cigar_op_code(c)));
+    }
+    ops
+}
+
+/// Encodes one SAM alignment line as a raw BAM record block. Handles
+/// exactly what the fixtures contain: `NH:i:...` aux tags only.
+fn bam_record_from_sam_line(line: &str, refs: &[(String, u32)]) -> Vec<u8> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    assert!(fields.len() >= 11, "fixture SAM line: {line}");
+    let qname = fields[0];
+    let flag: u16 = fields[1].parse().expect("flag");
+    let ref_id: i32 = if fields[2] == "*" {
+        -1
+    } else {
+        refs.iter()
+            .position(|(name, _)| name == fields[2])
+            .expect("fixture reference") as i32
+    };
+    let pos: i32 = if fields[3] == "*" {
+        -1
+    } else {
+        fields[3].parse::<i32>().expect("pos") - 1
+    };
+    let mapq: u8 = fields[4].parse().expect("mapq");
+    let cigar = if fields[5] == "*" {
+        Vec::new()
+    } else {
+        parse_cigar(fields[5])
+    };
+    let mate_ref_id: i32 = if fields[6] == "=" {
+        ref_id
+    } else if fields[6] == "*" {
+        -1
+    } else {
+        refs.iter()
+            .position(|(name, _)| name == fields[6])
+            .expect("fixture mate reference") as i32
+    };
+    let mate_pos: i32 = if fields[7] == "*" || fields[7] == "0" {
+        -1
+    } else {
+        fields[7].parse::<i32>().expect("mate pos") - 1
+    };
+    let tlen: i32 = fields[8].parse().expect("tlen");
+    let seq = fields[9];
+    let qual = fields[10];
+
+    let mut body = Vec::new();
+    body.extend_from_slice(&ref_id.to_le_bytes());
+    body.extend_from_slice(&pos.to_le_bytes());
+    body.push(qname.len() as u8 + 1);
+    body.push(mapq);
+    body.extend_from_slice(&0u16.to_le_bytes()); // bin
+    body.extend_from_slice(&(cigar.len() as u16).to_le_bytes());
+    body.extend_from_slice(&flag.to_le_bytes());
+    body.extend_from_slice(&(seq.len() as i32).to_le_bytes());
+    body.extend_from_slice(&mate_ref_id.to_le_bytes());
+    body.extend_from_slice(&mate_pos.to_le_bytes());
+    body.extend_from_slice(&tlen.to_le_bytes());
+    body.extend_from_slice(qname.as_bytes());
+    body.push(0);
+    for (len, code) in &cigar {
+        body.extend_from_slice(&((len << 4) | u32::from(*code)).to_le_bytes());
+    }
+    body.extend_from_slice(&packed_seq(seq));
+    for base in qual.bytes() {
+        body.push(base - b'!');
+    }
+    for aux in &fields[11..] {
+        let mut parts = aux.splitn(3, ':');
+        let (Some(tag), Some(ty), Some(value)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if tag == "NH" && ty == "i" {
+            body.extend_from_slice(b"NH");
+            body.push(b'i');
+            let nh: i32 = value.parse().expect("nh");
+            body.extend_from_slice(&nh.to_le_bytes());
+        }
+    }
+    let mut block = (body.len() as u32).to_le_bytes().to_vec();
+    block.extend_from_slice(&body);
+    block
+}
+
+/// Encodes SAM text (same reads as the fixture) as BGZF-compressed BAM.
+fn sam_to_bam(sam: &str) -> Vec<u8> {
+    let mut header_text = String::new();
+    let mut refs: Vec<(String, u32)> = Vec::new();
+    let mut records = Vec::new();
+    for line in sam.lines() {
+        if line.starts_with('@') {
+            header_text.push_str(line);
+            header_text.push('\n');
+            if let Some(rest) = line.strip_prefix("@SQ") {
+                let mut name = None;
+                let mut length = 0u32;
+                for field in rest.split('\t') {
+                    if let Some(value) = field.strip_prefix("SN:") {
+                        name = Some(value.to_string());
+                    }
+                    if let Some(value) = field.strip_prefix("LN:") {
+                        length = value.parse().expect("LN");
+                    }
+                }
+                if let Some(name) = name {
+                    refs.push((name, length));
+                }
+            }
+            continue;
+        }
+        records.push(bam_record_from_sam_line(line, &refs));
+    }
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"BAM\x01");
+    payload.extend_from_slice(&(header_text.len() as u32).to_le_bytes());
+    payload.extend_from_slice(header_text.as_bytes());
+    payload.extend_from_slice(&(refs.len() as u32).to_le_bytes());
+    for (name, length) in &refs {
+        payload.extend_from_slice(&((name.len() + 1) as u32).to_le_bytes());
+        payload.extend_from_slice(name.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&length.to_le_bytes());
+    }
+    for record in &records {
+        payload.extend_from_slice(record);
+    }
+    let mut out = bgzf_block(&payload);
+    out.extend_from_slice(&BGZF_EOF);
+    out
+}
+
+fn count_args(bam: &str, annotation: &str, output: &Path) -> Vec<String> {
+    vec![
+        "count".to_string(),
+        "--bam".to_string(),
+        bam.to_string(),
+        "--annotation".to_string(),
+        annotation.to_string(),
+        "--output".to_string(),
+        path_text(output),
+    ]
+}
+
+fn run_count_cli(bam: &str, annotation: &str, output: &Path) -> (i32, String, String) {
+    let args: Vec<String> = count_args(bam, annotation, output);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_cli(&args)
+}
+
+/// SAM and the equivalent BAM must produce byte-identical counts.
+#[test]
+fn count_sam_and_bam_agree() {
+    let tmp = TempDir::new("sam-bam");
+    let sam = fixture("reads.sam");
+    let bam = tmp.path().join("reads.bam");
+    let sam_text = fs::read_to_string(&sam).expect("fixture sam");
+    fs::write(&bam, sam_to_bam(&sam_text)).expect("write bam");
+
+    let out_sam = tmp.path().join("sam.tsv");
+    let out_bam = tmp.path().join("bam.tsv");
+    let gtf = path_text(&fixture("genes.gtf"));
+    let (code, _, stderr) = run_count_cli(&path_text(&sam), &gtf, &out_sam);
+    assert_success(code, &stderr, "count on sam");
+    let args: Vec<String> = count_args(&path_text(&bam), &gtf, &out_bam);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, _, stderr) = run_cli(&args);
+    assert_success(code, &stderr, "count on bam");
+
+    assert_eq!(
+        fs::read_to_string(&out_sam).expect("sam output"),
+        fs::read_to_string(&out_bam).expect("bam output"),
+    );
+}
+
+/// Thread counts must not change a single byte of the output.
+#[test]
+fn count_is_deterministic_across_thread_counts() {
+    let tmp = TempDir::new("threads");
+    let sam = path_text(&fixture("reads.sam"));
+    let gtf = path_text(&fixture("genes.gtf"));
+    let mut outputs = Vec::new();
+    for threads in ["1", "2", "4", "8"] {
+        let out = tmp.path().join(format!("out-{threads}.tsv"));
+        let (code, _, stderr) = run_cli(&[
+            "count",
+            "--threads",
+            threads,
+            "--bam",
+            &sam,
+            "--annotation",
+            &gtf,
+            "--output",
+            &path_text(&out),
+        ]);
+        assert_success(code, &stderr, "count with threads");
+        outputs.push(fs::read(&out).expect("output bytes"));
+    }
+    for output in outputs.iter().skip(1) {
+        assert_eq!(&outputs[0], output, "outputs differ across thread counts");
+    }
+}
+
+/// `htseq` stdout must be exactly the feature counts plus the five
+/// special counters in fixed order, with or without --verbose.
+#[test]
+fn htseq_stdout_is_clean_and_ordered() {
+    let sam = path_text(&fixture("reads.sam"));
+    let gtf = path_text(&fixture("genes.gtf"));
+    let expected = concat!(
+        "G1\t3\n",
+        "G2\t0\n",
+        "__no_feature\t2\n",
+        "__ambiguous\t0\n",
+        "__too_low_aQual\t0\n",
+        "__not_aligned\t0\n",
+        "__alignment_not_unique\t0\n",
+    );
+    let (code, stdout, stderr) = run_cli(&["htseq", &sam, &gtf]);
+    assert_success(code, &stderr, "htseq");
+    assert_eq!(stdout, expected);
+    // --verbose must only add stderr diagnostics.
+    let (code, stdout_verbose, _) = run_cli(&["--verbose", "htseq", &sam, &gtf]);
+    assert_success(code, "", "htseq --verbose");
+    assert_eq!(stdout_verbose, expected);
+}
+
+/// `featurecounts` writes the count table and the `.summary` file.
+#[test]
+fn featurecounts_writes_table_and_summary() {
+    let tmp = TempDir::new("featurecounts");
+    let sam = path_text(&fixture("reads.sam"));
+    let gtf = path_text(&fixture("genes.gtf"));
+    let counts = tmp.path().join("counts.txt");
+    let (code, _, stderr) =
+        run_cli(&["featurecounts", "-a", &gtf, "-o", &path_text(&counts), &sam]);
+    assert_success(code, &stderr, "featurecounts");
+
+    let table = fs::read_to_string(&counts).expect("counts.txt");
+    assert!(table.starts_with("# Program:"), "{table}");
+    let header = table
+        .lines()
+        .find(|line| line.starts_with("Geneid\t"))
+        .expect("header line");
+    assert!(header.contains(&format!("Length\t{sam}")), "{header}");
+    assert!(table.contains("G1\tchr1\t101\t700\t+\t400\t3"), "{table}");
+    assert!(table.contains("G2\tchr1\t901\t1100\t-\t200\t1"), "{table}");
+
+    let summary = fs::read_to_string(tmp.path().join("counts.txt.summary")).expect("summary");
+    let mut lines = summary.lines();
+    assert_eq!(
+        lines.next(),
+        Some(format!("Status\t{sam}").as_str()),
+        "{summary}"
+    );
+    assert_eq!(lines.next(), Some("Assigned\t4"));
+    for label in [
+        "Unassigned_Ambiguity",
+        "Unassigned_MultiMapping",
+        "Unassigned_NoFeatures",
+        "Unassigned_Unmapped",
+        "Unassigned_MappingQuality",
+        "Unassigned_FragmentLength",
+        "Unassigned_Duplicate",
+        "Unassigned_Secondary",
+        "Unassigned_NonSplit",
+    ] {
+        assert!(lines.any(|line| line.starts_with(label)), "missing {label}");
+    }
+}
+
+/// index -> inspect -> count --index must equal count --annotation.
+#[test]
+fn index_then_inspect_then_count_matches_annotation() {
+    let tmp = TempDir::new("index");
+    let gtf = path_text(&fixture("genes.gtf"));
+    let kci = tmp.path().join("genes.kci");
+    let (code, _, stderr) = run_cli(&["index", "--annotation", &gtf, "--output", &path_text(&kci)]);
+    assert_success(code, &stderr, "index");
+    let (code, inspected, _) = run_cli(&["inspect", "--index", &path_text(&kci)]);
+    assert_success(code, "", "inspect");
+    assert!(!inspected.is_empty(), "inspect output must not be empty");
+
+    let sam = path_text(&fixture("reads.sam"));
+    let out_index = tmp.path().join("via-index.tsv");
+    let out_annotation = tmp.path().join("via-annotation.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&kci),
+        "--output",
+        &path_text(&out_index),
+    ]);
+    assert_success(code, &stderr, "count --index");
+    let (code, _, stderr) = run_count_cli(&sam, &gtf, &out_annotation);
+    assert_success(code, &stderr, "count --annotation");
+    assert_eq!(
+        fs::read(&out_index).expect("index output"),
+        fs::read(&out_annotation).expect("annotation output"),
+    );
+}
+
+/// Corrupt inputs fail with nonzero exit and without panicking.
+#[test]
+fn validate_fails_nonzero_without_panic() {
+    let tmp = TempDir::new("validate");
+    // Corrupt KCI: correct magic but zeroed header and payload.
+    let corrupt_kci = tmp.path().join("corrupt.kci");
+    let mut bytes = vec![b'K', b'C', b'I', 0];
+    bytes.resize(96, 0);
+    fs::write(&corrupt_kci, &bytes).expect("write corrupt kci");
+    let (code, _, stderr) = run_cli(&["validate", "--index", &path_text(&corrupt_kci)]);
+    assert_ne!(code, 0, "corrupt KCI must fail validation");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+
+    // Corrupt annotation.
+    let corrupt_gtf = tmp.path().join("corrupt.gtf");
+    fs::write(&corrupt_gtf, "not\tan\tannotation\n").expect("write corrupt gtf");
+    let (code, _, stderr) = run_cli(&["validate", "--annotation", &path_text(&corrupt_gtf)]);
+    assert_ne!(code, 0, "corrupt annotation must fail validation");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+
+    // Corrupt alignment: text garbage is neither SAM nor BGZF BAM.
+    let corrupt_bam = tmp.path().join("corrupt.bam");
+    fs::write(&corrupt_bam, "this is not an alignment file\n").expect("write corrupt bam");
+    let (code, _, stderr) = run_cli(&["validate", "--bam", &path_text(&corrupt_bam)]);
+    assert_ne!(code, 0, "corrupt alignment must fail validation");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+/// `run --count` with more than one family fails explicitly (deferred).
+#[test]
+fn run_multi_family_fails_explicitly() {
+    let tmp = TempDir::new("run");
+    let sam = path_text(&fixture("reads.sam"));
+    let gtf = path_text(&fixture("genes.gtf"));
+
+    // Single family (default exon) succeeds and publishes all three files.
+    let out_dir = tmp.path().join("ok");
+    let (code, _, stderr) = run_cli(&[
+        "run",
+        "--bam",
+        &sam,
+        "--annotation",
+        &gtf,
+        "--out-dir",
+        &path_text(&out_dir),
+    ]);
+    assert_success(code, &stderr, "run");
+    for name in ["counts.tsv", "summary.json", "pipeline_step.json"] {
+        assert!(out_dir.join(name).exists(), "{name} must exist");
+    }
+    let counts = fs::read_to_string(out_dir.join("counts.tsv")).expect("counts");
+    assert!(counts.contains("G1\t3"), "{counts}");
+    assert!(counts.contains("G2\t1"), "{counts}");
+    let summary = fs::read_to_string(out_dir.join("summary.json")).expect("summary");
+    assert!(summary.contains("\"assigned\":4"), "{summary}");
+
+    // More than one family is an explicit failure, never silently ignored.
+    let deferred_dir = tmp.path().join("deferred");
+    let (code, _, stderr) = run_cli(&[
+        "run",
+        "--bam",
+        &sam,
+        "--annotation",
+        &gtf,
+        "--out-dir",
+        &path_text(&deferred_dir),
+        "--count",
+        "gene,exon",
+    ]);
+    assert_ne!(code, 0, "multi-family run must fail");
+    assert!(stderr.contains("deferred"), "{stderr}");
+}
+
+/// The benchmark runs on synthetic data and reports throughput with the
+/// SYNTHETIC label.
+#[test]
+fn benchmark_reports_synthetic_throughput() {
+    let (code, stdout, stderr) = run_cli(&["benchmark", "--records", "2000"]);
+    assert_success(code, &stderr, "benchmark");
+    assert!(stdout.contains("records/sec"), "{stdout}");
+    assert!(stdout.contains("SYNTHETIC"), "{stdout}");
+}
+
+/// Multiple --bam inputs produce one column each in the given order.
+#[test]
+fn count_multiple_bams_produce_ordered_columns() {
+    let tmp = TempDir::new("multi-bam");
+    let sam1 = path_text(&fixture("reads.sam"));
+    let sam2 = tmp.path().join("reads2.sam");
+    fs::write(
+        &sam2,
+        concat!(
+            "@HD\tVN:1.6\n",
+            "@SQ\tSN:chr1\tLN:4000\n",
+            "read6\t0\tchr1\t1001\t30\t50M\t*\t0\t0\tACGT\tIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write sam2");
+    let gtf = path_text(&fixture("genes.gtf"));
+    let out = tmp.path().join("multi.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam1,
+        "--bam",
+        &path_text(&sam2),
+        "--annotation",
+        &gtf,
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "count with two bams");
+    let table = fs::read_to_string(&out).expect("multi output");
+    let lines: Vec<&str> = table.lines().collect();
+    let expected_header = format!("feature\t{sam1}\t{}", path_text(&sam2));
+    assert_eq!(lines.first(), Some(&expected_header.as_str()), "{table}");
+    assert_eq!(lines.get(1), Some(&"G1\t3\t0"), "{table}");
+    assert_eq!(lines.get(2), Some(&"G2\t1\t1"), "{table}");
+}

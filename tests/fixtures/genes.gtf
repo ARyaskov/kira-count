@@ -1,0 +1,5 @@
+#!genome-build kira-count test fixture
+#!two genes: G1 (+) with two exons, G2 (-) with one exon
+chr1	fixture	exon	101	300	.	+	.	gene_id "G1"; transcript_id "T1";
+chr1	fixture	exon	501	700	.	+	.	gene_id "G1"; transcript_id "T1";
+chr1	fixture	exon	901	1100	.	-	.	gene_id "G2"; transcript_id "T2";

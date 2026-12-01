@@ -1,0 +1,984 @@
+//! Fragment grouping by QNAME, correctness-first and bounded in memory.
+//!
+//! Invariants maintained here:
+//! * No alignment record is ever silently discarded; `record_counts()`
+//!   reports (records read, records placed into emitted fragments) and the
+//!   two are equal after a full drain.
+//! * Two records are never assumed to be one fragment merely because they
+//!   are adjacent — grouping is by equal QNAME only.
+//! * TLEN is never substituted for mate alignment blocks; every record
+//!   keeps its own CIGAR-derived blocks into counting.
+//! * Orphan records, cross-chromosome pairs and unmapped mates are grouped
+//!   by QNAME exactly like any other record.
+//!
+//! External-memory mechanism (chosen design): for [`InputOrder::Pos`] and
+//! [`InputOrder::Unsorted`] the input is first partitioned by
+//! `fnv1a(QNAME) % 64` into temporary files of length-prefixed encoded
+//! records (one write pass), then each partition is loaded one at a time
+//! into an in-memory `HashMap<QNAME, Vec<AlignmentRecord>>` and groups are
+//! emitted in sorted-QNAME order (a second pass over the temporary
+//! intermediates — reported via `notes()`). This keeps memory bounded by
+//! the largest partition; records of one QNAME always land in the same
+//! partition. The alternative (bounded HashMap with spill-to-temp and a
+//! later merge pass) was rejected because merging spilled groups needs the
+//! same partitioning step anyway.
+//!
+//! shortcut: `InputOrder::Name` streams one fragment at a time and assumes
+//! a name-sorted input; a QNAME that reappears after other QNAMEs is
+//! emitted as a second fragment. Use `InputOrder::Unsorted` (or `Pos`)
+//! whenever the input order is unknown.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::alignment::{AlignmentRecord, Reader};
+use crate::cigar::{Cigar, CigarOp};
+use crate::counting::Fragment;
+use crate::error::{Error, Result};
+
+/// Number of external hash partitions.
+const PARTITIONS: usize = 64;
+
+/// Sanity cap on a single encoded record payload (a corrupt length field
+/// must not trigger a huge allocation).
+const MAX_RECORD_BYTES: u32 = 1 << 26;
+
+/// Assumed sort order of the alignment input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputOrder {
+    /// Records of one QNAME are consecutive (name-sorted BAM/SAM).
+    #[default]
+    Name,
+    /// Coordinate-sorted input; mates may be far apart.
+    Pos,
+    /// Unknown order.
+    Unsorted,
+}
+
+impl InputOrder {
+    /// Parses an input-order name (`name`, `pos`, `unsorted`),
+    /// case-insensitive.
+    pub fn from_name(name: &str) -> Result<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "name" => Ok(Self::Name),
+            "pos" => Ok(Self::Pos),
+            "unsorted" => Ok(Self::Unsorted),
+            other => Err(Error::Config(format!(
+                "unknown input order `{other}`: expected name, pos or unsorted"
+            ))),
+        }
+    }
+}
+
+/// Process-unique tag so concurrent sources never share temp file names.
+static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(0);
+
+/// FNV-1a over bytes; stable across runs and platforms.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Encodes one record as a length-prefixed frame appended to `out`
+/// (`u32` payload length, then the payload). All integers are
+/// little-endian.
+///
+/// Bounds are checked at decode time; encoding fails only for strings
+/// longer than `u32::MAX`.
+pub fn encode_record(record: &AlignmentRecord, out: &mut Vec<u8>) -> Result<()> {
+    let mut payload = Vec::new();
+    push_string(&mut payload, &record.qname)?;
+    payload.extend_from_slice(&record.flag.to_le_bytes());
+    push_opt_u32(&mut payload, record.ref_id);
+    push_opt_u64(&mut payload, record.pos);
+    push_opt_u8(&mut payload, record.mapq);
+    match &record.cigar {
+        None => payload.push(0),
+        Some(cigar) => {
+            payload.push(1);
+            let len = u32::try_from(cigar.0.len())
+                .map_err(|_| Error::Format("CIGAR op count exceeds u32".to_string()))?;
+            payload.extend_from_slice(&len.to_le_bytes());
+            for (op, op_len) in &cigar.0 {
+                let word = (*op_len << 4) | u32::from(bam_code(*op));
+                payload.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+    push_opt_u32(&mut payload, record.mate_ref_id);
+    push_opt_u64(&mut payload, record.mate_pos);
+    payload.extend_from_slice(&record.tlen.to_le_bytes());
+    push_opt_u32(&mut payload, record.nh);
+    push_opt_string(&mut payload, &record.cb)?;
+    push_opt_string(&mut payload, &record.ub)?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| Error::Format("encoded record exceeds u32 bytes".to_string()))?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&payload);
+    Ok(())
+}
+
+/// Bounds-checked cursor over one encoded record payload.
+struct DecodeCursor<'a> {
+    data: &'a [u8],
+    off: usize,
+}
+
+impl<'a> DecodeCursor<'a> {
+    /// Takes `n` bytes, advancing the cursor.
+    fn take(&mut self, n: usize, what: &'static str) -> Result<&'a [u8]> {
+        let end = self
+            .off
+            .checked_add(n)
+            .ok_or_else(|| Error::Corrupt(format!("encoded record overflows at {what}")))?;
+        let slice = self
+            .data
+            .get(self.off..end)
+            .ok_or_else(|| Error::Corrupt(format!("encoded record truncated at {what}")))?;
+        self.off = end;
+        Ok(slice)
+    }
+
+    fn u16(&mut self, what: &'static str) -> Result<u16> {
+        let bytes = self.take(2, what)?;
+        Ok(u16::from_le_bytes(
+            bytes.try_into().expect("take guarantees 2 bytes"),
+        ))
+    }
+
+    fn u32(&mut self, what: &'static str) -> Result<u32> {
+        let bytes = self.take(4, what)?;
+        Ok(u32::from_le_bytes(
+            bytes.try_into().expect("take guarantees 4 bytes"),
+        ))
+    }
+
+    fn u64(&mut self, what: &'static str) -> Result<u64> {
+        let bytes = self.take(8, what)?;
+        Ok(u64::from_le_bytes(
+            bytes.try_into().expect("take guarantees 8 bytes"),
+        ))
+    }
+
+    fn byte(&mut self, what: &'static str) -> Result<u8> {
+        Ok(self.take(1, what)?[0])
+    }
+
+    fn opt_u32(&mut self, what: &'static str) -> Result<Option<u32>> {
+        match self.byte(what)? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u32(what)?)),
+            b => Err(Error::Corrupt(format!(
+                "invalid presence byte {b} at {what}"
+            ))),
+        }
+    }
+
+    fn opt_u64(&mut self, what: &'static str) -> Result<Option<u64>> {
+        match self.byte(what)? {
+            0 => Ok(None),
+            1 => Ok(Some(self.u64(what)?)),
+            b => Err(Error::Corrupt(format!(
+                "invalid presence byte {b} at {what}"
+            ))),
+        }
+    }
+
+    fn string(&mut self, what: &'static str) -> Result<String> {
+        let len = self.u32(what)? as usize;
+        Ok(String::from_utf8_lossy(self.take(len, what)?).into_owned())
+    }
+
+    fn opt_string(&mut self, what: &'static str) -> Result<Option<String>> {
+        match self.byte(what)? {
+            0 => Ok(None),
+            1 => Ok(Some(self.string(what)?)),
+            b => Err(Error::Corrupt(format!(
+                "invalid presence byte {b} at {what}"
+            ))),
+        }
+    }
+}
+
+/// Decodes one record payload (without the length prefix). Every field
+/// read is bounds-checked; corrupt data yields [`Error::Corrupt`], never a
+/// panic.
+pub fn decode_record(payload: &[u8]) -> Result<AlignmentRecord> {
+    let mut cursor = DecodeCursor {
+        data: payload,
+        off: 0,
+    };
+    let qname = cursor.string("qname")?;
+    let flag = cursor.u16("flag")?;
+    let ref_id = cursor.opt_u32("ref_id")?;
+    let pos = cursor.opt_u64("pos")?;
+    let mapq = match cursor.byte("mapq")? {
+        0 | 255 => None,
+        value => Some(value),
+    };
+    let cigar = match cursor.byte("cigar presence")? {
+        0 => None,
+        1 => {
+            let n = cursor.u32("cigar op count")? as usize;
+            if n > 1 << 16 {
+                return Err(Error::Corrupt(format!("implausible CIGAR op count {n}")));
+            }
+            let mut ops = Vec::with_capacity(n);
+            for _ in 0..n {
+                let word = cursor.u32("cigar op")?;
+                let (len, code) = (word >> 4, (word & 0xF) as u8);
+                let op = CigarOp::from_bam_code(code)
+                    .ok_or_else(|| Error::Corrupt(format!("invalid CIGAR op code {code}")))?;
+                ops.push((op, len));
+            }
+            Some(Cigar(ops))
+        }
+        b => return Err(Error::Corrupt(format!("invalid cigar presence byte {b}"))),
+    };
+    let mate_ref_id = cursor.opt_u32("mate_ref_id")?;
+    let mate_pos = cursor.opt_u64("mate_pos")?;
+    let tlen = i32::from_le_bytes(cursor.take(4, "tlen")?.try_into().expect("4 bytes"));
+    let nh = cursor.opt_u32("nh")?;
+    let cb = cursor.opt_string("cb")?;
+    let ub = cursor.opt_string("ub")?;
+    if cursor.off != payload.len() {
+        return Err(Error::Corrupt(format!(
+            "encoded record has {} trailing bytes",
+            payload.len() - cursor.off
+        )));
+    }
+    Ok(AlignmentRecord {
+        qname,
+        flag,
+        ref_id,
+        pos,
+        mapq,
+        cigar,
+        mate_ref_id,
+        mate_pos,
+        tlen,
+        nh,
+        cb,
+        ub,
+    })
+}
+
+/// BAM operation code for a CIGAR operation.
+fn bam_code(op: CigarOp) -> u8 {
+    match op {
+        CigarOp::M => 0,
+        CigarOp::I => 1,
+        CigarOp::D => 2,
+        CigarOp::N => 3,
+        CigarOp::S => 4,
+        CigarOp::H => 5,
+        CigarOp::P => 6,
+        CigarOp::Eq => 7,
+        CigarOp::X => 8,
+    }
+}
+
+fn push_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_opt_u32(out: &mut Vec<u8>, value: Option<u32>) {
+    match value {
+        None => out.push(0),
+        Some(value) => {
+            out.push(1);
+            push_u32(out, value);
+        }
+    }
+}
+
+fn push_opt_u64(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        None => out.push(0),
+        Some(value) => {
+            out.push(1);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+fn push_opt_u8(out: &mut Vec<u8>, value: Option<u8>) {
+    out.push(value.unwrap_or(0));
+}
+
+fn push_string(out: &mut Vec<u8>, text: &str) -> Result<()> {
+    let len = u32::try_from(text.len())
+        .map_err(|_| Error::Format("string field exceeds u32 bytes".to_string()))?;
+    push_u32(out, len);
+    out.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+fn push_opt_string(out: &mut Vec<u8>, value: &Option<String>) -> Result<()> {
+    match value {
+        None => out.push(0),
+        Some(text) => {
+            out.push(1);
+            push_string(out, text)?;
+        }
+    }
+    Ok(())
+}
+
+/// Temporary partition files, removed on drop (RAII cleanup).
+#[derive(Debug)]
+struct TempSpill {
+    paths: Vec<PathBuf>,
+    /// Directory created by this source (removed on drop when set).
+    created_dir: Option<PathBuf>,
+}
+
+impl Drop for TempSpill {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            let _ = fs::remove_file(path);
+        }
+        if let Some(dir) = &self.created_dir {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Fragment source over one alignment reader.
+///
+/// For [`InputOrder::Name`] records stream through with one fragment
+/// buffered. For [`InputOrder::Pos`] and [`InputOrder::Unsorted`] the
+/// constructor performs the partition write pass and every
+/// `next_fragment()` call reads temporary partitions back (the required
+/// extra pass, reported in `notes()`).
+#[derive(Debug)]
+pub struct FragmentSource {
+    order: InputOrder,
+    max_buffer: usize,
+    reader: Reader,
+    scratch: Vec<u8>,
+    notes: Vec<String>,
+    /// Streaming group for name-ordered input.
+    current: Option<Fragment>,
+    spill: Option<TempSpill>,
+    partition_index: usize,
+    groups: VecDeque<Fragment>,
+    records_in: u64,
+    records_emitted: u64,
+}
+
+/// Builds a fragment source. For `Pos`/`Unsorted` this runs the full
+/// partition pass over the reader immediately; an over-limit partition is
+/// an error, never a silent truncation.
+pub fn fragment_source(
+    reader: Reader,
+    order: InputOrder,
+    max_buffer: usize,
+    tmp_dir: Option<PathBuf>,
+) -> Result<FragmentSource> {
+    let mut source = FragmentSource {
+        order,
+        max_buffer,
+        reader,
+        scratch: Vec::new(),
+        notes: Vec::new(),
+        current: None,
+        spill: None,
+        partition_index: 0,
+        groups: VecDeque::new(),
+        records_in: 0,
+        records_emitted: 0,
+    };
+    match order {
+        InputOrder::Name => {}
+        InputOrder::Pos | InputOrder::Unsorted => {
+            if max_buffer == 0 {
+                return Err(Error::Config(
+                    "max_buffer must be greater than zero for pos/unsorted input".to_string(),
+                ));
+            }
+            source.partition_input(tmp_dir)?;
+        }
+    }
+    Ok(source)
+}
+
+impl FragmentSource {
+    /// Name-ordered streaming grouping: consecutive records with equal
+    /// QNAME form one fragment; the fragment is emitted when the QNAME
+    /// changes or the input ends.
+    fn next_name_fragment(&mut self) -> Result<Option<Fragment>> {
+        loop {
+            let record = match self.reader.next_record(&mut self.scratch)? {
+                Some(record) => record,
+                None => {
+                    let last = self.current.take();
+                    if let Some(frag) = &last {
+                        self.records_emitted += frag.records.len() as u64;
+                    }
+                    return Ok(last);
+                }
+            };
+            self.records_in += 1;
+            let same = self
+                .current
+                .as_ref()
+                .is_some_and(|frag| frag.qname == record.qname);
+            if same {
+                self.current
+                    .as_mut()
+                    .expect("checked same qname")
+                    .records
+                    .push(record);
+            } else {
+                let next = Fragment {
+                    qname: record.qname.clone(),
+                    records: vec![record],
+                };
+                if let Some(previous) = self.current.replace(next) {
+                    self.records_emitted += previous.records.len() as u64;
+                    return Ok(Some(previous));
+                }
+            }
+        }
+    }
+
+    /// Partition-backed grouping: drain decoded groups, loading the next
+    /// partition file when the current one is exhausted.
+    fn next_partition_fragment(&mut self) -> Result<Option<Fragment>> {
+        loop {
+            if let Some(frag) = self.groups.pop_front() {
+                return Ok(Some(frag));
+            }
+            let path = match &self.spill {
+                Some(spill) if self.partition_index < spill.paths.len() => {
+                    spill.paths[self.partition_index].clone()
+                }
+                _ => return Ok(None),
+            };
+            self.partition_index += 1;
+            self.load_partition(&path)?;
+        }
+    }
+
+    /// Loads one partition file, groups its records by QNAME and queues
+    /// the groups in sorted-QNAME order (deterministic for a given record
+    /// multiset, independent of input order).
+    fn load_partition(&mut self, path: &Path) -> Result<()> {
+        let mut file = std::io::BufReader::new(File::open(path)?);
+        let mut map: HashMap<String, Vec<AlignmentRecord>> = HashMap::new();
+        let mut len_buf = [0u8; 4];
+        let mut payload: Vec<u8> = Vec::new();
+        loop {
+            let first = file.read(&mut len_buf)?;
+            if first == 0 {
+                break; // clean end of partition
+            }
+            file.read_exact(&mut len_buf[first..])
+                .map_err(|_| Error::Corrupt("partition record length truncated".to_string()))?;
+            let len = u32::from_le_bytes(len_buf);
+            if len > MAX_RECORD_BYTES {
+                return Err(Error::Corrupt(format!(
+                    "partition record length {len} exceeds the {MAX_RECORD_BYTES}-byte sanity cap"
+                )));
+            }
+            payload.clear();
+            payload.resize(len as usize, 0);
+            file.read_exact(&mut payload)
+                .map_err(|_| Error::Corrupt("partition record payload truncated".to_string()))?;
+            let record = decode_record(&payload)?;
+            self.records_emitted += 1;
+            map.entry(record.qname.clone()).or_default().push(record);
+        }
+        let mut names: Vec<String> = map.keys().cloned().collect();
+        names.sort();
+        for name in names {
+            let mut records = map.remove(&name).expect("key from this map");
+            records.sort_by(|a, b| {
+                (a.ref_id, a.pos, a.flag, a.mapq, a.tlen, a.nh)
+                    .cmp(&(b.ref_id, b.pos, b.flag, b.mapq, b.tlen, b.nh))
+            });
+            self.groups.push_back(Fragment {
+                qname: name,
+                records,
+            });
+        }
+        Ok(())
+    }
+
+    /// First pass for `Pos`/`Unsorted`: partitions all records by QNAME
+    /// hash into temporary files, bounding each partition at `max_buffer`.
+    fn partition_input(&mut self, tmp_dir: Option<PathBuf>) -> Result<()> {
+        let tag = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let mut spill = TempSpill {
+            paths: Vec::new(),
+            created_dir: None,
+        };
+        let dir = match tmp_dir {
+            Some(dir) => {
+                fs::create_dir_all(&dir)?;
+                dir
+            }
+            None => {
+                let dir = std::env::temp_dir().join(format!("kira-pairing-{pid}-{tag}"));
+                fs::create_dir_all(&dir)?;
+                spill.created_dir = Some(dir.clone());
+                dir
+            }
+        };
+
+        let mut writers: Vec<Option<BufWriter<File>>> = (0..PARTITIONS).map(|_| None).collect();
+        let mut partition_paths: Vec<Option<PathBuf>> = (0..PARTITIONS).map(|_| None).collect();
+        let mut partition_bytes = vec![0u64; PARTITIONS];
+        let mut frame = Vec::new();
+
+        while let Some(record) = self.reader.next_record(&mut self.scratch)? {
+            self.records_in += 1;
+            let partition = (fnv1a(record.qname.as_bytes()) as usize) % PARTITIONS;
+            frame.clear();
+            encode_record(&record, &mut frame)?;
+            let frame_len = frame.len() as u64;
+            if partition_bytes[partition] + frame_len > self.max_buffer as u64 {
+                return Err(Error::Config(format!(
+                    "partition {partition} for QNAME `{}` would exceed max_buffer ({} bytes) \
+                     while collating pos/unsorted input; increase --memory-limit or point \
+                     --tmp-dir at a filesystem with more space",
+                    record.qname, self.max_buffer
+                )));
+            }
+            let writer_slot = &mut writers[partition];
+            if writer_slot.is_none() {
+                let path = dir.join(format!("kira-part-{pid}-{tag}-{partition}.bin"));
+                partition_paths[partition].replace(path.clone());
+                writer_slot.replace(BufWriter::new(File::create(&path)?));
+            }
+            let writer = writer_slot.as_mut().expect("partition writer just created");
+            writer.write_all(&frame)?;
+            partition_bytes[partition] += frame_len;
+        }
+        for writer in writers.iter_mut().flatten() {
+            writer.flush()?;
+        }
+        // All writers are dropped here, closing the files before the
+        // read-back pass re-opens them.
+        drop(writers);
+        // Partition-index order: fragment emission must not depend on
+        // which partition happened to receive a record first.
+        spill.paths = partition_paths.into_iter().flatten().collect();
+        let used = spill.paths.len();
+        self.spill = Some(spill);
+        self.notes.push(format!(
+            "input order {order:?}: grouped QNAMEs via external hash partitioning into {used} \
+             temporary file(s); a second pass over the temporary intermediates is performed \
+             (extra pass); each partition is bounded at {} bytes",
+            self.max_buffer,
+            order = self.order,
+        ));
+        Ok(())
+    }
+
+    /// Returns the next fragment, or `None` when the input is exhausted.
+    pub fn next_fragment(&mut self) -> Result<Option<Fragment>> {
+        match self.order {
+            InputOrder::Name => self.next_name_fragment(),
+            InputOrder::Pos | InputOrder::Unsorted => self.next_partition_fragment(),
+        }
+    }
+
+    /// Non-fatal diagnostics about the grouping strategy (e.g. the
+    /// required extra pass over temporary intermediates).
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// `(records read from input, records placed into emitted fragments)`.
+    /// A full drain always makes these equal; anything else is a bug.
+    pub fn record_counts(&self) -> (u64, u64) {
+        (self.records_in, self.records_emitted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::alignment::{ReaderKind, SamFlags};
+    use std::io::Cursor;
+
+    /// SAM alignment line; `pos`/`mate_pos` are 1-based SAM values.
+    #[allow(clippy::too_many_arguments)] // test fixture mirrors the SAM field layout
+    fn line(
+        qname: &str,
+        flag: u16,
+        chr: &str,
+        pos: u64,
+        cigar: &str,
+        mate_chr: &str,
+        mate_pos: u64,
+        tlen: i32,
+    ) -> String {
+        format!(
+            "{qname}\t{flag}\t{chr}\t{pos}\t30\t{cigar}\t{mate_chr}\t{mate_pos}\t{tlen}\tACGT\tIIII\n"
+        )
+    }
+
+    fn reader(lines: &[String]) -> Reader {
+        let mut text =
+            String::from("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100000\n@SQ\tSN:chr2\tLN:100000\n");
+        for line in lines {
+            text.push_str(line);
+        }
+        Reader::from_stream(ReaderKind::Sam, Box::new(Cursor::new(text.into_bytes())))
+            .expect("reader")
+    }
+
+    fn drain(source: &mut FragmentSource) -> Vec<Fragment> {
+        let mut fragments = Vec::new();
+        while let Some(frag) = source.next_fragment().expect("fragment") {
+            fragments.push(frag);
+        }
+        let (read, emitted) = source.record_counts();
+        assert_eq!(read, emitted, "no record may be silently discarded");
+        fragments
+    }
+
+    #[test]
+    fn input_order_from_name() {
+        assert!(matches!(
+            InputOrder::from_name("name"),
+            Ok(InputOrder::Name)
+        ));
+        assert!(matches!(InputOrder::from_name("POS"), Ok(InputOrder::Pos)));
+        assert!(matches!(
+            InputOrder::from_name("unsorted"),
+            Ok(InputOrder::Unsorted)
+        ));
+        assert!(InputOrder::from_name("coordinate").is_err());
+    }
+
+    #[test]
+    fn name_order_groups_multi_alignment_qname() {
+        let lines = [
+            line("r1", 0, "chr1", 101, "4M", "=", 301, 200),
+            line("r1", 256, "chr1", 121, "4M", "=", 301, 200),
+            line("r1", 2048, "chr1", 141, "4M", "=", 301, 200),
+            line("r2", 0, "chr1", 501, "4M", "*", 0, 0),
+        ];
+        let mut source =
+            fragment_source(reader(&lines), InputOrder::Name, 1 << 20, None).expect("source");
+        let fragments = drain(&mut source);
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(fragments[0].qname, "r1");
+        assert_eq!(fragments[0].records.len(), 3);
+        assert!(SamFlags(fragments[0].records[1].flag).secondary());
+        assert!(SamFlags(fragments[0].records[2].flag).supplementary());
+        assert_eq!(fragments[1].qname, "r2");
+        assert_eq!(fragments[1].records.len(), 1);
+    }
+
+    #[test]
+    fn pos_order_groups_distant_mates() {
+        let mut lines = vec![line("r1", 0x1 | 0x40, "chr1", 101, "4M", "=", 901, 800)];
+        for i in 0..12 {
+            lines.push(line(
+                &format!("other{i}"),
+                0,
+                "chr1",
+                201 + i * 10,
+                "4M",
+                "*",
+                0,
+                0,
+            ));
+        }
+        lines.push(line("r1", 0x1 | 0x80, "chr1", 901, "4M", "=", 101, -800));
+        let mut source =
+            fragment_source(reader(&lines), InputOrder::Pos, 1 << 20, None).expect("source");
+        assert!(
+            !source.notes().is_empty(),
+            "the extra pass over temporary intermediates must be reported"
+        );
+        let fragments = drain(&mut source);
+        // 12 orphans plus the reunited r1 pair.
+        assert_eq!(fragments.len(), 13);
+        let pair = fragments
+            .iter()
+            .find(|frag| frag.qname == "r1")
+            .expect("r1 fragment");
+        assert_eq!(pair.records.len(), 2);
+    }
+
+    #[test]
+    fn orphan_single_record_fragment() {
+        let lines = [line("solo", 0, "chr1", 101, "4M", "*", 0, 0)];
+        let mut source =
+            fragment_source(reader(&lines), InputOrder::Unsorted, 1 << 20, None).expect("source");
+        let fragments = drain(&mut source);
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(fragments[0].qname, "solo");
+        assert_eq!(fragments[0].records.len(), 1);
+    }
+
+    #[test]
+    fn cross_chromosome_pair_groups_by_qname() {
+        let lines = [
+            line(
+                "pair",
+                0x1 | 0x2 | 0x40,
+                "chr1",
+                101,
+                "4M",
+                "chr2",
+                9001,
+                8900,
+            ),
+            line("filler", 0, "chr1", 501, "4M", "*", 0, 0),
+            line(
+                "pair",
+                0x1 | 0x2 | 0x80,
+                "chr2",
+                9001,
+                "4M",
+                "chr1",
+                101,
+                -8900,
+            ),
+        ];
+        let mut source =
+            fragment_source(reader(&lines), InputOrder::Pos, 1 << 20, None).expect("source");
+        let fragments = drain(&mut source);
+        assert_eq!(fragments.len(), 2);
+        let pair = fragments
+            .iter()
+            .find(|frag| frag.qname == "pair")
+            .expect("pair fragment");
+        assert_eq!(pair.records.len(), 2);
+        assert_eq!(pair.records[0].ref_id, Some(0));
+        assert_eq!(pair.records[1].ref_id, Some(1));
+    }
+
+    #[test]
+    fn unmapped_mate_stays_with_its_qname() {
+        let lines = [
+            line("r1", 0x1 | 0x8 | 0x40, "chr1", 101, "4M", "*", 0, 0),
+            line("r1", 0x1 | 0x4 | 0x8 | 0x80, "*", 0, "*", "*", 0, 0),
+        ];
+        let mut source =
+            fragment_source(reader(&lines), InputOrder::Pos, 1 << 20, None).expect("source");
+        let fragments = drain(&mut source);
+        assert_eq!(fragments.len(), 1);
+        assert_eq!(fragments[0].records.len(), 2);
+        let unmapped = fragments[0]
+            .records
+            .iter()
+            .find(|record| SamFlags(record.flag).unmapped())
+            .expect("unmapped mate kept");
+        assert_eq!(unmapped.ref_id, None);
+    }
+
+    #[test]
+    fn tiny_max_buffer_exercises_partitions_and_cleans_up() {
+        let dir =
+            std::env::temp_dir().join(format!("kira-pairing-test-{}-spill", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mut lines = Vec::new();
+        for i in 0..6 {
+            lines.push(line(
+                &format!("q{i}"),
+                0x1 | 0x40,
+                "chr1",
+                101 + i * 100,
+                "4M",
+                "=",
+                601 + i * 100,
+                500,
+            ));
+            lines.push(line(
+                &format!("q{i}"),
+                0x1 | 0x80,
+                "chr1",
+                601 + i * 100,
+                "4M",
+                "=",
+                101 + i * 100,
+                -500,
+            ));
+        }
+        let mut source = fragment_source(reader(&lines), InputOrder::Pos, 4096, Some(dir.clone()))
+            .expect("source");
+        assert!(
+            source
+                .notes()
+                .iter()
+                .any(|note| note.contains("second pass")),
+            "notes must report the extra pass: {:?}",
+            source.notes()
+        );
+        let fragments = drain(&mut source);
+        assert_eq!(fragments.len(), 6);
+        for frag in &fragments {
+            assert_eq!(frag.records.len(), 2, "fragment {frag:?}");
+        }
+        drop(source);
+        let leftover: Vec<_> = fs::read_dir(&dir).expect("list").collect();
+        assert!(
+            leftover.is_empty(),
+            "temp partition files must be removed on drop: {leftover:?}"
+        );
+    }
+
+    #[test]
+    fn partition_overflow_is_an_error_not_truncation() {
+        // One QNAME with many records: every record lands in the same
+        // partition, so a tiny max_buffer must fail loudly.
+        let mut lines = Vec::new();
+        for i in 0..200 {
+            lines.push(line("heavy", 0, "chr1", 101 + i, "4M", "*", 0, 0));
+        }
+        let err = fragment_source(reader(&lines), InputOrder::Pos, 1024, None)
+            .expect_err("oversize partition must fail");
+        let message = err.to_string();
+        assert!(matches!(err, Error::Config(_)), "{err:?}");
+        assert!(message.contains("--memory-limit"), "{message}");
+        assert!(message.contains("--tmp-dir"), "{message}");
+        assert!(message.contains("heavy"), "{message}");
+    }
+
+    #[test]
+    fn shuffled_input_yields_identical_fragments() {
+        let mut lines = Vec::new();
+        for i in 0..6 {
+            lines.push(line(
+                &format!("q{i}"),
+                0x1 | 0x40,
+                "chr1",
+                101 + i * 100,
+                "4M",
+                "=",
+                601 + i * 100,
+                500,
+            ));
+            lines.push(line(
+                &format!("q{i}"),
+                0x1 | 0x80,
+                "chr1",
+                601 + i * 100,
+                "4M",
+                "=",
+                101 + i * 100,
+                -500,
+            ));
+        }
+        let mut shuffled = lines.clone();
+        shuffled.reverse();
+        let forward = drain(
+            &mut fragment_source(reader(&lines), InputOrder::Unsorted, 1 << 20, None)
+                .expect("source"),
+        );
+        let backward = drain(
+            &mut fragment_source(reader(&shuffled), InputOrder::Unsorted, 1 << 20, None)
+                .expect("source"),
+        );
+        assert_eq!(forward, backward);
+        assert_eq!(forward.len(), 6);
+    }
+
+    #[test]
+    fn corrupt_temp_data_is_an_error() {
+        let dir =
+            std::env::temp_dir().join(format!("kira-pairing-test-{}-corrupt", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let lines = [
+            line("r1", 0x1 | 0x40, "chr1", 101, "4M", "=", 201, 100),
+            line("r1", 0x1 | 0x80, "chr1", 201, "4M", "=", 101, -100),
+        ];
+        let mut source =
+            fragment_source(reader(&lines), InputOrder::Pos, 1 << 20, Some(dir)).expect("source");
+        // Corrupt every partition file on disk before draining.
+        let spill_dir =
+            std::env::temp_dir().join(format!("kira-pairing-test-{}-corrupt", std::process::id()));
+        for entry in fs::read_dir(&spill_dir).expect("list") {
+            let entry = entry.expect("entry");
+            fs::write(entry.path(), [0xFFu8; 16]).expect("corrupt");
+        }
+        let result = source.next_fragment();
+        assert!(
+            matches!(result, Err(Error::Corrupt(_))),
+            "corrupt temp data must be Corrupt, got {result:?}"
+        );
+        drop(source);
+        let _ = fs::remove_dir_all(&spill_dir);
+    }
+
+    #[test]
+    fn record_encoding_round_trips() {
+        let record = AlignmentRecord {
+            qname: "read1".to_string(),
+            flag: 0x1 | 0x10 | 0x100,
+            ref_id: Some(3),
+            pos: Some(123_456),
+            mapq: Some(60),
+            cigar: Some(Cigar::parse_sam("50M2D50M").expect("cigar")),
+            mate_ref_id: Some(1),
+            mate_pos: Some(654_321),
+            tlen: -300,
+            nh: Some(7),
+            cb: Some("AAAC-1".to_string()),
+            ub: None,
+        };
+        let mut frame = Vec::new();
+        encode_record(&record, &mut frame).expect("encode");
+        let decoded = decode_record(&frame[4..]).expect("decode");
+        assert_eq!(decoded, record);
+
+        // None-heavy record round-trips too.
+        let sparse = AlignmentRecord {
+            qname: "s".to_string(),
+            ..AlignmentRecord::default()
+        };
+        let mut frame = Vec::new();
+        encode_record(&sparse, &mut frame).expect("encode");
+        assert_eq!(decode_record(&frame[4..]).expect("decode"), sparse);
+    }
+
+    #[test]
+    fn corrupt_encoding_is_err_not_panic() {
+        let record = AlignmentRecord {
+            qname: "read1".to_string(),
+            flag: 0,
+            ref_id: Some(0),
+            pos: Some(0),
+            mapq: Some(30),
+            cigar: Some(Cigar::parse_sam("4M").expect("cigar")),
+            mate_ref_id: None,
+            mate_pos: None,
+            tlen: 0,
+            nh: Some(1),
+            cb: None,
+            ub: None,
+        };
+        let mut frame = Vec::new();
+        encode_record(&record, &mut frame).expect("encode");
+        let payload = &frame[4..];
+        // Truncated payload.
+        assert!(decode_record(&payload[..payload.len() - 1]).is_err());
+        // Garbage presence bytes.
+        let mut garbage = payload.to_vec();
+        garbage[0] = 0x7F; // qname length huge
+        assert!(decode_record(&garbage).is_err());
+        let mut bad_op = payload.to_vec();
+        *bad_op.last_mut().expect("nonempty") = 0xFF; // invalid CIGAR op code
+        assert!(decode_record(&bad_op).is_err());
+        // Empty payload.
+        assert!(decode_record(&[]).is_err());
+    }
+}

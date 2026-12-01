@@ -1,0 +1,5 @@
+##gff-version 3
+#two genes: gene1 (+) with two exons, gene2 (-) with one exon
+chr1	fixture	exon	101	300	.	+	.	ID=exon1;gene_id=gene1
+chr1	fixture	exon	501	700	.	+	.	ID=exon2;gene_id=gene1
+chr1	fixture	exon	901	1100	.	-	.	ID=exon3;gene_id=gene2

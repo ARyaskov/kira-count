@@ -1,0 +1,19 @@
+[package]
+name = "kira-count-fuzz"
+version = "0.0.1"
+publish = false
+edition = "2024"
+
+[package.metadata]
+note = "cargo-fuzz style example targets; NOT built here (nightly unavailable)"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.kira-count]
+path = ".."
+
+# Keep this crate OUT of the root workspace: it requires a nightly
+# toolchain to build with cargo-fuzz, which the root project must never
+# inherit. The empty [workspace] table below enforces that.
+[workspace]

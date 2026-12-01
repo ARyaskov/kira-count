@@ -1,0 +1,30 @@
+# Snakemake workflow using the kira-count rule.
+# nf-core-STYLE example; NOT official nf-core. NOT executed here.
+# The bundled fixtures (tests/fixtures/*) are used as the example input.
+
+configfile: "workflows/snakemake/config.yaml"  # optional; not required to run
+
+
+rule all:
+    input:
+        "results/kira/reads.counts.tsv",
+
+
+include: "rules/kira-count.smk"
+
+
+# Counting the checked-in SAM fixture against the checked-in GTF fixture.
+rule count_fixture:
+    input:
+        reads="tests/fixtures/reads.sam",
+        annotation="tests/fixtures/genes.gtf",
+    output:
+        counts="results/kira/reads.counts.tsv",
+    params:
+        kira=lambda w, input: str(config.get("kira_bin", "kira-count")),
+    run:
+        shell(
+            "{params.kira} htseq -r pos -s yes -m union -a 10 "
+            "-t exon -i gene_id {input.reads} {input.annotation} "
+            "--counts-output {output.counts}"
+        )

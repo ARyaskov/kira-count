@@ -1,0 +1,1386 @@
+//! Counting engine: filters, overlap resolution and assignment.
+//!
+//! Contributions are fixed-point integers with [`SCALE`] fixed-point scale
+//! (1.0 == `SCALE`), so fractional accumulation is exact and
+//! order-independent regardless of thread count. Feature ambiguity and
+//! alignment multiplicity (NH) are kept independent: a missing NH tag is
+//! *not* treated as confirmed unique; it is tracked separately in
+//! [`Stats::missing_nh`] and contributes weight as if `nh == 1`.
+//!
+//! Multiplicative fractional weight for one unit assigned to `n` distinct
+//! features with alignment multiplicity `nh`:
+//! `weight = SCALE / (n * nh)`. The division is exact only when `n * nh`
+//! divides `SCALE`; otherwise the remainder is dropped (truncation), which
+//! biases totals downward by at most one count unit — reported via the
+//! fixed-point aggregates rather than silently renormalized.
+//!
+//! Filter order (applied in [`assign`]):
+//! 1. unmapped -> `NotAligned`
+//! 2. qc_fail / duplicate / secondary / supplementary by flags
+//!    (`primary_only` drops both secondary and supplementary)
+//! 3. MAPQ < min_mapq -> `TooLowQual` (missing MAPQ counts as 0)
+//! 4. NH > 1 or `primary_only` -> tracked as multimapping; policy applied
+//!    at step 10
+//! 5. proper_pair / mate_unmapped / fragment length bounds
+//! 6. strandedness vs feature strand (Forward: single-end reads share the
+//!    feature strand, pairs take read1 same + read2 opposite; Reverse
+//!    inverts; unstranded features always match)
+//! 7. union of `aligned_blocks` across all surviving records ->
+//!    `FeatureIndex::query` -> `resolve_mode`
+//! 8. min_overlap_bases / min_read_overlap_fraction /
+//!    min_feature_overlap_fraction / largest_overlap / assign_to_all
+//! 9. multiple intervals of the SAME meta-feature are deduplicated by the
+//!    interned feature id and count once
+//! 10. `NonUnique` policy. More than one distinct feature is `Ambiguous` (HTSeq
+//!     semantics); `assign_to_all` implements featureCounts `-O`.
+
+use std::collections::BTreeMap;
+
+use crate::alignment::{AlignmentRecord, Header, SamFlags};
+use crate::index::FeatureIndex;
+use crate::interval::{
+    Interval, OverlapMode, Strand, merge_segments, overlap_length, resolve_mode,
+};
+
+/// Which records form one counting unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CountingUnit {
+    /// Every alignment record counts on its own.
+    Alignment,
+    /// All records sharing a QNAME count as one read.
+    Read,
+    /// Paired records count as one fragment (default HTSeq behavior).
+    #[default]
+    Fragment,
+}
+
+/// Strand protocol of the assay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Strandedness {
+    /// Ignore strand.
+    #[default]
+    Unstranded,
+    /// Forward protocol: read1 shares the feature strand.
+    Forward,
+    /// Reverse protocol: read1 opposes the feature strand.
+    Reverse,
+}
+
+/// Policy for alignments with `NH > 1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NonUnique {
+    /// Do not count multimappers (HTSeq default).
+    #[default]
+    None,
+    /// Count every hit at full weight (HTSeq `--nonunique all`).
+    All,
+    /// Fractional count `1/nh` per hit (HTSeq `--nonunique fraction`).
+    Fraction,
+    /// Pick one hit deterministically (seeded SplitMix64, no rand
+    /// dependency).
+    Random,
+}
+
+/// Record filters; `Default` is the NATIVE profile (nothing filtered).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Filters {
+    /// Minimum MAPQ; missing MAPQ (255) counts as 0.
+    pub min_mapq: u8,
+    /// Drop secondary alignments (flag 0x100).
+    pub skip_secondary: bool,
+    /// Drop supplementary alignments (flag 0x800).
+    pub skip_supplementary: bool,
+    /// Drop duplicates (flag 0x400).
+    pub skip_duplicate: bool,
+    /// Drop QC failures (flag 0x200).
+    pub skip_qc_fail: bool,
+    /// Require the proper-pair flag.
+    pub require_proper_pair: bool,
+    /// Drop records whose mate is unmapped.
+    pub skip_unmapped_mate: bool,
+    /// Drop both secondary and supplementary records.
+    pub primary_only: bool,
+    /// Minimum template length (0-length TLEN passes).
+    pub min_fragment_len: Option<u64>,
+    /// Maximum template length (0-length TLEN passes).
+    pub max_fragment_len: Option<u64>,
+    /// Minimum read-feature overlap in bases.
+    pub min_overlap_bases: u64,
+    /// Minimum overlap as a fraction of the read's QUERY span: the sum of
+    /// all query-consuming CIGAR operations (`M`, `I`, `S`, `=`, `X`), i.e.
+    /// the full read length including soft clips and insertions. Applied
+    /// per fragment as `overlap_bases / query_span`.
+    pub min_read_overlap_fraction: f64,
+    /// Minimum overlap as a fraction of the feature length.
+    pub min_feature_overlap_fraction: f64,
+    /// Keep only the feature(s) with the largest overlap.
+    pub largest_overlap: bool,
+    /// Assign to every overlapping feature (featureCounts `-O`).
+    pub assign_to_all: bool,
+    /// Weight each assigned feature by `1/(n * nh)`.
+    pub fractional: bool,
+}
+
+/// Complete counting configuration.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CountingConfig {
+    /// Grouping unit (evaluated by the caller when building fragments).
+    pub unit: CountingUnit,
+    /// Overlap resolution mode.
+    pub mode: OverlapMode,
+    /// Strand protocol.
+    pub strandedness: Strandedness,
+    /// Multimapping policy.
+    pub nonunique: NonUnique,
+    /// Record filters.
+    pub filters: Filters,
+    /// Seed for `NonUnique::Random`.
+    pub seed: u64,
+}
+
+/// One counting unit: all records sharing a QNAME (or a single record).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Fragment {
+    /// Shared QNAME of the records.
+    pub qname: String,
+    /// All records of the unit.
+    pub records: Vec<AlignmentRecord>,
+}
+
+/// Assignment outcome category.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignmentStatus {
+    /// Counted for one or more features.
+    Assigned,
+    /// No feature overlapped (`__no_feature`).
+    NoFeature,
+    /// More than one distinct feature without `-O` (`__ambiguous`).
+    Ambiguous,
+    /// Every record failed the MAPQ filter (`__too_low_aQual`).
+    TooLowQual,
+    /// Every record unmapped (`__not_aligned`).
+    NotAligned,
+    /// Multimapping dropped by `NonUnique::None`
+    /// (`__alignment_not_unique`).
+    AlignmentNotUnique,
+}
+
+/// Result of assigning one unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assignment {
+    /// Outcome category.
+    pub status: AssignmentStatus,
+    /// `(feature id, fixed-point weight)` pairs; empty unless `Assigned`.
+    pub contributions: Vec<(u32, i128)>,
+}
+
+/// Fixed-point scale: 1.0 == `SCALE`.
+pub const SCALE: i128 = 1_000_000_000;
+
+/// Running counters for one counting pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Raw alignment records observed.
+    pub total_records: u64,
+    /// Counting units processed.
+    pub total_units: u64,
+    /// Units assigned to at least one feature.
+    pub assigned: u64,
+    /// Units with no overlapping feature.
+    pub no_feature: u64,
+    /// Units ambiguous between distinct features.
+    pub ambiguous: u64,
+    /// Units failing the MAPQ filter entirely.
+    pub too_low_qual: u64,
+    /// Units with no mapped record.
+    pub not_aligned: u64,
+    /// Units dropped by `NonUnique::None`.
+    pub alignment_not_unique: u64,
+    /// Units fully removed by flag or pairing filters.
+    pub filtered: u64,
+    /// Units whose NH exceeds 1 (independent of the policy outcome).
+    pub multimapping: u64,
+    /// Units with at least one record lacking NH.
+    pub missing_nh: u64,
+    /// Units with records on references absent from the header.
+    pub unknown_chromosome: u64,
+    /// Non-fatal diagnostics.
+    pub warnings: Vec<String>,
+}
+
+impl Stats {
+    /// Adds another pass's counters into this one (thread merge).
+    pub fn merge(&mut self, other: &Stats) {
+        self.total_records += other.total_records;
+        self.total_units += other.total_units;
+        self.assigned += other.assigned;
+        self.no_feature += other.no_feature;
+        self.ambiguous += other.ambiguous;
+        self.too_low_qual += other.too_low_qual;
+        self.not_aligned += other.not_aligned;
+        self.alignment_not_unique += other.alignment_not_unique;
+        self.filtered += other.filtered;
+        self.multimapping += other.multimapping;
+        self.missing_nh += other.missing_nh;
+        self.unknown_chromosome += other.unknown_chromosome;
+        self.warnings.extend(other.warnings.iter().cloned());
+    }
+}
+
+/// Assigns one fragment to features.
+///
+/// The unit is whatever the caller grouped into `fragment`; `unit` in the
+/// config documents the grouping contract. All records in `fragment` are
+/// evaluated together (see the module-level filter order).
+pub fn assign(
+    fragment: &Fragment,
+    index: &FeatureIndex,
+    header: &Header,
+    cfg: &CountingConfig,
+    stats: &mut Stats,
+) -> Assignment {
+    let filters = &cfg.filters;
+    stats.total_records += fragment.records.len() as u64;
+    stats.total_units += 1;
+    // 1. unmapped -> NotAligned.
+    let mapped: Vec<&AlignmentRecord> = fragment
+        .records
+        .iter()
+        .filter(|r| !SamFlags(r.flag).unmapped() && r.pos.is_some())
+        .collect();
+    if mapped.is_empty() {
+        stats.not_aligned += 1;
+        return Assignment {
+            status: AssignmentStatus::NotAligned,
+            contributions: Vec::new(),
+        };
+    }
+
+    // 2. flag filters (qc_fail, duplicate, secondary, supplementary).
+    let kept: Vec<&AlignmentRecord> = mapped
+        .into_iter()
+        .filter(|r| {
+            let f = SamFlags(r.flag);
+            if filters.primary_only && (f.secondary() || f.supplementary()) {
+                return false;
+            }
+            if filters.skip_secondary && f.secondary() {
+                return false;
+            }
+            if filters.skip_supplementary && f.supplementary() {
+                return false;
+            }
+            if filters.skip_duplicate && f.duplicate() {
+                return false;
+            }
+            !(filters.skip_qc_fail && f.qc_fail())
+        })
+        .collect();
+    let mut kept = kept;
+    if kept.is_empty() {
+        stats.filtered += 1;
+        return Assignment {
+            status: AssignmentStatus::Assigned,
+            contributions: Vec::new(),
+        };
+    }
+
+    // 3. MAPQ -> TooLowQual when everything fails.
+    kept.retain(|r| r.mapq.unwrap_or(0) >= filters.min_mapq);
+    if kept.is_empty() {
+        stats.too_low_qual += 1;
+        return Assignment {
+            status: AssignmentStatus::TooLowQual,
+            contributions: Vec::new(),
+        };
+    }
+
+    // 4. NH multiplicity (independent of feature ambiguity).
+    let nh_max = kept.iter().filter_map(|r| r.nh).max();
+    let any_missing_nh = kept.iter().any(|r| r.nh.is_none());
+    let multimapping = nh_max.is_some_and(|n| n > 1);
+    if any_missing_nh {
+        stats.missing_nh += 1;
+    }
+    if multimapping {
+        stats.multimapping += 1;
+    }
+    let nh_effective = i128::from(nh_max.unwrap_or(1).max(1));
+
+    // 5. pairing and fragment-length filters.
+    if filters.require_proper_pair {
+        kept.retain(|r| SamFlags(r.flag).proper_pair());
+    }
+    if filters.skip_unmapped_mate {
+        kept.retain(|r| !SamFlags(r.flag).mate_unmapped());
+    }
+    if filters.min_fragment_len.is_some() || filters.max_fragment_len.is_some() {
+        kept.retain(|r| {
+            if r.tlen == 0 {
+                return true;
+            }
+            let len = u64::from(r.tlen.unsigned_abs());
+            filters.min_fragment_len.is_none_or(|m| len >= m)
+                && filters.max_fragment_len.is_none_or(|m| len <= m)
+        });
+    }
+    if kept.is_empty() {
+        stats.filtered += 1;
+        return Assignment {
+            status: AssignmentStatus::Assigned,
+            contributions: Vec::new(),
+        };
+    }
+
+    // 7. covered blocks per chromosome across all surviving records.
+    let mut blocks_by_chr: BTreeMap<u32, Vec<Interval>> = BTreeMap::new();
+    let mut unknown_ref = false;
+    for record in &kept {
+        if let Some(ref_id) = record.ref_id
+            && ref_id as usize >= header.ref_names.len()
+        {
+            stats.warnings.push(format!(
+                "read `{}`: reference id {ref_id} is outside the header ({} references)",
+                fragment.qname,
+                header.ref_names.len()
+            ));
+        }
+        if record.ref_id.is_none() {
+            if SamFlags(record.flag).unmapped() {
+                continue;
+            }
+            unknown_ref = true;
+            continue;
+        }
+        let (Some(cigar), Some(ref_id), Some(pos)) =
+            (record.cigar.as_ref(), record.ref_id, record.pos)
+        else {
+            continue;
+        };
+        match cigar.aligned_blocks(pos) {
+            Ok(blocks) => blocks_by_chr.entry(ref_id).or_default().extend(blocks),
+            Err(message) => stats
+                .warnings
+                .push(format!("read `{}`: {message}", fragment.qname)),
+        }
+    }
+    if unknown_ref {
+        stats.unknown_chromosome += 1;
+        stats.warnings.push(format!(
+            "read `{}`: reference name is missing from the header",
+            fragment.qname
+        ));
+    }
+    if blocks_by_chr.is_empty() {
+        stats.no_feature += 1;
+        return Assignment {
+            status: AssignmentStatus::NoFeature,
+            contributions: Vec::new(),
+        };
+    }
+
+    // 6/7. strand eligibility + overlap resolution per chromosome.
+    // Cross-chromosome units are evaluated per chromosome; real units are
+    // single-chromosome.
+    let mut candidate_overlaps: BTreeMap<u32, u64> = BTreeMap::new();
+    for (chr_id, blocks) in &blocks_by_chr {
+        let mut merged = blocks.clone();
+        merge_segments(&mut merged);
+        let span = Interval {
+            start: merged[0].start,
+            end: merged[merged.len() - 1].end,
+        };
+        let queried = index.query(*chr_id, &span);
+        let eligible: Vec<(u32, &[Interval])> = queried
+            .into_iter()
+            .filter(|fid| {
+                let feature_strand = index
+                    .feature_strands
+                    .get(*fid as usize)
+                    .copied()
+                    .unwrap_or(Strand::Unknown);
+                feature_strand == Strand::Unknown
+                    || cfg.strandedness == Strandedness::Unstranded
+                    || kept
+                        .iter()
+                        .all(|r| orientation_ok(r, feature_strand, cfg.strandedness))
+            })
+            .map(|fid| (fid, index.segments(fid)))
+            .collect();
+        let hits = resolve_mode(cfg.mode, &merged, &eligible);
+        for fid in hits {
+            let overlap = overlap_length(&merged, index.segments(fid));
+            *candidate_overlaps.entry(fid).or_insert(0) += overlap;
+        }
+    }
+
+    // 8. overlap thresholds and selection. The read overlap fraction is
+    // `overlap_bases / query_span`, where query_span sums every
+    // query-consuming CIGAR operation (`M`, `I`, `S`, `=`, `X`) — the full
+    // read length including soft clips and insertions
+    // (see `Filters::min_read_overlap_fraction`).
+    let mut query_span: u64 = 0;
+    if filters.min_read_overlap_fraction > 0.0 {
+        for record in &kept {
+            let Some(cigar) = &record.cigar else {
+                continue;
+            };
+            match cigar.query_span() {
+                // Saturating on overflow keeps a pathological CIGAR from
+                // passing the threshold; real reads never approach u64.
+                Ok(span) => query_span = query_span.saturating_add(span),
+                Err(message) => stats
+                    .warnings
+                    .push(format!("read `{}`: {message}", fragment.qname)),
+            }
+        }
+    }
+    let candidates: Vec<(u32, u64)> = candidate_overlaps
+        .into_iter()
+        .filter(|(fid, overlap)| {
+            if *overlap < filters.min_overlap_bases {
+                return false;
+            }
+            if filters.min_read_overlap_fraction > 0.0 {
+                let fraction = *overlap as f64 / query_span.max(1) as f64;
+                if fraction + 1e-9 < filters.min_read_overlap_fraction {
+                    return false;
+                }
+            }
+            if filters.min_feature_overlap_fraction > 0.0 {
+                let feature_len: u64 = index.segments(*fid).iter().map(|s| s.len()).sum();
+                let fraction = *overlap as f64 / feature_len.max(1) as f64;
+                if fraction + 1e-9 < filters.min_feature_overlap_fraction {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    let mut candidates = candidates;
+    if filters.largest_overlap && candidates.len() > 1 {
+        let best = candidates.iter().map(|(_, o)| *o).max().unwrap_or(0);
+        candidates.retain(|(_, o)| *o == best);
+    }
+    if candidates.is_empty() {
+        stats.no_feature += 1;
+        return Assignment {
+            status: AssignmentStatus::NoFeature,
+            contributions: Vec::new(),
+        };
+    }
+
+    // 9. distinct meta-features only (fids already deduplicated).
+
+    // 10. NonUnique policy.
+    let n_features = candidates.len() as i128;
+    if multimapping && cfg.nonunique == NonUnique::None {
+        stats.alignment_not_unique += 1;
+        return Assignment {
+            status: AssignmentStatus::AlignmentNotUnique,
+            contributions: Vec::new(),
+        };
+    }
+    if n_features > 1 && !filters.assign_to_all {
+        stats.ambiguous += 1;
+        return Assignment {
+            status: AssignmentStatus::Ambiguous,
+            contributions: Vec::new(),
+        };
+    }
+    let fractional_mode =
+        filters.fractional || (multimapping && cfg.nonunique == NonUnique::Fraction);
+    let weight = if fractional_mode {
+        SCALE / (n_features * nh_effective)
+    } else {
+        SCALE
+    };
+    let contributions = if multimapping && cfg.nonunique == NonUnique::Random {
+        let picked = random_pick(&fragment.qname, cfg.seed, candidates.len());
+        vec![(candidates[picked].0, SCALE)]
+    } else {
+        candidates.iter().map(|(fid, _)| (*fid, weight)).collect()
+    };
+    stats.assigned += 1;
+    Assignment {
+        status: AssignmentStatus::Assigned,
+        contributions,
+    }
+}
+
+/// Whether one record's strand is consistent with a feature under a
+/// protocol. Unstranded features always match.
+fn orientation_ok(record: &AlignmentRecord, feature: Strand, protocol: Strandedness) -> bool {
+    if feature == Strand::Unknown || protocol == Strandedness::Unstranded {
+        return true;
+    }
+    let flags = SamFlags(record.flag);
+    // Forward protocol: the read shares the feature strand; Reverse
+    // protocol inverts; read2 sits opposite read1.
+    let mut expected_reverse = match feature {
+        Strand::Forward => false,
+        Strand::Reverse => true,
+        Strand::Unknown => return true,
+    };
+    if protocol == Strandedness::Reverse {
+        expected_reverse = !expected_reverse;
+    }
+    if flags.read2() {
+        expected_reverse = !expected_reverse;
+    }
+    flags.reverse() == expected_reverse
+}
+
+/// Deterministic index pick from (seed, qname) via SplitMix64; no external
+/// dependency.
+fn random_pick(qname: &str, seed: u64, n: usize) -> usize {
+    let mut state = seed ^ fnv1a(qname.as_bytes());
+    let value = splitmix64(&mut state);
+    (value % n as u64) as usize
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aggregate::{Counter, fmt_fixed};
+    use crate::annotation::FeatureRecord;
+    use crate::cigar::Cigar;
+    use crate::index::FeatureIndex;
+    use std::collections::BTreeSet;
+
+    /// Builds a record with common defaults.
+    fn record(
+        qname: &str,
+        flag: u16,
+        ref_id: Option<u32>,
+        pos: Option<u64>,
+        cigar: &str,
+    ) -> AlignmentRecord {
+        AlignmentRecord {
+            qname: qname.to_string(),
+            flag,
+            ref_id,
+            pos,
+            mapq: Some(30),
+            cigar: Some(Cigar::parse_sam(cigar).expect("cigar")),
+            mate_ref_id: None,
+            mate_pos: None,
+            tlen: 0,
+            nh: Some(1),
+            cb: None,
+            ub: None,
+        }
+    }
+
+    fn feature(group: &str, chr: &str, strand: Strand, segments: Vec<Interval>) -> FeatureRecord {
+        let start = segments.iter().map(|s| s.start).min().expect("non-empty");
+        let end = segments.iter().map(|s| s.end).max().expect("non-empty");
+        FeatureRecord {
+            group_id: group.to_string(),
+            chr: chr.to_string(),
+            start,
+            end,
+            strand,
+            feature_type: "exon".to_string(),
+            attrs: Default::default(),
+            blocks: segments,
+            parents: Vec::new(),
+        }
+    }
+
+    fn iv(start: u64, end: u64) -> Interval {
+        Interval::new(start, end).expect("interval")
+    }
+
+    /// One-gene index: segments [0,100) on chr0.
+    fn single_feature_index() -> FeatureIndex {
+        let records = vec![feature("G", "chr0", Strand::Forward, vec![iv(0, 100)])];
+        FeatureIndex::build(&records).expect("index")
+    }
+
+    fn header_for(index: &FeatureIndex) -> Header {
+        Header {
+            ref_names: index.chromosomes.clone(),
+        }
+    }
+
+    fn native() -> CountingConfig {
+        CountingConfig::default()
+    }
+
+    fn assigned_ids(a: &Assignment) -> Vec<u32> {
+        a.contributions.iter().map(|(fid, _)| *fid).collect()
+    }
+
+    fn fragment(qname: &str, records: Vec<AlignmentRecord>) -> Fragment {
+        Fragment {
+            qname: qname.to_string(),
+            records,
+        }
+    }
+
+    #[test]
+    fn no_feature_when_read_outside() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+        let cfg = native();
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r1", vec![record("r1", 0, Some(0), Some(500), "50M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+        assert!(a.contributions.is_empty());
+        assert_eq!(stats.no_feature, 1);
+        assert_eq!(stats.total_units, 1);
+    }
+
+    #[test]
+    fn single_gene_counts_once_across_exons_and_splice() {
+        let records = vec![feature(
+            "G",
+            "chr0",
+            Strand::Unknown,
+            vec![iv(0, 30), iv(1030, 1050)],
+        )];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+        // Both exon blocks of the same meta-feature, plus the spliced
+        // version: each contributes exactly once.
+        for read in [
+            fragment("r", vec![record("r", 0, Some(0), Some(0), "30M1000N20M")]),
+            fragment(
+                "r",
+                vec![
+                    record("r", 0, Some(0), Some(0), "30M"),
+                    record("r", 0, Some(0), Some(1030), "20M"),
+                ],
+            ),
+        ] {
+            let mut stats = Stats::default();
+            let a = assign(&read, &index, &header, &native(), &mut stats);
+            assert_eq!(a.status, AssignmentStatus::Assigned);
+            assert_eq!(assigned_ids(&a), vec![0]);
+            assert_eq!(a.contributions[0].1, SCALE);
+            assert_eq!(stats.assigned, 1);
+        }
+    }
+
+    #[test]
+    fn ambiguous_between_distinct_genes_and_o_flag() {
+        let records = vec![
+            feature("A", "chr0", Strand::Unknown, vec![iv(0, 50)]),
+            feature("B", "chr0", Strand::Unknown, vec![iv(60, 110)]),
+        ];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+        let mut stats = Stats::default();
+        let read = fragment("r", vec![record("r", 0, Some(0), Some(45), "25M")]);
+        let a = assign(&read, &index, &header, &native(), &mut stats);
+        assert_eq!(a.status, AssignmentStatus::Ambiguous);
+        assert_eq!(stats.ambiguous, 1);
+
+        let mut cfg = native();
+        cfg.filters.assign_to_all = true;
+        stats = Stats::default();
+        let a = assign(&read, &index, &header, &cfg, &mut stats);
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+        assert_eq!(assigned_ids(&a), vec![0, 1]);
+        assert_eq!(a.contributions[0].1, SCALE);
+        assert_eq!(stats.assigned, 1);
+    }
+
+    #[test]
+    fn fractional_weight_splits_between_features() {
+        let records = vec![
+            feature("A", "chr0", Strand::Unknown, vec![iv(0, 50)]),
+            feature("B", "chr0", Strand::Unknown, vec![iv(60, 110)]),
+        ];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+        let mut cfg = native();
+        cfg.filters.assign_to_all = true;
+        cfg.filters.fractional = true;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0, Some(0), Some(45), "25M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+        assert_eq!(a.contributions[0].1, SCALE / 2);
+        assert_eq!(a.contributions[1].1, SCALE / 2);
+    }
+
+    #[test]
+    fn mapq_filter() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+        let mut cfg = native();
+        cfg.filters.min_mapq = 10;
+        let mut stats = Stats::default();
+        let mut rec = record("r", 0, Some(0), Some(10), "50M");
+        rec.mapq = Some(5);
+        let a = assign(&fragment("r", vec![rec]), &index, &header, &cfg, &mut stats);
+        assert_eq!(a.status, AssignmentStatus::TooLowQual);
+        assert_eq!(stats.too_low_qual, 1);
+        // Missing MAPQ (255) counts as 0 and also fails.
+        let mut rec = record("r", 0, Some(0), Some(10), "50M");
+        rec.mapq = None;
+        stats = Stats::default();
+        let a = assign(&fragment("r", vec![rec]), &index, &header, &cfg, &mut stats);
+        assert_eq!(a.status, AssignmentStatus::TooLowQual);
+    }
+
+    #[test]
+    fn multimapping_policies() {
+        let records = vec![feature("G", "chr0", Strand::Unknown, vec![iv(0, 100)])];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+        let mut rec = record("r", 0, Some(0), Some(10), "50M");
+        rec.nh = Some(2);
+
+        // None -> AlignmentNotUnique.
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![rec.clone()]),
+            &index,
+            &header,
+            &native(),
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::AlignmentNotUnique);
+        assert_eq!(stats.multimapping, 1);
+
+        // All -> full weight.
+        let mut cfg = native();
+        cfg.nonunique = NonUnique::All;
+        stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![rec.clone()]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+        assert_eq!(a.contributions[0].1, SCALE);
+
+        // Fraction -> 1/nh.
+        cfg.nonunique = NonUnique::Fraction;
+        stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![rec.clone()]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+        assert_eq!(a.contributions[0].1, SCALE / 2);
+    }
+
+    #[test]
+    fn missing_nh_is_tracked_and_counts_as_one() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+        let mut stats = Stats::default();
+        let mut rec = record("r", 0, Some(0), Some(10), "50M");
+        rec.nh = None;
+        let a = assign(
+            &fragment("r", vec![rec]),
+            &index,
+            &header,
+            &native(),
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+        assert_eq!(a.contributions[0].1, SCALE);
+        assert_eq!(stats.missing_nh, 1);
+        assert_eq!(stats.multimapping, 0);
+    }
+
+    #[test]
+    fn seeded_random_is_deterministic() {
+        let records = vec![
+            feature("A", "chr0", Strand::Unknown, vec![iv(0, 50)]),
+            feature("B", "chr0", Strand::Unknown, vec![iv(60, 110)]),
+        ];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+        let mut cfg = native();
+        cfg.nonunique = NonUnique::Random;
+        cfg.seed = 42;
+        // The read overlaps both features; -O keeps both candidates so the
+        // random policy can pick one.
+        cfg.filters.assign_to_all = true;
+        let mut rec = record("r", 0, Some(0), Some(45), "25M");
+        rec.nh = Some(2);
+        let mut stats = Stats::default();
+        let first = assign(
+            &fragment("r", vec![rec.clone()]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        stats = Stats::default();
+        let second = assign(&fragment("r", vec![rec]), &index, &header, &cfg, &mut stats);
+        assert_eq!(first.contributions, second.contributions);
+        assert_eq!(first.contributions[0].1, SCALE);
+    }
+
+    #[test]
+    fn strandedness_single_end_and_pairs() {
+        let records = vec![feature("G", "chr0", Strand::Forward, vec![iv(0, 100)])];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+
+        // SE: Forward protocol accepts same-strand (non-reverse) reads.
+        for (flag, expected) in [(0, true), (0x10, false)] {
+            for protocol in [Strandedness::Forward, Strandedness::Reverse] {
+                let mut cfg = native();
+                cfg.strandedness = protocol;
+                let mut stats = Stats::default();
+                let a = assign(
+                    &fragment("r", vec![record("r", flag, Some(0), Some(10), "50M")]),
+                    &index,
+                    &header,
+                    &cfg,
+                    &mut stats,
+                );
+                let matches = a.status == AssignmentStatus::Assigned;
+                let want = match protocol {
+                    Strandedness::Forward => expected,
+                    Strandedness::Reverse => !expected,
+                    Strandedness::Unstranded => true,
+                };
+                assert_eq!(matches, want, "flag {flag} protocol {protocol:?}");
+            }
+        }
+
+        // PE: Forward protocol wants read1 same + read2 opposite.
+        let mut cfg = native();
+        cfg.strandedness = Strandedness::Forward;
+        let mut stats = Stats::default();
+        let pair = fragment(
+            "r",
+            vec![
+                record("r", 0x1 | 0x2 | 0x40, Some(0), Some(10), "30M"),
+                record("r", 0x1 | 0x2 | 0x80 | 0x10, Some(0), Some(150), "30M"),
+            ],
+        );
+        let a = assign(&pair, &index, &header, &cfg, &mut stats);
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+        // Both reads forward (read2 wrong) -> no feature.
+        stats = Stats::default();
+        let bad_pair = fragment(
+            "r",
+            vec![
+                record("r", 0x1 | 0x40, Some(0), Some(10), "30M"),
+                record("r", 0x1 | 0x80, Some(0), Some(150), "30M"),
+            ],
+        );
+        let a = assign(&bad_pair, &index, &header, &cfg, &mut stats);
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+    }
+
+    #[test]
+    fn overlap_threshold_filters() {
+        let records = vec![feature("G", "chr0", Strand::Unknown, vec![iv(0, 100)])];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+
+        // min_overlap_bases: 5 < 10 -> no feature.
+        let mut cfg = native();
+        cfg.filters.min_overlap_bases = 10;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0, Some(0), Some(98), "5M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+
+        // min_read_overlap_fraction: no soft clips, so the query span
+        // equals the aligned bases and 5/5 = 1.0 passes 0.9.
+        let mut cfg = native();
+        cfg.filters.min_read_overlap_fraction = 0.9;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0, Some(0), Some(95), "5M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+
+        // Same read with a 45S soft clip: the query span is 50 (M + S),
+        // so 5/50 = 0.1 fails 0.9.
+        stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0, Some(0), Some(95), "45S5M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+
+        // Insertions count into the query span too: 5M2I spans 7 query
+        // bases, so 5/7 = 0.71 fails 0.9.
+        stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0, Some(0), Some(95), "5M2I")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+
+        // min_feature_overlap_fraction: 5/100 = 0.05 fails 0.5.
+        let mut cfg = native();
+        cfg.filters.min_feature_overlap_fraction = 0.5;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0, Some(0), Some(95), "5M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+    }
+
+    #[test]
+    fn largest_overlap_picks_best() {
+        let records = vec![
+            feature("BIG", "chr0", Strand::Unknown, vec![iv(0, 100)]),
+            feature("SMALL", "chr0", Strand::Unknown, vec![iv(95, 110)]),
+        ];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+        let mut cfg = native();
+        cfg.filters.assign_to_all = true;
+        cfg.filters.largest_overlap = true;
+        let mut stats = Stats::default();
+        // Read covers 95..100: overlap 5 with both, ties keep both.
+        let a = assign(
+            &fragment("r", vec![record("r", 0, Some(0), Some(95), "5M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(assigned_ids(&a), vec![0, 1]);
+        // Read covers 90..100: overlap 10 vs 5 -> only BIG.
+        stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0, Some(0), Some(90), "10M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(assigned_ids(&a), vec![0]);
+    }
+
+    #[test]
+    fn flag_filters_drop_or_keep() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+        let cases: [(u16, bool, &str); 5] = [
+            (0x100, true, "secondary"),
+            (0x800, true, "supplementary"),
+            (0x400, true, "duplicate"),
+            (0x200, true, "qc fail"),
+            (0x0, false, "clean"),
+        ];
+        for (flag, dropped, name) in cases {
+            let mut cfg = native();
+            cfg.filters.skip_secondary = true;
+            cfg.filters.skip_supplementary = true;
+            cfg.filters.skip_duplicate = true;
+            cfg.filters.skip_qc_fail = true;
+            let mut stats = Stats::default();
+            let a = assign(
+                &fragment("r", vec![record("r", flag, Some(0), Some(10), "50M")]),
+                &index,
+                &header,
+                &cfg,
+                &mut stats,
+            );
+            assert_eq!(a.contributions.is_empty(), dropped, "case {name}: {a:?}");
+        }
+        // The default (skip flags false) keeps secondary records.
+        let cfg = native();
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0x100, Some(0), Some(10), "50M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+    }
+
+    #[test]
+    fn pairing_filters() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+
+        // require_proper_pair drops SE reads.
+        let mut cfg = native();
+        cfg.filters.require_proper_pair = true;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0, Some(0), Some(10), "50M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert!(a.contributions.is_empty());
+        assert_eq!(stats.filtered, 1);
+
+        // skip_unmapped_mate drops records with unmapped mates.
+        cfg = native();
+        cfg.filters.skip_unmapped_mate = true;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0x1 | 0x8, Some(0), Some(10), "50M")]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert!(a.contributions.is_empty());
+        assert_eq!(stats.filtered, 1);
+
+        // Fragment length bounds: tlen 500 with max 200 -> filtered.
+        cfg = native();
+        cfg.filters.max_fragment_len = Some(200);
+        let mut stats = Stats::default();
+        let mut rec = record("r", 0, Some(0), Some(10), "50M");
+        rec.tlen = 500;
+        let a = assign(&fragment("r", vec![rec]), &index, &header, &cfg, &mut stats);
+        assert!(a.contributions.is_empty());
+        assert_eq!(stats.filtered, 1);
+        // tlen 0 passes.
+        stats = Stats::default();
+        let rec = record("r", 0, Some(0), Some(10), "50M");
+        let a = assign(&fragment("r", vec![rec]), &index, &header, &cfg, &mut stats);
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+    }
+
+    #[test]
+    fn unmapped_and_unknown_chromosome() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+        let mut stats = Stats::default();
+        // Fully unmapped fragment.
+        let a = assign(
+            &fragment("r", vec![record("r", 0x4, None, None, "50M")]),
+            &index,
+            &header,
+            &native(),
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NotAligned);
+        assert_eq!(stats.not_aligned, 1);
+
+        // Unknown reference name: ref_id None, diagnostic recorded.
+        stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0, None, Some(10), "50M")]),
+            &index,
+            &header,
+            &native(),
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+        assert_eq!(stats.unknown_chromosome, 1);
+        assert!(!stats.warnings.is_empty());
+    }
+
+    #[test]
+    fn not_aligned_takes_precedence_over_no_blocks() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![record("r", 0x4, None, None, "50M")]),
+            &index,
+            &header,
+            &native(),
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NotAligned);
+    }
+
+    /// Independent slow oracle: per-base feature sets, linear feature
+    /// scan. Supports union/intersection modes and unstranded counting
+    /// only; exotic filters are covered by targeted unit tests above.
+    mod oracle {
+        use super::*;
+
+        fn per_base_candidates(
+            read: &[Interval],
+            features: &[(u32, &[Interval])],
+            mode: OverlapMode,
+        ) -> Vec<u32> {
+            let mut merged = read.to_vec();
+            merge_segments(&mut merged);
+            let mut sets: Vec<BTreeSet<u32>> = Vec::new();
+            for block in &merged {
+                for position in block.start..block.end {
+                    let covered: BTreeSet<u32> = features
+                        .iter()
+                        .filter(|(_, segments)| {
+                            segments
+                                .iter()
+                                .any(|s| s.start <= position && position < s.end)
+                        })
+                        .map(|(fid, _)| *fid)
+                        .collect();
+                    sets.push(covered);
+                }
+            }
+            match mode {
+                OverlapMode::Union => sets
+                    .into_iter()
+                    .flatten()
+                    .collect::<BTreeSet<u32>>()
+                    .into_iter()
+                    .collect(),
+                OverlapMode::IntersectionStrict => {
+                    let mut iter = sets.into_iter();
+                    let Some(first) = iter.next() else {
+                        return Vec::new();
+                    };
+                    iter.fold(first, |acc, s| {
+                        acc.intersection(&s).copied().collect::<BTreeSet<u32>>()
+                    })
+                    .into_iter()
+                    .collect()
+                }
+                OverlapMode::IntersectionNonempty => {
+                    let mut iter = sets.into_iter().filter(|s| !s.is_empty());
+                    let Some(first) = iter.next() else {
+                        return Vec::new();
+                    };
+                    iter.fold(first, |acc, s| {
+                        acc.intersection(&s).copied().collect::<BTreeSet<u32>>()
+                    })
+                    .into_iter()
+                    .collect()
+                }
+            }
+        }
+
+        /// Oracle assignment for small synthetic data (unstranded).
+        /// Chromosome-aware: only features on the fragment's references
+        /// are considered.
+        pub fn oracle_assign(
+            frag: &Fragment,
+            features: &[FeatureRecord],
+            chroms: &[String],
+            mode: OverlapMode,
+            assign_to_all: bool,
+            fractional: bool,
+        ) -> (AssignmentStatus, BTreeSet<String>) {
+            let mut blocks = Vec::new();
+            let mut chroms_seen: BTreeSet<String> = BTreeSet::new();
+            for record in &frag.records {
+                if SamFlags(record.flag).unmapped() || record.pos.is_none() {
+                    continue;
+                }
+                if let Some(cigar) = &record.cigar {
+                    blocks.extend(
+                        cigar
+                            .aligned_blocks(record.pos.expect("checked"))
+                            .expect("blocks"),
+                    );
+                }
+                if let Some(ref_id) = record.ref_id
+                    && let Some(name) = chroms.get(ref_id as usize)
+                {
+                    chroms_seen.insert(name.clone());
+                }
+            }
+            if blocks.is_empty() {
+                return (AssignmentStatus::NotAligned, BTreeSet::new());
+            }
+            merge_segments(&mut blocks);
+            let named: Vec<(u32, Vec<Interval>)> = features
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| chroms_seen.contains(&f.chr))
+                .map(|(i, f)| (i as u32, f.blocks.clone()))
+                .collect();
+            let refs: Vec<(u32, &[Interval])> =
+                named.iter().map(|(fid, v)| (*fid, v.as_slice())).collect();
+            let hits = per_base_candidates(&blocks, &refs, mode);
+            if hits.is_empty() {
+                return (AssignmentStatus::NoFeature, BTreeSet::new());
+            }
+            if hits.len() > 1 && !assign_to_all {
+                return (AssignmentStatus::Ambiguous, BTreeSet::new());
+            }
+            let groups: BTreeSet<String> = hits
+                .iter()
+                .map(|fid| features[*fid as usize].group_id.clone())
+                .collect();
+            let _ = fractional;
+            (AssignmentStatus::Assigned, groups)
+        }
+    }
+
+    #[test]
+    fn slow_oracle_agrees_with_assign() {
+        let records = vec![
+            feature("A", "chr0", Strand::Unknown, vec![iv(0, 50), iv(70, 120)]),
+            feature("B", "chr0", Strand::Unknown, vec![iv(40, 90)]),
+            feature("C", "chr1", Strand::Unknown, vec![iv(0, 40)]),
+        ];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+        let reads: Vec<Fragment> = [
+            // Inside A only.
+            (0, Some(10u64), "30M"),
+            // Spanning A's two exons through the intron.
+            (0, Some(10u64), "40M20N40M"),
+            // Overlapping A and B.
+            (0, Some(45u64), "20M"),
+            // Outside everything.
+            (0, Some(200u64), "20M"),
+            // chr1 gene.
+            (1, Some(5u64), "20M"),
+            // Adjacent to everything.
+            (0, Some(120u64), "10M"),
+            // Two-record fragment inside A.
+            (0, Some(10u64), "10M"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (ref_id, pos, cigar))| {
+            fragment(
+                &format!("r{i}"),
+                vec![record(&format!("r{i}"), 0, Some(ref_id), pos, cigar)],
+            )
+        })
+        .chain([fragment(
+            "pair",
+            vec![
+                record("pair", 0x1, Some(0), Some(10), "20M"),
+                record("pair", 0x1 | 0x40, Some(0), Some(75), "20M"),
+            ],
+        )])
+        .collect();
+
+        for mode in [
+            OverlapMode::Union,
+            OverlapMode::IntersectionStrict,
+            OverlapMode::IntersectionNonempty,
+        ] {
+            for assign_to_all in [false, true] {
+                for fractional in [false, true] {
+                    let mut cfg = native();
+                    cfg.mode = mode;
+                    cfg.filters.assign_to_all = assign_to_all;
+                    cfg.filters.fractional = fractional;
+                    for frag in &reads {
+                        let mut stats = Stats::default();
+                        let actual = assign(frag, &index, &header, &cfg, &mut stats);
+                        let (status, groups) = oracle::oracle_assign(
+                            frag,
+                            &records,
+                            &index.chromosomes,
+                            mode,
+                            assign_to_all,
+                            fractional,
+                        );
+                        assert_eq!(actual.status, status, "frag {frag:?} mode {mode:?}");
+                        if status == AssignmentStatus::Assigned {
+                            let actual_groups: BTreeSet<String> = actual
+                                .contributions
+                                .iter()
+                                .map(|(fid, _)| index.feature_ids[*fid as usize].clone())
+                                .collect();
+                            assert_eq!(actual_groups, groups, "frag {frag:?} mode {mode:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merge_is_order_independent() {
+        let mut first = Counter::new(2);
+        first.add(&Assignment {
+            status: AssignmentStatus::Assigned,
+            contributions: vec![(0, SCALE), (1, SCALE / 2)],
+        });
+        let mut second = Counter::new(2);
+        second.add(&Assignment {
+            status: AssignmentStatus::NoFeature,
+            contributions: Vec::new(),
+        });
+        second.add(&Assignment {
+            status: AssignmentStatus::Assigned,
+            contributions: vec![(1, SCALE)],
+        });
+        let merged_direct = Counter::merge_thread_counters(vec![first.clone(), second.clone()]);
+        let merged_swapped = Counter::merge_thread_counters(vec![second, first.clone()]);
+        // Fixed thread-index order: direct merge is canonical; swapping the
+        // inputs must not change totals.
+        assert_eq!(merged_direct.integer, merged_swapped.integer);
+        assert_eq!(merged_direct.fractional, merged_swapped.fractional);
+        assert_eq!(merged_direct.special, merged_swapped.special);
+        assert_eq!(merged_direct.stats, merged_swapped.stats);
+        assert_eq!(merged_direct.integer, vec![1, 1]);
+        assert_eq!(merged_direct.fractional, vec![0, SCALE / 2]);
+        assert_eq!(merged_direct.special.get("__no_feature"), Some(&1));
+        let _ = first;
+    }
+
+    #[test]
+    fn fmt_fixed_matches_expected_strings() {
+        assert_eq!(fmt_fixed(0), "0");
+        assert_eq!(fmt_fixed(SCALE), "1");
+        assert_eq!(fmt_fixed(SCALE / 2), "0.5");
+        assert_eq!(fmt_fixed(-SCALE / 2), "-0.5");
+        assert_eq!(fmt_fixed(3 * SCALE / 2), "1.5");
+        assert_eq!(fmt_fixed(123), "0.000000123");
+        assert_eq!(fmt_fixed(1234 * SCALE + 5678), "1234.000005678");
+        assert_eq!(fmt_fixed(7 * SCALE), "7");
+    }
+}

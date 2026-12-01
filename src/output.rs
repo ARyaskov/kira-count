@@ -1,0 +1,958 @@
+//! Output writers for native, HTSeq-compatible and featureCounts-compatible
+//! tables, MatrixMarket/MEX matrices, summaries and atomic file placement.
+//!
+//! All writers are deterministic: rows follow sorted identifiers, samples
+//! follow the caller's input order, and nothing is written to stdout.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+
+use crate::aggregate::{Counter, fmt_fixed};
+use crate::annotation::FeatureRecord;
+use crate::compatibility::HTSEQ_SPECIAL;
+use crate::counting::{SCALE, Stats};
+use crate::error::{Error, Result};
+use crate::index::FeatureIndex;
+use crate::interval::{Interval, Strand, merge_segments};
+
+/// Delimited text table flavor for native output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableFormat {
+    /// Tab-separated values.
+    Tsv,
+    /// Comma-separated values with minimal quoting.
+    Csv,
+}
+
+/// Quotes a field for CSV output only when it contains a separator,
+/// quote or newline.
+fn csv_field(text: &str) -> String {
+    if text.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_string()
+    }
+}
+
+/// Single-character rendering of a strand (`+`, `-`, `.`).
+fn strand_char(strand: Strand) -> char {
+    match strand {
+        Strand::Forward => '+',
+        Strand::Reverse => '-',
+        Strand::Unknown => '.',
+    }
+}
+
+/// The count cell for feature `index`: the integer vector when integral
+/// output is requested, otherwise the exact fixed-point total
+/// (`integer + fractional`) formatted by [`fmt_fixed`].
+fn count_cell(counter: &Counter, index: usize, fractional: bool) -> String {
+    let integer = counter.integer.get(index).copied().unwrap_or(0);
+    if fractional {
+        let partial = counter.fractional.get(index).copied().unwrap_or(0);
+        fmt_fixed(i128::from(integer) * SCALE + partial)
+    } else {
+        integer.to_string()
+    }
+}
+
+/// Writes the native per-feature table: rows sorted by feature id, one
+/// count column. With `fractional` the count is the exact fixed-point
+/// total; otherwise only the integer vector is printed.
+pub fn write_native(
+    w: &mut dyn Write,
+    feature_ids: &[String],
+    counter: &Counter,
+    fmt: TableFormat,
+    fractional: bool,
+) -> Result<()> {
+    let mut order: Vec<usize> = (0..feature_ids.len()).collect();
+    order.sort_unstable_by(|&a, &b| feature_ids[a].cmp(&feature_ids[b]));
+    for i in order {
+        let cell = count_cell(counter, i, fractional);
+        match fmt {
+            TableFormat::Tsv => writeln!(w, "{}\t{cell}", feature_ids[i])?,
+            TableFormat::Csv => writeln!(w, "{},{cell}", csv_field(&feature_ids[i]))?,
+        }
+    }
+    Ok(())
+}
+
+/// Writes HTSeq-count-style output: features sorted alphabetically as
+/// `id\tcount`, then the five special counters in [`HTSEQ_SPECIAL`] order
+/// (missing counters as 0). No header and no extra text. Counts come from
+/// the integer vector; fractional fixed-point weights are not printed.
+pub fn write_htseq(w: &mut dyn Write, feature_ids: &[String], counter: &Counter) -> Result<()> {
+    let mut order: Vec<usize> = (0..feature_ids.len()).collect();
+    order.sort_unstable_by(|&a, &b| feature_ids[a].cmp(&feature_ids[b]));
+    for i in order {
+        writeln!(
+            w,
+            "{}\t{}",
+            feature_ids[i],
+            counter.integer.get(i).copied().unwrap_or(0)
+        )?;
+    }
+    for name in HTSEQ_SPECIAL {
+        let count = counter.special.get(name).copied().unwrap_or(0);
+        writeln!(w, "{name}\t{count}")?;
+    }
+    Ok(())
+}
+
+/// Writes a native table with one count column per sample: a
+/// `feature\t<sample>...` header row, then one row per feature in sorted
+/// identifier order using the same cell logic as [`write_native`].
+pub fn write_native_multi(
+    w: &mut dyn Write,
+    feature_ids: &[String],
+    sample_names: &[String],
+    counters: &[&Counter],
+    fmt: TableFormat,
+    fractional: bool,
+) -> Result<()> {
+    let join = |cells: &[String]| match fmt {
+        TableFormat::Tsv => cells.join("\t"),
+        TableFormat::Csv => cells
+            .iter()
+            .map(|cell| csv_field(cell))
+            .collect::<Vec<_>>()
+            .join(","),
+    };
+    let mut header = vec!["feature".to_string()];
+    header.extend(sample_names.iter().cloned());
+    writeln!(w, "{}", join(&header))?;
+    let mut order: Vec<usize> = (0..feature_ids.len()).collect();
+    order.sort_unstable_by(|&a, &b| feature_ids[a].cmp(&feature_ids[b]));
+    for i in order {
+        let mut cells = vec![feature_ids[i].clone()];
+        for counter in counters {
+            cells.push(count_cell(counter, i, fractional));
+        }
+        writeln!(w, "{}", join(&cells))?;
+    }
+    Ok(())
+}
+
+/// Writes HTSeq-count-style output with one count column per alignment
+/// input (no header): sorted `id` rows, then the five special counters
+/// in [`HTSEQ_SPECIAL`] order. No extra text on stdout.
+pub fn write_htseq_multi(
+    w: &mut dyn Write,
+    feature_ids: &[String],
+    counters: &[&Counter],
+) -> Result<()> {
+    let mut order: Vec<usize> = (0..feature_ids.len()).collect();
+    order.sort_unstable_by(|&a, &b| feature_ids[a].cmp(&feature_ids[b]));
+    for i in order {
+        let mut cells = vec![feature_ids[i].clone()];
+        for counter in counters {
+            cells.push(counter.integer.get(i).copied().unwrap_or(0).to_string());
+        }
+        writeln!(w, "{}", cells.join("\t"))?;
+    }
+    for name in HTSEQ_SPECIAL {
+        let mut cells = vec![name.to_string()];
+        for counter in counters {
+            cells.push(counter.special.get(name).copied().unwrap_or(0).to_string());
+        }
+        writeln!(w, "{}", cells.join("\t"))?;
+    }
+    Ok(())
+}
+
+/// One featureCounts count-table row. `chr`, `start`, `end` and `strand`
+/// are parallel vectors with one entry per chromosome the gene spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureCountsRow {
+    /// Group identifier (gene id) exactly as interned.
+    pub geneid: String,
+    /// Chromosome names, sorted.
+    pub chr: Vec<String>,
+    /// 1-based inclusive span starts, parallel to `chr`.
+    pub start: Vec<u64>,
+    /// 1-based inclusive span ends, parallel to `chr`.
+    pub end: Vec<u64>,
+    /// Strands, parallel to `chr`; conflicting strands degrade to
+    /// [`Strand::Unknown`].
+    pub strand: Vec<Strand>,
+    /// Total length of MERGED non-overlapping exon blocks.
+    pub length: u64,
+}
+
+/// Groups annotation records by gene id and converts the internal 0-based
+/// half-open coordinates BACK to featureCounts' 1-based inclusive
+/// `Start`/`End` columns, while `Length` is the sum of MERGED
+/// non-overlapping exon blocks (overlapping or adjacent exons count once).
+/// Rows follow sorted gene ids — the same order as
+/// [`FeatureIndex::feature_ids`] and the counter vectors — and per-gene
+/// chromosome entries follow sorted chromosome names. Only records whose
+/// group id is interned in `index` are emitted.
+pub fn build_featurecounts_rows(
+    index: &FeatureIndex,
+    records: &[FeatureRecord],
+) -> Result<Vec<FeatureCountsRow>> {
+    let mut by_gene: BTreeMap<&str, Vec<&FeatureRecord>> = BTreeMap::new();
+    for record in records {
+        let interned = index
+            .feature_ids
+            .binary_search_by(|f| f.as_str().cmp(record.group_id.as_str()))
+            .is_ok();
+        if interned {
+            by_gene
+                .entry(record.group_id.as_str())
+                .or_default()
+                .push(record);
+        }
+    }
+    let mut rows = Vec::with_capacity(by_gene.len());
+    for (gene, gene_records) in by_gene {
+        let mut per_chr: BTreeMap<&str, Vec<&FeatureRecord>> = BTreeMap::new();
+        for record in &gene_records {
+            for block in &record.blocks {
+                if block.start >= block.end {
+                    return Err(Error::InvalidCoordinate(format!(
+                        "feature `{gene}` has invalid block [{}, {})",
+                        block.start, block.end
+                    )));
+                }
+            }
+            per_chr.entry(record.chr.as_str()).or_default().push(record);
+        }
+        if per_chr.is_empty() {
+            return Err(Error::InvalidCoordinate(format!(
+                "feature `{gene}` has no exon blocks"
+            )));
+        }
+        let mut chr_col = Vec::with_capacity(per_chr.len());
+        let mut start_col = Vec::with_capacity(per_chr.len());
+        let mut end_col = Vec::with_capacity(per_chr.len());
+        let mut strand_col = Vec::with_capacity(per_chr.len());
+        let mut length = 0u64;
+        for (chr, items) in per_chr {
+            let mut intervals: Vec<Interval> = items
+                .iter()
+                .flat_map(|r| r.blocks.iter().copied())
+                .collect();
+            merge_segments(&mut intervals);
+            length += intervals.iter().map(Interval::len).sum::<u64>();
+            let mut strand = items[0].strand;
+            for record in &items[1..] {
+                if record.strand != strand {
+                    strand = Strand::Unknown;
+                    break;
+                }
+            }
+            chr_col.push(chr.to_string());
+            // Back-conversion: 0-based half-open [start, end) becomes the
+            // 1-based inclusive span [start + 1, end].
+            start_col.push(intervals[0].start + 1);
+            end_col.push(intervals[intervals.len() - 1].end);
+            strand_col.push(strand);
+        }
+        rows.push(FeatureCountsRow {
+            geneid: gene.to_string(),
+            chr: chr_col,
+            start: start_col,
+            end: end_col,
+            strand: strand_col,
+            length,
+        });
+    }
+    Ok(rows)
+}
+
+/// Writes the featureCounts-style count table: a `# Program:` comment
+/// line, the `Geneid Chr Start End Strand Length <samples>` header and one
+/// row per gene in [`build_featurecounts_rows`] order. Multi-value columns
+/// are joined with `;` and sample columns follow `sample_names` (the input
+/// order). Rows and counters are indexed in parallel; a counter shorter
+/// than `rows` yields 0 for the missing entries.
+pub fn write_featurecounts(
+    w: &mut dyn Write,
+    rows: &[FeatureCountsRow],
+    sample_names: &[String],
+    counters: &[&Counter],
+    fractional: bool,
+    program_line: &str,
+) -> Result<()> {
+    writeln!(w, "# Program:{program_line}")?;
+    let mut header: Vec<String> = ["Geneid", "Chr", "Start", "End", "Strand", "Length"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    header.extend(sample_names.iter().cloned());
+    writeln!(w, "{}", header.join("\t"))?;
+    for (index, row) in rows.iter().enumerate() {
+        let join = |values: &[String]| {
+            values
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        let mut cells = vec![
+            row.geneid.clone(),
+            join(&row.chr),
+            row.start
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(";"),
+            row.end
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(";"),
+            row.strand
+                .iter()
+                .map(|s| strand_char(*s).to_string())
+                .collect::<Vec<_>>()
+                .join(";"),
+            row.length.to_string(),
+        ];
+        for counter in counters {
+            cells.push(count_cell(counter, index, fractional));
+        }
+        writeln!(w, "{}", cells.join("\t"))?;
+    }
+    Ok(())
+}
+
+/// Writes the featureCounts-style `.summary` table with MultiQC-friendly
+/// labels. Categories our [`Stats`] cannot distinguish — fragment-length,
+/// duplicate, secondary and non-split rejections, which fold into the
+/// flag-filter counters — are written as 0 rather than invented.
+pub fn write_featurecounts_summary(
+    w: &mut dyn Write,
+    sample_names: &[String],
+    stats: &[&Stats],
+) -> Result<()> {
+    let mut header = vec!["Status".to_string()];
+    header.extend(sample_names.iter().cloned());
+    writeln!(w, "{}", header.join("\t"))?;
+    type Category = (&'static str, fn(&Stats) -> u64);
+    let categories: [Category; 10] = [
+        ("Assigned", |s| s.assigned),
+        ("Unassigned_Ambiguity", |s| s.ambiguous),
+        ("Unassigned_MultiMapping", |s| s.alignment_not_unique),
+        ("Unassigned_NoFeatures", |s| s.no_feature),
+        ("Unassigned_Unmapped", |s| s.not_aligned),
+        ("Unassigned_MappingQuality", |s| s.too_low_qual),
+        ("Unassigned_FragmentLength", |_| 0),
+        ("Unassigned_Duplicate", |_| 0),
+        ("Unassigned_Secondary", |_| 0),
+        ("Unassigned_NonSplit", |_| 0),
+    ];
+    for (label, value) in categories {
+        let mut cells = vec![label.to_string()];
+        for stats in stats {
+            cells.push(value(stats).to_string());
+        }
+        writeln!(w, "{}", cells.join("\t"))?;
+    }
+    Ok(())
+}
+
+/// Metadata for the run-summary JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryMeta {
+    /// `kira-count` version.
+    pub tool_version: String,
+    /// Input paths in CLI order.
+    pub inputs: Vec<String>,
+    /// Annotation content fingerprint.
+    pub annotation_fingerprint: String,
+    /// Profile name used for counting.
+    pub profile: String,
+    /// Counting unit name.
+    pub counting_unit: String,
+    /// Raw alignment records observed.
+    pub total_records: u64,
+    /// Counting units processed.
+    pub total_units: u64,
+    /// Units assigned to at least one feature.
+    pub assigned: u64,
+    /// Units not assigned (everything except `Assigned`).
+    pub unassigned: u64,
+    /// Units ambiguous between distinct features.
+    pub ambiguous: u64,
+    /// Units with NH > 1.
+    pub multimapping: u64,
+    /// Output paths written by this run.
+    pub output_paths: Vec<String>,
+    /// Wall-clock runtime in milliseconds.
+    pub runtime_ms: u64,
+    /// Peak memory in bytes; `None` when unknown (serialized as `null`,
+    /// never invented).
+    pub peak_memory_bytes: Option<u64>,
+    /// Non-fatal diagnostics.
+    pub warnings: Vec<String>,
+}
+
+/// Writes the run-summary JSON with a FIXED key order (the authored order
+/// below; `serde_json::json!` alone would sort keys alphabetically without
+/// the `preserve_order` feature). `peak_memory_bytes` is `null` when
+/// unknown.
+pub fn write_summary_json(w: &mut dyn Write, meta: &SummaryMeta) -> Result<()> {
+    let string = |text: &str| serde_json::to_string(text).expect("string escaping cannot fail");
+    let array = |values: &[String]| serde_json::json!(values).to_string();
+    let mut fields: Vec<String> = Vec::new();
+    let mut push = |key: &str, value: String| fields.push(format!("\"{key}\":{value}"));
+    push("tool_version", string(&meta.tool_version));
+    push("inputs", array(&meta.inputs));
+    push(
+        "annotation_fingerprint",
+        string(&meta.annotation_fingerprint),
+    );
+    push("profile", string(&meta.profile));
+    push("counting_unit", string(&meta.counting_unit));
+    push("total_records", meta.total_records.to_string());
+    push("total_units", meta.total_units.to_string());
+    push("assigned", meta.assigned.to_string());
+    push("unassigned", meta.unassigned.to_string());
+    push("ambiguous", meta.ambiguous.to_string());
+    push("multimapping", meta.multimapping.to_string());
+    push("output_paths", array(&meta.output_paths));
+    push("runtime_ms", meta.runtime_ms.to_string());
+    push(
+        "peak_memory_bytes",
+        meta.peak_memory_bytes
+            .map_or_else(|| "null".to_string(), |v| v.to_string()),
+    );
+    push("warnings", array(&meta.warnings));
+    writeln!(w, "{{{}}}", fields.join(","))?;
+    Ok(())
+}
+
+/// Writes one pipeline-step descriptor. The schema is PROVISIONAL: the
+/// final KIRA schemas were unavailable when this was written, so keys and
+/// shapes may change once the schemas are published.
+pub fn write_pipeline_step_json(
+    w: &mut dyn Write,
+    step: &str,
+    version: &str,
+    status: &str,
+    outputs: &[String],
+) -> Result<()> {
+    let string = |text: &str| serde_json::to_string(text).expect("string escaping cannot fail");
+    writeln!(
+        w,
+        "{{\"step\":{},\"version\":{},\"status\":{},\"outputs\":{}}}",
+        string(step),
+        string(version),
+        string(status),
+        serde_json::json!(outputs)
+    )?;
+    Ok(())
+}
+
+/// Writes a MatrixMarket coordinate file: features as rows, barcodes as
+/// columns, 1-based indices, nonzero entries only, deterministic
+/// row-major order.
+///
+// shortcut: a single Counter fills column 1 only; per-barcode sc matrices
+// need per-barcode counters, upgrade when the sc pipeline lands.
+pub fn write_mtx(
+    w: &mut dyn Write,
+    feature_ids: &[String],
+    barcodes: &[String],
+    counter: &Counter,
+    fractional: bool,
+) -> Result<()> {
+    let mut entries: Vec<(usize, usize, String)> = Vec::new();
+    for (row, _) in feature_ids.iter().enumerate() {
+        for col in 0..barcodes.len() {
+            if col > 0 {
+                continue;
+            }
+            let cell = count_cell(counter, row, fractional);
+            if cell != "0" {
+                entries.push((row + 1, col + 1, cell));
+            }
+        }
+    }
+    writeln!(w, "%%MatrixMarket matrix coordinate integer general")?;
+    writeln!(
+        w,
+        "{} {} {}",
+        feature_ids.len(),
+        barcodes.len(),
+        entries.len()
+    )?;
+    for (row, col, value) in entries {
+        writeln!(w, "{row} {col} {value}")?;
+    }
+    Ok(())
+}
+
+/// Column label used when a MatrixMarket file is written through
+/// [`write_by_path`] (single counter, single sample column).
+const SAMPLE_COLUMN: &str = "count";
+
+/// Writes a 10x-style MEX directory: `matrix.mtx(.gz)`,
+/// `features.tsv(.gz)` with `id\tname\tGene Expression` (the name column
+/// repeats the id; no separate names are tracked) and `barcodes.tsv(.gz)`.
+/// Orientation: features are ROWS, barcodes are COLUMNS, matrix indices
+/// are 1-based. This is FORMAT layout only and makes NO Cell Ranger
+/// equivalence claim.
+pub fn write_mex_dir(
+    dir: &Path,
+    feature_ids: &[String],
+    barcodes: &[String],
+    counter: &Counter,
+    compress: bool,
+) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let suffix = if compress { ".gz" } else { "" };
+    let mut matrix = Vec::new();
+    write_mtx(&mut matrix, feature_ids, barcodes, counter, false)?;
+    write_maybe_gz(&dir.join(format!("matrix.mtx{suffix}")), &matrix, compress)?;
+    let mut features = Vec::new();
+    for id in feature_ids {
+        writeln!(features, "{id}\t{id}\tGene Expression")?;
+    }
+    write_maybe_gz(
+        &dir.join(format!("features.tsv{suffix}")),
+        &features,
+        compress,
+    )?;
+    let mut barcode_lines = Vec::new();
+    for barcode in barcodes {
+        writeln!(barcode_lines, "{barcode}")?;
+    }
+    write_maybe_gz(
+        &dir.join(format!("barcodes.tsv{suffix}")),
+        &barcode_lines,
+        compress,
+    )?;
+    Ok(())
+}
+
+/// Writes bytes to `path`, gzip-compressing when requested.
+fn write_maybe_gz(path: &Path, bytes: &[u8], compress: bool) -> Result<()> {
+    if compress {
+        let mut encoder = GzEncoder::new(fs::File::create(path)?, Compression::default());
+        encoder.write_all(bytes)?;
+        encoder.finish()?;
+    } else {
+        fs::write(path, bytes)?;
+    }
+    Ok(())
+}
+
+/// Local dispatch target for [`write_by_path`].
+enum Kind {
+    Table(TableFormat),
+    Mtx,
+}
+
+/// Dispatches on the lower-cased file-name extension: `.tsv`/`.tsv.gz`
+/// native TSV, `.csv` native CSV, `.mtx`/`.mtx.gz` MatrixMarket; anything
+/// else is [`Error::Unsupported`]. Output goes through [`atomic_write`].
+/// MatrixMarket files get one data column ([`SAMPLE_COLUMN`]).
+pub fn write_by_path(
+    path: &Path,
+    feature_ids: &[String],
+    counter: &Counter,
+    fractional: bool,
+) -> Result<()> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            Error::Unsupported(format!("path `{}` has no usable file name", path.display()))
+        })?
+        .to_ascii_lowercase();
+    let compress = name.ends_with(".gz");
+    let stem = name.strip_suffix(".gz").unwrap_or(&name);
+    let kind = if stem.ends_with(".mtx") {
+        Kind::Mtx
+    } else if stem.ends_with(".tsv") {
+        Kind::Table(TableFormat::Tsv)
+    } else if stem.ends_with(".csv") {
+        Kind::Table(TableFormat::Csv)
+    } else {
+        return Err(Error::Unsupported(format!(
+            "unknown output extension for `{}`: expected .tsv, .csv or .mtx (optionally .gz)",
+            path.display()
+        )));
+    };
+    atomic_write(path, |buffer| {
+        if compress {
+            let mut encoder = GzEncoder::new(buffer, Compression::default());
+            emit(&mut encoder, kind, feature_ids, counter, fractional)?;
+            encoder.finish()?;
+        } else {
+            emit(buffer, kind, feature_ids, counter, fractional)?;
+        }
+        Ok(())
+    })
+}
+
+/// Emits one output body into `w` for the dispatched kind.
+fn emit(
+    w: &mut dyn Write,
+    kind: Kind,
+    feature_ids: &[String],
+    counter: &Counter,
+    fractional: bool,
+) -> Result<()> {
+    match kind {
+        Kind::Table(fmt) => write_native(w, feature_ids, counter, fmt, fractional),
+        Kind::Mtx => write_mtx(
+            w,
+            feature_ids,
+            &[SAMPLE_COLUMN.to_string()],
+            counter,
+            fractional,
+        ),
+    }
+}
+
+/// Writes through a hidden temp file in the same directory and then
+/// renames onto `path`, so a failed run leaves no complete-looking output.
+/// `produce` fills the in-memory buffer; an error aborts before any file
+/// is created.
+pub fn atomic_write<F>(path: &Path, produce: F) -> Result<()>
+where
+    F: FnOnce(&mut Vec<u8>) -> Result<()>,
+{
+    let mut bytes = Vec::new();
+    produce(&mut bytes)?;
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        Error::Unsupported(format!("path `{}` has no usable file name", path.display()))
+    })?;
+    let temp = path.with_file_name(format!(".{file_name}.tmp{}", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(&bytes)?;
+        file.flush()?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
+    }
+    fs::rename(&temp, path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::counting::{Assignment, AssignmentStatus};
+    use std::path::PathBuf;
+
+    fn assigned(pairs: &[(u32, i128)]) -> Assignment {
+        Assignment {
+            status: AssignmentStatus::Assigned,
+            contributions: pairs.to_vec(),
+        }
+    }
+
+    fn status(status: AssignmentStatus) -> Assignment {
+        Assignment {
+            status,
+            contributions: Vec::new(),
+        }
+    }
+
+    fn counter() -> Counter {
+        // Feature 0: 2 integer; feature 1: 0.5 fractional; feature 2: 0.
+        let mut counter = Counter::new(3);
+        counter.add(&assigned(&[(0, SCALE)]));
+        counter.add(&assigned(&[(0, SCALE)]));
+        counter.add(&assigned(&[(1, SCALE / 2)]));
+        counter
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("kira-output-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn out(writer: impl FnOnce(&mut dyn Write) -> Result<()>) -> String {
+        let mut buffer = Vec::new();
+        writer(&mut buffer).expect("write");
+        String::from_utf8(buffer).expect("utf-8")
+    }
+
+    #[test]
+    fn native_tsv_and_csv() {
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let counter = counter();
+        assert_eq!(
+            out(|w| write_native(w, &ids, &counter, TableFormat::Tsv, false)),
+            "a\t2\nb\t0\nc\t0\n"
+        );
+        assert_eq!(
+            out(|w| write_native(w, &ids, &counter, TableFormat::Tsv, true)),
+            "a\t2\nb\t0.5\nc\t0\n"
+        );
+        assert_eq!(
+            out(|w| write_native(w, &ids, &counter, TableFormat::Csv, true)),
+            "a,2\nb,0.5\nc,0\n"
+        );
+    }
+
+    #[test]
+    fn htseq_ordering_includes_specials() {
+        let ids = vec!["b".to_string(), "a".to_string()];
+        let mut counter = Counter::new(2);
+        counter.add(&assigned(&[(1, SCALE)]));
+        counter.add(&status(AssignmentStatus::NoFeature));
+        counter.add(&status(AssignmentStatus::Ambiguous));
+        assert_eq!(
+            out(|w| write_htseq(w, &ids, &counter)),
+            concat!(
+                "a\t1\n",
+                "b\t0\n",
+                "__no_feature\t1\n",
+                "__ambiguous\t1\n",
+                "__too_low_aQual\t0\n",
+                "__not_aligned\t0\n",
+                "__alignment_not_unique\t0\n"
+            )
+        );
+    }
+
+    #[test]
+    fn featurecounts_header_and_merged_length() {
+        // Two exons, overlapping: raw sum 100 + 250 = 350, merged = 300.
+        let records = vec![FeatureRecord {
+            group_id: "G".to_string(),
+            chr: "chr1".to_string(),
+            start: 99,
+            end: 399,
+            strand: Strand::Forward,
+            feature_type: "exon".to_string(),
+            attrs: Default::default(),
+            blocks: vec![
+                Interval::new(99, 199).expect("interval"),
+                Interval::new(149, 399).expect("interval"),
+            ],
+            parents: Vec::new(),
+        }];
+        let index = FeatureIndex::build(&records).expect("index");
+        let rows = build_featurecounts_rows(&index, &records).expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].geneid, "G");
+        assert_eq!(rows[0].chr, vec!["chr1".to_string()]);
+        // 0-based 99 -> 1-based 100; exclusive end 399 stays 399.
+        assert_eq!(rows[0].start, vec![100]);
+        assert_eq!(rows[0].end, vec![399]);
+        assert_eq!(rows[0].strand, vec![Strand::Forward]);
+        assert_eq!(rows[0].length, 300);
+
+        let counter = counter();
+        let samples = vec!["S1".to_string()];
+        let counters = vec![&counter];
+        assert_eq!(
+            out(|w| write_featurecounts(
+                w,
+                &rows,
+                &samples,
+                &counters,
+                false,
+                "kira-count.v0.1.0; args"
+            )),
+            concat!(
+                "# Program:kira-count.v0.1.0; args\n",
+                "Geneid\tChr\tStart\tEnd\tStrand\tLength\tS1\n",
+                "G\tchr1\t100\t399\t+\t300\t2\n"
+            )
+        );
+    }
+
+    #[test]
+    fn summary_labels_and_zero_categories() {
+        let stats = Stats {
+            assigned: 1,
+            ambiguous: 2,
+            alignment_not_unique: 3,
+            no_feature: 4,
+            not_aligned: 5,
+            too_low_qual: 6,
+            ..Stats::default()
+        };
+        let samples = vec!["S1".to_string()];
+        assert_eq!(
+            out(|w| write_featurecounts_summary(w, &samples, &[&stats])),
+            concat!(
+                "Status\tS1\n",
+                "Assigned\t1\n",
+                "Unassigned_Ambiguity\t2\n",
+                "Unassigned_MultiMapping\t3\n",
+                "Unassigned_NoFeatures\t4\n",
+                "Unassigned_Unmapped\t5\n",
+                "Unassigned_MappingQuality\t6\n",
+                "Unassigned_FragmentLength\t0\n",
+                "Unassigned_Duplicate\t0\n",
+                "Unassigned_Secondary\t0\n",
+                "Unassigned_NonSplit\t0\n"
+            )
+        );
+    }
+
+    #[test]
+    fn mtx_dims_one_based_and_nonzero_only() {
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let barcodes = vec!["x".to_string(), "y".to_string()];
+        let counter = counter();
+        assert_eq!(
+            out(|w| write_mtx(w, &ids, &barcodes, &counter, true)),
+            concat!(
+                "%%MatrixMarket matrix coordinate integer general\n",
+                "3 2 2\n",
+                "1 1 2\n",
+                "2 1 0.5\n"
+            )
+        );
+    }
+
+    #[test]
+    fn mex_dir_contents() {
+        let ids = vec!["g1".to_string()];
+        let barcodes = vec!["bc1".to_string()];
+        let mut counter = Counter::new(1);
+        counter.integer[0] = 3;
+        let dir = temp_dir("mex-plain");
+        write_mex_dir(&dir, &ids, &barcodes, &counter, false).expect("mex");
+        assert_eq!(
+            fs::read_to_string(dir.join("matrix.mtx")).expect("matrix"),
+            "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 3\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("features.tsv")).expect("features"),
+            "g1\tg1\tGene Expression\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("barcodes.tsv")).expect("barcodes"),
+            "bc1\n"
+        );
+
+        let dir = temp_dir("mex-gz");
+        write_mex_dir(&dir, &ids, &barcodes, &counter, true).expect("mex gz");
+        let decode = |name: &str| {
+            use std::io::Read as _;
+            let file = fs::File::open(dir.join(name)).expect("open");
+            let mut text = String::new();
+            flate2::read::GzDecoder::new(file)
+                .read_to_string(&mut text)
+                .expect("decode");
+            text
+        };
+        assert_eq!(
+            decode("matrix.mtx.gz"),
+            "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 3\n"
+        );
+        assert_eq!(decode("features.tsv.gz"), "g1\tg1\tGene Expression\n");
+        assert_eq!(decode("barcodes.tsv.gz"), "bc1\n");
+    }
+
+    #[test]
+    fn summary_json_has_fixed_key_order() {
+        let meta = SummaryMeta {
+            tool_version: "0.1.0".to_string(),
+            inputs: vec!["a.bam".to_string()],
+            annotation_fingerprint: "fp".to_string(),
+            profile: "native".to_string(),
+            counting_unit: "read".to_string(),
+            total_records: 10,
+            total_units: 9,
+            assigned: 8,
+            unassigned: 1,
+            ambiguous: 0,
+            multimapping: 0,
+            output_paths: vec!["out.tsv".to_string()],
+            runtime_ms: 5,
+            peak_memory_bytes: None,
+            warnings: vec!["w1".to_string()],
+        };
+        assert_eq!(
+            out(|w| write_summary_json(w, &meta)),
+            concat!(
+                "{\"tool_version\":\"0.1.0\",\"inputs\":[\"a.bam\"],",
+                "\"annotation_fingerprint\":\"fp\",\"profile\":\"native\",",
+                "\"counting_unit\":\"read\",\"total_records\":10,",
+                "\"total_units\":9,\"assigned\":8,\"unassigned\":1,",
+                "\"ambiguous\":0,\"multimapping\":0,",
+                "\"output_paths\":[\"out.tsv\"],\"runtime_ms\":5,",
+                "\"peak_memory_bytes\":null,\"warnings\":[\"w1\"]}\n"
+            )
+        );
+        // A known peak memory is serialized as a number, never as null.
+        let mut measured = meta.clone();
+        measured.peak_memory_bytes = Some(1024);
+        assert!(out(|w| write_summary_json(w, &measured)).contains("\"peak_memory_bytes\":1024"));
+    }
+
+    #[test]
+    fn pipeline_step_json() {
+        let outputs = vec!["counts.tsv".to_string()];
+        assert_eq!(
+            out(|w| write_pipeline_step_json(w, "count", "0.1.0", "ok", &outputs)),
+            "{\"step\":\"count\",\"version\":\"0.1.0\",\"status\":\"ok\",\"outputs\":[\"counts.tsv\"]}\n"
+        );
+    }
+
+    #[test]
+    fn by_path_dispatches_and_rejects_unknown() {
+        let ids = vec!["a".to_string()];
+        let mut counter = Counter::new(1);
+        counter.integer[0] = 7;
+        let dir = temp_dir("by-path");
+        fs::create_dir_all(&dir).expect("mkdir");
+        for name in ["t.tsv", "t.csv", "t.mtx", "t.tsv.gz"] {
+            let path = dir.join(name);
+            write_by_path(&path, &ids, &counter, false).expect(name);
+            assert!(path.exists(), "{name} must exist");
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("t.tsv")).expect("tsv"),
+            "a\t7\n"
+        );
+        assert_eq!(fs::read_to_string(dir.join("t.csv")).expect("csv"), "a,7\n");
+        assert!(
+            fs::read_to_string(dir.join("t.mtx"))
+                .expect("mtx")
+                .starts_with("%%MatrixMarket")
+        );
+        let err = write_by_path(&dir.join("t.txt"), &ids, &counter, false)
+            .expect_err("unknown extension must fail");
+        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_partial_file_on_error() {
+        let dir = temp_dir("atomic");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("result.tsv");
+        let failure = |_: &mut Vec<u8>| -> Result<()> { Err(Error::Format("boom".to_string())) };
+        assert!(atomic_write(&path, failure).is_err());
+        assert!(!path.exists(), "target must not exist after failure");
+        assert_eq!(
+            fs::read_dir(&dir).expect("list").count(),
+            0,
+            "temp files must be cleaned"
+        );
+
+        let success = |buffer: &mut Vec<u8>| -> Result<()> {
+            buffer.extend_from_slice(b"payload\n");
+            Ok(())
+        };
+        atomic_write(&path, success).expect("atomic write");
+        assert_eq!(fs::read_to_string(&path).expect("read"), "payload\n");
+        assert!(
+            fs::read_dir(&dir).expect("list").count() == 1,
+            "temp file must be renamed away"
+        );
+    }
+}

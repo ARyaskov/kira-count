@@ -1,0 +1,1003 @@
+//! Annotation parsing into normalized feature records.
+//!
+//! Coordinates are normalized to 0-based half-open: 1-based inclusive
+//! sources (GTF, GFF3, SAF, SAM POS) shift the start down by one; BED
+//! coordinates are already 0-based half-open and pass through unchanged.
+//! Group identifiers are preserved exactly as written in the source.
+//!
+//! Malformed attribute text is an error, never silently dropped.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+
+use flate2::read::MultiGzDecoder;
+
+use crate::error::{Error, Result};
+use crate::interval::{Interval, Strand};
+
+/// Supported annotation input formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationFormat {
+    /// GTF/GFF2.5-style 9-column text, 1-based inclusive, `key "value";`.
+    Gtf,
+    /// GFF3 9-column text, 1-based inclusive, `key=value;`.
+    Gff3,
+    /// BED with at least the 3 required columns (0-based half-open).
+    Bed3,
+    /// BED with the 6 core columns (name, score, strand required).
+    Bed6,
+    /// Full 12-column BED with block structure.
+    Bed12,
+    /// Subread SAF: `GeneID Chr Start End Strand`, 1-based inclusive.
+    Saf,
+}
+
+impl AnnotationFormat {
+    /// Detects the format from a file name, stripping `.gz`.
+    /// `.bed` cannot be split into 3/6/12 columns from the name alone and
+    /// maps to [`AnnotationFormat::Bed6`].
+    pub fn detect(path: &Path) -> Result<Self> {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::Format("annotation path has no usable file name".to_string()))?;
+        let lower = name.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".gz").unwrap_or(&lower);
+        let ext = stem.rsplit_once('.').map(|(_, ext)| ext).ok_or_else(|| {
+            Error::Format(format!("cannot detect annotation format from `{name}`"))
+        })?;
+        match ext {
+            "gtf" | "gtf2" | "gff2" => Ok(Self::Gtf),
+            "gff3" | "gff" => Ok(Self::Gff3),
+            "bed" => Ok(Self::Bed6),
+            "saf" => Ok(Self::Saf),
+            _ => Err(Error::Format(format!(
+                "cannot detect annotation format from file name `{name}`"
+            ))),
+        }
+    }
+}
+
+/// One normalized annotation feature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureRecord {
+    /// Grouping identifier (e.g. gene id), exactly as written in the source.
+    pub group_id: String,
+    /// Reference sequence name, after alias mapping when one was supplied.
+    pub chr: String,
+    /// Normalized 0-based inclusive-exclusive span start.
+    pub start: u64,
+    /// Normalized 0-based inclusive-exclusive span end.
+    pub end: u64,
+    /// Strand of the feature.
+    pub strand: Strand,
+    /// Feature type as written in the source (or supplied for BED).
+    pub feature_type: String,
+    /// Parsed attributes (GTF/GFF3); empty for BED and SAF.
+    pub attrs: BTreeMap<String, String>,
+    /// Covered blocks within `[start, end)`; a single interval except BED12.
+    pub blocks: Vec<Interval>,
+    /// Parent identifiers (GFF3 `Parent`); otherwise empty.
+    pub parents: Vec<String>,
+}
+
+/// Explicit chromosome-name alias table (`from<TAB>to` per line).
+///
+/// Only listed aliases are applied; there are no automatic aliases (no
+/// implicit `chr` prefix handling, no case folding).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AliasMap {
+    map: BTreeMap<String, String>,
+}
+
+impl AliasMap {
+    /// Loads an alias table from a text file (optionally gzip-compressed).
+    /// Blank lines and lines starting with `#` are skipped.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let mut map = BTreeMap::new();
+        for line in read_lines(path)?.lines() {
+            let line = line?;
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (from, to) = line.split_once('\t').ok_or_else(|| {
+                Error::Format(format!("alias line must be `from<TAB>to`: `{line}`"))
+            })?;
+            if from.trim().is_empty() || to.trim().is_empty() {
+                return Err(Error::Format(format!(
+                    "alias line has an empty field: `{line}`"
+                )));
+            }
+            map.insert(from.trim().to_string(), to.trim().to_string());
+        }
+        Ok(Self { map })
+    }
+
+    /// The replacement for `name`, if one is listed.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.map.get(name).map(String::as_str)
+    }
+}
+
+/// Applies an alias table to a reference name, if one is supplied.
+fn apply_alias(alias: Option<&AliasMap>, chr: String) -> String {
+    match alias.and_then(|a| a.get(&chr)) {
+        Some(mapped) => mapped.to_string(),
+        None => chr,
+    }
+}
+
+/// Parses an annotation file into normalized feature records.
+///
+/// `feature_type` filters GTF/GFF3 rows by their type column and is applied
+/// to every BED record (SAF has no type column and ignores it). `group_by`
+/// names the grouping attribute for GTF/GFF3 and is ignored by BED (which
+/// always uses the `name` column) and SAF (which always uses `GeneID`).
+/// GFF3 features with several `Parent` values grouped by `Parent` produce
+/// one record per parent.
+pub fn parse(
+    path: &Path,
+    format: AnnotationFormat,
+    feature_type: &str,
+    group_by: &str,
+    alias: Option<&AliasMap>,
+) -> Result<Vec<FeatureRecord>> {
+    let lines = read_lines(path)?;
+    match format {
+        AnnotationFormat::Gtf => parse_gtf(lines, feature_type, group_by, alias),
+        AnnotationFormat::Gff3 => parse_gff3(lines, feature_type, group_by, alias),
+        AnnotationFormat::Saf => parse_saf(lines, alias),
+        AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
+            parse_bed(lines, format, feature_type)
+        }
+    }
+}
+
+/// Opens a possibly gzip-compressed text file with buffered line reading.
+fn read_lines(path: &Path) -> Result<Box<dyn BufRead>> {
+    let file = File::open(path)?;
+    let gz = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gz"));
+    if gz {
+        Ok(Box::new(BufReader::new(MultiGzDecoder::new(file))))
+    } else {
+        Ok(Box::new(BufReader::new(file)))
+    }
+}
+
+/// Parses `+`/`-`/`.` strand fields.
+fn parse_strand(field: &str, context: &str) -> Result<Strand> {
+    match field {
+        "+" => Ok(Strand::Forward),
+        "-" => Ok(Strand::Reverse),
+        "." => Ok(Strand::Unknown),
+        other => Err(Error::Format(format!(
+            "{context}: invalid strand `{other}`"
+        ))),
+    }
+}
+
+/// Converts a 1-based inclusive span to 0-based half-open, validating it.
+fn one_based_span(start_text: &str, end_text: &str, context: &str) -> Result<(u64, u64)> {
+    let start: u64 = start_text
+        .parse()
+        .map_err(|_| Error::Format(format!("{context}: invalid start `{start_text}`")))?;
+    let end: u64 = end_text
+        .parse()
+        .map_err(|_| Error::Format(format!("{context}: invalid end `{end_text}`")))?;
+    if start < 1 {
+        return Err(Error::InvalidCoordinate(format!(
+            "{context}: 1-based start must be at least 1, got {start}"
+        )));
+    }
+    if start > end {
+        return Err(Error::InvalidCoordinate(format!(
+            "{context}: start {start} is greater than end {end}"
+        )));
+    }
+    Ok((start - 1, end))
+}
+
+fn tab_fields<'a>(line: &'a str, expected: usize, context: &str) -> Result<Vec<&'a str>> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() != expected {
+        return Err(Error::Format(format!(
+            "{context}: expected {expected} tab-separated columns, found {}",
+            fields.len()
+        )));
+    }
+    Ok(fields)
+}
+
+/// GTF attribute parser: `key "value";` fields separated by `;`.
+///
+/// Unquoted values, as written by common producers, are accepted.
+/// shortcut: GTF attribute values keep backslash escapes as-is; upgrade
+/// when escaped quotes or tabs appear in real inputs.
+fn parse_gtf_attributes(text: &str) -> Result<BTreeMap<String, String>> {
+    let mut attrs = BTreeMap::new();
+    for field in text.split(';') {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = field.split_once(char::is_whitespace) else {
+            return Err(Error::Format(format!("malformed GTF attribute `{field}`")));
+        };
+        let key = key.trim();
+        let mut value = value.trim();
+        if value.is_empty() {
+            return Err(Error::Format(format!("GTF attribute `{key}` has no value")));
+        }
+        if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+            value = &value[1..value.len() - 1];
+        }
+        attrs.insert(key.to_string(), value.to_string());
+    }
+    Ok(attrs)
+}
+
+/// Percent-decodes a GFF3 attribute component.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16)
+        {
+            out.push(value);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// GFF3 attribute parser: `key=value;` fields, percent-decoded, with
+/// comma-separated lists joined for storage and split for `Parent`.
+fn parse_gff3_attributes(text: &str) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+    let mut attrs = BTreeMap::new();
+    let mut parents = Vec::new();
+    for field in text.split(';') {
+        let field = field.trim();
+        if field.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = field.split_once('=') else {
+            return Err(Error::Format(format!("malformed GFF3 attribute `{field}`")));
+        };
+        let key = percent_decode(key.trim());
+        if key.is_empty() {
+            return Err(Error::Format(format!(
+                "GFF3 attribute has an empty key: `{field}`"
+            )));
+        }
+        let parts: Vec<String> = value.split(',').map(percent_decode).collect();
+        if key == "Parent" {
+            parents.extend(parts.iter().cloned());
+        }
+        attrs.insert(key, parts.join(","));
+    }
+    Ok((attrs, parents))
+}
+
+fn parse_gtf(
+    lines: Box<dyn BufRead>,
+    feature_type: &str,
+    group_by: &str,
+    alias: Option<&AliasMap>,
+) -> Result<Vec<FeatureRecord>> {
+    let mut records = Vec::new();
+    for line in lines.lines() {
+        let line = line?;
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields = tab_fields(line, 9, "GTF")?;
+        if fields[2] != feature_type {
+            continue;
+        }
+        let context = format!("GTF record {}", records.len() + 1);
+        let (start, end) = one_based_span(fields[3], fields[4], &context)?;
+        let strand = parse_strand(fields[6], &context)?;
+        let attrs = parse_gtf_attributes(fields[8])?;
+        let Some(group_id) = attrs.get(group_by) else {
+            return Err(Error::Format(format!(
+                "{context}: `{}` feature is missing the `{group_by}` attribute",
+                fields[2]
+            )));
+        };
+        records.push(FeatureRecord {
+            group_id: group_id.clone(),
+            chr: apply_alias(alias, fields[0].to_string()),
+            start,
+            end,
+            strand,
+            feature_type: fields[2].to_string(),
+            attrs,
+            blocks: vec![Interval::new(start, end)?],
+            parents: Vec::new(),
+        });
+    }
+    Ok(records)
+}
+
+fn parse_gff3(
+    lines: Box<dyn BufRead>,
+    feature_type: &str,
+    group_by: &str,
+    alias: Option<&AliasMap>,
+) -> Result<Vec<FeatureRecord>> {
+    let mut records = Vec::new();
+    for line in lines.lines() {
+        let line = line?;
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.starts_with("##FASTA") {
+            return Err(Error::Unsupported(
+                "embedded FASTA in GFF3 is not supported".to_string(),
+            ));
+        }
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields = tab_fields(line, 9, "GFF3")?;
+        if fields[2] != feature_type {
+            continue;
+        }
+        let context = format!("GFF3 record {}", records.len() + 1);
+        let (start, end) = one_based_span(fields[3], fields[4], &context)?;
+        let strand = parse_strand(fields[6], &context)?;
+        if !matches!(fields[7], "." | "0" | "1" | "2") {
+            return Err(Error::Format(format!(
+                "{context}: invalid phase `{}`",
+                fields[7]
+            )));
+        }
+        let (attrs, parents) = parse_gff3_attributes(fields[8])?;
+        let Some(group_id) = attrs.get(group_by) else {
+            return Err(Error::Format(format!(
+                "{context}: `{}` feature is missing the `{group_by}` attribute",
+                fields[2]
+            )));
+        };
+        let chr = apply_alias(alias, fields[0].to_string());
+        if group_by == "Parent" {
+            if parents.is_empty() {
+                return Err(Error::Format(format!(
+                    "{context}: `{}` feature has no `Parent` to group by",
+                    fields[2]
+                )));
+            }
+            for parent in &parents {
+                records.push(FeatureRecord {
+                    group_id: parent.clone(),
+                    chr: chr.clone(),
+                    start,
+                    end,
+                    strand,
+                    feature_type: fields[2].to_string(),
+                    attrs: attrs.clone(),
+                    blocks: vec![Interval::new(start, end)?],
+                    parents: vec![parent.clone()],
+                });
+            }
+        } else {
+            records.push(FeatureRecord {
+                group_id: group_id.clone(),
+                chr,
+                start,
+                end,
+                strand,
+                feature_type: fields[2].to_string(),
+                attrs,
+                blocks: vec![Interval::new(start, end)?],
+                parents,
+            });
+        }
+    }
+    Ok(records)
+}
+
+fn parse_saf(lines: Box<dyn BufRead>, alias: Option<&AliasMap>) -> Result<Vec<FeatureRecord>> {
+    let mut records = Vec::new();
+    for line in lines.lines() {
+        let line = line?;
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields = tab_fields(line, 5, "SAF")?;
+        let context = format!("SAF record {}", records.len() + 1);
+        let (start, end) = one_based_span(fields[2], fields[3], &context)?;
+        let strand = parse_strand(fields[4], &context)?;
+        records.push(FeatureRecord {
+            group_id: fields[0].to_string(),
+            chr: apply_alias(alias, fields[1].to_string()),
+            start,
+            end,
+            strand,
+            feature_type: String::new(),
+            attrs: BTreeMap::new(),
+            blocks: vec![Interval::new(start, end)?],
+            parents: Vec::new(),
+        });
+    }
+    Ok(records)
+}
+
+fn parse_bed(
+    lines: Box<dyn BufRead>,
+    format: AnnotationFormat,
+    feature_type: &str,
+) -> Result<Vec<FeatureRecord>> {
+    let mut records = Vec::new();
+    for line in lines.lines() {
+        let line = line?;
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("track ")
+            || line.starts_with("browser ")
+        {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let context = format!("BED record {}", records.len() + 1);
+        let start: u64 = fields
+            .get(1)
+            .and_then(|f| f.parse().ok())
+            .ok_or_else(|| Error::Format(format!("{context}: invalid chromStart")))?;
+        let end: u64 = fields
+            .get(2)
+            .and_then(|f| f.parse().ok())
+            .ok_or_else(|| Error::Format(format!("{context}: invalid chromEnd")))?;
+        if start >= end {
+            return Err(Error::InvalidCoordinate(format!(
+                "{context}: chromStart {start} is not less than chromEnd {end}"
+            )));
+        }
+        let group_id = fields
+            .get(3)
+            .copied()
+            .ok_or_else(|| Error::Format(format!("{context}: missing name column for grouping")))?;
+        let strand = match fields.get(5) {
+            Some(text) => parse_strand(text, &context)?,
+            None => Strand::Unknown,
+        };
+        let blocks = match format {
+            AnnotationFormat::Bed12 => {
+                if fields.len() != 12 {
+                    return Err(Error::Format(format!(
+                        "{context}: BED12 expects 12 columns, found {}",
+                        fields.len()
+                    )));
+                }
+                parse_bed12_blocks(start, end, fields[9], fields[10], fields[11], &context)?
+            }
+            _ => vec![Interval::new(start, end)?],
+        };
+        records.push(FeatureRecord {
+            group_id: group_id.to_string(),
+            chr: fields[0].to_string(),
+            start,
+            end,
+            strand,
+            feature_type: feature_type.to_string(),
+            attrs: BTreeMap::new(),
+            blocks,
+            parents: Vec::new(),
+        });
+    }
+    Ok(records)
+}
+
+/// Builds BED12 block intervals from chromStart, blockCount, blockSizes and
+/// blockStarts, validating count, ordering and containment.
+fn parse_bed12_blocks(
+    chrom_start: u64,
+    chrom_end: u64,
+    count_text: &str,
+    sizes_text: &str,
+    starts_text: &str,
+    context: &str,
+) -> Result<Vec<Interval>> {
+    let count: usize = count_text
+        .parse()
+        .map_err(|_| Error::Format(format!("{context}: invalid blockCount `{count_text}`")))?;
+    let starts = parse_comma_list(starts_text, context, "blockStarts")?;
+    let sizes = parse_comma_list(sizes_text, context, "blockSizes")?;
+    if starts.len() != count || sizes.len() != count {
+        return Err(Error::Format(format!(
+            "{context}: blockCount {count} does not match {} blockStarts and {} blockSizes",
+            starts.len(),
+            sizes.len()
+        )));
+    }
+    let mut blocks = Vec::with_capacity(count);
+    let mut previous_start = 0u64;
+    for (i, (offset, size)) in starts.iter().zip(&sizes).enumerate() {
+        if *size == 0 {
+            return Err(Error::Format(format!(
+                "{context}: block {i} has zero length"
+            )));
+        }
+        if i > 0 && *offset < previous_start {
+            return Err(Error::Format(format!(
+                "{context}: blockStarts are not sorted"
+            )));
+        }
+        previous_start = *offset;
+        let block_start = chrom_start
+            .checked_add(*offset)
+            .and_then(|s| s.checked_add(*size))
+            .ok_or_else(|| Error::InvalidCoordinate(format!("{context}: block {i} overflows")))?;
+        if block_start > chrom_end {
+            return Err(Error::Format(format!(
+                "{context}: block {i} extends past chromEnd {chrom_end}"
+            )));
+        }
+        blocks.push(Interval::new(chrom_start + offset, block_start)?);
+    }
+    Ok(blocks)
+}
+
+/// Splits a comma-separated BED list of numbers.
+fn parse_comma_list(text: &str, context: &str, name: &str) -> Result<Vec<u64>> {
+    let mut values = Vec::new();
+    for part in text.split(',') {
+        if part.is_empty() {
+            continue;
+        }
+        values.push(
+            part.parse()
+                .map_err(|_| Error::Format(format!("{context}: invalid {name} entry `{part}`")))?,
+        );
+    }
+    Ok(values)
+}
+
+/// Converts a SAM POS value to a 0-based position. `POS = 0` marks an
+/// unmapped record and yields `None`; negative values are invalid.
+pub fn sam_pos_to_zero_based(pos: i64) -> Result<Option<u64>> {
+    match pos {
+        0 => Ok(None),
+        p if p < 0 => Err(Error::InvalidCoordinate(format!("SAM POS {p} is negative"))),
+        p => Ok(Some((p - 1) as u64)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const TMP: &str = "tests/tmp";
+
+    fn write_fixture(name: &str, contents: &[u8]) -> String {
+        fs::create_dir_all(TMP).expect("create tests/tmp");
+        let path = format!("{TMP}/{name}");
+        fs::write(&path, contents).expect("write fixture");
+        path
+    }
+
+    fn parse_file(name: &str, format: AnnotationFormat) -> Result<Vec<FeatureRecord>> {
+        parse(
+            Path::new(&format!("{TMP}/{name}")),
+            format,
+            "exon",
+            "gene_id",
+            None,
+        )
+    }
+
+    fn iv(start: u64, end: u64) -> Interval {
+        Interval::new(start, end).expect("valid test interval")
+    }
+
+    #[test]
+    fn detect_maps_extensions() {
+        assert!(matches!(
+            AnnotationFormat::detect(Path::new("a/b.gtf")),
+            Ok(AnnotationFormat::Gtf)
+        ));
+        assert!(matches!(
+            AnnotationFormat::detect(Path::new("x.gtf.gz")),
+            Ok(AnnotationFormat::Gtf)
+        ));
+        assert!(matches!(
+            AnnotationFormat::detect(Path::new("x.gff3")),
+            Ok(AnnotationFormat::Gff3)
+        ));
+        assert!(matches!(
+            AnnotationFormat::detect(Path::new("x.GFF.gz")),
+            Ok(AnnotationFormat::Gff3)
+        ));
+        assert!(matches!(
+            AnnotationFormat::detect(Path::new("x.bed")),
+            Ok(AnnotationFormat::Bed6)
+        ));
+        assert!(matches!(
+            AnnotationFormat::detect(Path::new("x.saf")),
+            Ok(AnnotationFormat::Saf)
+        ));
+        assert!(AnnotationFormat::detect(Path::new("x.txt")).is_err());
+        assert!(AnnotationFormat::detect(Path::new("noext")).is_err());
+    }
+
+    #[test]
+    fn sam_pos_conversion() {
+        assert!(matches!(sam_pos_to_zero_based(0), Ok(None)));
+        assert!(matches!(sam_pos_to_zero_based(1), Ok(Some(0))));
+        assert!(matches!(
+            sam_pos_to_zero_based(4_000_000),
+            Ok(Some(3_999_999))
+        ));
+        assert!(sam_pos_to_zero_based(-1).is_err());
+    }
+
+    #[test]
+    fn gtf_coordinates_and_attributes() {
+        let path = write_fixture(
+            "genes.gtf",
+            b"chr1\tsrc\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n\
+              chr1\tsrc\tCDS\t50\t60\t.\t-\t0\tgene_id \"G1\";\n",
+        );
+        let records = parse(
+            Path::new(&path),
+            AnnotationFormat::Gtf,
+            "exon",
+            "gene_id",
+            None,
+        )
+        .expect("parse");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].group_id, "G1");
+        assert_eq!(records[0].chr, "chr1");
+        assert_eq!(records[0].start, 100);
+        assert_eq!(records[0].end, 200);
+        assert_eq!(records[0].strand, Strand::Forward);
+        assert_eq!(records[0].blocks, vec![iv(100, 200)]);
+        assert_eq!(
+            records[0].attrs.get("transcript_id").map(String::as_str),
+            Some("T1")
+        );
+        // Non-exon rows are filtered, so unquoted CDS rows never parse.
+        assert!(records[0].attrs.contains_key("gene_id"));
+    }
+
+    #[test]
+    fn gtf_malformed_attributes_error() {
+        write_fixture("bad.gtf", b"chr1\tsrc\texon\t101\t200\t.\t+\t.\tgene_id;\n");
+        assert!(parse_file("bad.gtf", AnnotationFormat::Gtf).is_err());
+        let path = write_fixture("bad2.gtf", b"chr1\tsrc\texon\t101\t200\t.\t+\t.\tnovalue\n");
+        let err = parse(
+            Path::new(&path),
+            AnnotationFormat::Gtf,
+            "exon",
+            "gene_id",
+            None,
+        )
+        .expect_err("malformed attributes must fail");
+        assert!(matches!(err, Error::Format(_)), "{err:?}");
+    }
+
+    #[test]
+    fn gtf_missing_group_attribute_errors() {
+        let path = write_fixture(
+            "nogroup.gtf",
+            b"chr1\tsrc\texon\t101\t200\t.\t+\t.\ttranscript_id \"T1\";\n",
+        );
+        let err = parse(
+            Path::new(&path),
+            AnnotationFormat::Gtf,
+            "exon",
+            "gene_id",
+            None,
+        )
+        .expect_err("missing gene_id must fail");
+        assert!(matches!(err, Error::Format(_)), "{err:?}");
+    }
+
+    #[test]
+    fn gtf_rejects_zero_start_and_inverted_span() {
+        write_fixture(
+            "zero.gtf",
+            b"chr1\tsrc\texon\t0\t200\t.\t+\t.\tgene_id \"G\";\n",
+        );
+        assert!(parse_file("zero.gtf", AnnotationFormat::Gtf).is_err());
+        write_fixture(
+            "inverted.gtf",
+            b"chr1\tsrc\texon\t200\t100\t.\t+\t.\tgene_id \"G\";\n",
+        );
+        assert!(parse_file("inverted.gtf", AnnotationFormat::Gtf).is_err());
+    }
+
+    #[test]
+    fn gtf_gzip_is_decoded() {
+        let plain = b"chr1\tsrc\texon\t1\t9\t.\t-\t.\tgene_id \"GZ\";\n".to_vec();
+        let encoded = gzip_encode(&plain);
+        write_fixture("genes.gtf.gz", &encoded);
+        let records = parse_file("genes.gtf.gz", AnnotationFormat::Gtf).expect("parse");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].strand, Strand::Reverse);
+        assert_eq!(records[0].start, 0);
+        assert_eq!(records[0].end, 9);
+        assert_eq!(records[0].group_id, "GZ");
+        assert!(!encoded.is_empty());
+    }
+
+    #[test]
+    fn gff3_parents_and_percent_decoding() {
+        // Two parents on one exon; %20 inside a parent id.
+        let path = write_fixture(
+            "genes.gff3",
+            b"chr1\t.\texon\t11\t30\t.\t+\t.\tID=ex1;Parent=tA,tB%20x\n\
+              chr1\t.\texon\t41\t60\t.\t.\t.\tID=ex2;Parent=tA\n",
+        );
+        let records = parse(
+            Path::new(&path),
+            AnnotationFormat::Gff3,
+            "exon",
+            "Parent",
+            None,
+        )
+        .expect("parse");
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].group_id, "tA");
+        assert_eq!(records[1].group_id, "tB x");
+        assert_eq!(records[0].start, 10);
+        assert_eq!(records[0].end, 30);
+        assert_eq!(records[1].parents, vec!["tB x"]);
+        assert_eq!(records[2].group_id, "tA");
+    }
+
+    #[test]
+    fn gff3_group_by_id_keeps_joined_value() {
+        let path = write_fixture(
+            "byid.gff3",
+            b"chr2\t.\texon\t1\t5\t.\t+\t.\tID=E1;Parent=P1\n",
+        );
+        let records =
+            parse(Path::new(&path), AnnotationFormat::Gff3, "exon", "ID", None).expect("parse");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].group_id, "E1");
+        assert_eq!(records[0].parents, vec!["P1"]);
+    }
+
+    #[test]
+    fn gff3_rejects_malformed_attributes() {
+        let path = write_fixture("bad.gff3", b"chr1\t.\texon\t1\t5\t.\t+\t.\tIDnovalue\n");
+        let err = parse(Path::new(&path), AnnotationFormat::Gff3, "exon", "ID", None)
+            .expect_err("malformed attribute must fail");
+        assert!(matches!(err, Error::Format(_)), "{err:?}");
+    }
+
+    #[test]
+    fn saf_coordinates() {
+        // SAF files have no header row: all five columns are data.
+        let path = write_fixture(
+            "genes.saf",
+            b"G1\tchr7\t1001\t2000\t+\nG2\tchrX\t50\t60\t-\n",
+        );
+        let records = parse(
+            Path::new(&path),
+            AnnotationFormat::Saf,
+            "exon",
+            "gene_id",
+            None,
+        )
+        .expect("parse");
+        assert_eq!(records[0].group_id, "G1");
+        assert_eq!(records[0].start, 1000);
+        assert_eq!(records[0].end, 2000);
+        assert_eq!(records[1].group_id, "G2");
+        assert_eq!(records[1].strand, Strand::Reverse);
+        assert_eq!(records.len(), 2);
+    }
+
+    #[test]
+    fn saf_rejects_inverted_span_and_bad_strand() {
+        let path = write_fixture("inverted.saf", b"G2\tchrX\t50\t40\t-\n");
+        assert!(
+            parse(
+                Path::new(&path),
+                AnnotationFormat::Saf,
+                "exon",
+                "gene_id",
+                None
+            )
+            .is_err()
+        );
+        let path = write_fixture("strand.saf", b"G1\tchr7\t1001\t2000\t?\n");
+        assert!(
+            parse(
+                Path::new(&path),
+                AnnotationFormat::Saf,
+                "exon",
+                "gene_id",
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bed6_passes_coordinates_through() {
+        let path = write_fixture(
+            "genes.bed6",
+            b"chr1\t100\t200\tname1\t0\t+\nchr2\t300\t400\tname2\t0\t-\n",
+        );
+        let records = parse(
+            Path::new(&path),
+            AnnotationFormat::Bed6,
+            "exon",
+            "name",
+            None,
+        )
+        .expect("parse");
+        assert_eq!(records[0].start, 100);
+        assert_eq!(records[0].end, 200);
+        assert_eq!(records[0].group_id, "name1");
+        assert_eq!(records[0].strand, Strand::Forward);
+        assert_eq!(records[1].strand, Strand::Reverse);
+        assert_eq!(records[0].blocks, vec![iv(100, 200)]);
+    }
+
+    #[test]
+    fn bed12_block_structure() {
+        // chromStart=100, chromEnd=400, blocks 50/30/20 at offsets 0,150,280.
+        let path = write_fixture(
+            "genes.bed12",
+            b"chr1\t100\t400\tgene\t0\t+\t100\t400\t0\t3\t50,30,20,\t0,150,280,\n",
+        );
+        let records = parse(
+            Path::new(&path),
+            AnnotationFormat::Bed12,
+            "exon",
+            "name",
+            None,
+        )
+        .expect("parse");
+        assert_eq!(
+            records[0].blocks,
+            vec![iv(100, 150), iv(250, 280), iv(380, 400)]
+        );
+        assert_eq!(records[0].start, 100);
+        assert_eq!(records[0].end, 400);
+    }
+
+    #[test]
+    fn bed12_validation_errors() {
+        // Block extends past chromEnd.
+        let path = write_fixture(
+            "bad1.bed12",
+            b"chr1\t100\t120\tg\t0\t+\t100\t120\t0\t1\t50,\t0,\n",
+        );
+        assert!(
+            parse(
+                Path::new(&path),
+                AnnotationFormat::Bed12,
+                "exon",
+                "name",
+                None
+            )
+            .is_err()
+        );
+        // Count mismatch.
+        let path = write_fixture(
+            "bad2.bed12",
+            b"chr1\t100\t400\tg\t0\t+\t100\t400\t0\t2\t50,30,\t0,\n",
+        );
+        assert!(
+            parse(
+                Path::new(&path),
+                AnnotationFormat::Bed12,
+                "exon",
+                "name",
+                None
+            )
+            .is_err()
+        );
+        // Unsorted starts.
+        let path = write_fixture(
+            "bad3.bed12",
+            b"chr1\t100\t400\tg\t0\t+\t100\t400\t0\t2\t50,30,\t150,0,\n",
+        );
+        assert!(
+            parse(
+                Path::new(&path),
+                AnnotationFormat::Bed12,
+                "exon",
+                "name",
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn bed_requires_name_column() {
+        let path = write_fixture("plain.bed", b"chr1\t100\t200\n");
+        let err = parse(
+            Path::new(&path),
+            AnnotationFormat::Bed3,
+            "exon",
+            "name",
+            None,
+        )
+        .expect_err("BED without a name column must fail grouping");
+        assert!(matches!(err, Error::Format(_)), "{err:?}");
+    }
+
+    #[test]
+    fn alias_map_applies_only_listed_names() {
+        let path = write_fixture("alias.tsv", b"# comment\n1\tchr1\n\n2\tchr2\n");
+        let alias = AliasMap::from_file(Path::new(&path)).expect("aliases");
+        assert_eq!(alias.get("1"), Some("chr1"));
+        assert_eq!(alias.get("chr1"), None);
+        assert_eq!(alias.get("2"), Some("chr2"));
+
+        let path = write_fixture(
+            "aliased.gtf",
+            b"1\tsrc\texon\t1\t9\t.\t+\t.\tgene_id \"G\";\n",
+        );
+        let records = parse(
+            Path::new(&path),
+            AnnotationFormat::Gtf,
+            "exon",
+            "gene_id",
+            Some(&alias),
+        )
+        .expect("parse");
+        assert_eq!(records[0].chr, "chr1");
+
+        let path = write_fixture(
+            "unaliased.gtf",
+            b"chr9\tsrc\texon\t1\t9\t.\t+\t.\tgene_id \"G\";\n",
+        );
+        let records = parse(
+            Path::new(&path),
+            AnnotationFormat::Gtf,
+            "exon",
+            "gene_id",
+            Some(&alias),
+        )
+        .expect("parse");
+        assert_eq!(records[0].chr, "chr9");
+    }
+
+    #[test]
+    fn alias_file_requires_two_columns() {
+        let path = write_fixture("bad_alias.tsv", b"onlyone\n");
+        assert!(AliasMap::from_file(Path::new(&path)).is_err());
+    }
+
+    #[test]
+    fn gff3_embedded_fasta_is_unsupported() {
+        let path = write_fixture("fasta.gff3", b"##FASTA\n>chr1\nACGT\n");
+        let err = parse(Path::new(&path), AnnotationFormat::Gff3, "exon", "ID", None)
+            .expect_err("embedded FASTA must be rejected");
+        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    }
+
+    /// Minimal gzip encoder for the fixture helper: stores one raw-deflate
+    /// member produced by flate2 itself via the compressor.
+    fn gzip_encode(data: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(data).expect("gzip write");
+        encoder.finish().expect("gzip finish")
+    }
+}

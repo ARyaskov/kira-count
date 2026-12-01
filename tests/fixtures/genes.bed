@@ -1,0 +1,4 @@
+#two genes: G1 (+) with two blocks, G2 (-) with one block (0-based half-open)
+chr1	100	300	G1	0	+
+chr1	500	700	G1	0	+
+chr1	900	1100	G2	0	-

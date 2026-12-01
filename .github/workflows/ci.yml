@@ -1,0 +1,87 @@
+# kira-count CI. Example config; this workflow was NOT run here.
+# Rust 1.100.1 is provisioned in CI only: only 1.100.0 is installed locally
+# in the development environment, and no toolchain is installed in the
+# environment where this file was written. Treat the 1.100.1 entry as the
+# CI-matrix target the spec asks for (see README.md Status).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: never
+  # NO target-cpu=native: the release binary must stay portable
+  # (SIMD dispatch is runtime-detected; see docs/ALGORITHMS.md).
+  RUSTFLAGS: ""
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            rust: "1.100.0"
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            rust: "1.100.1"
+          # aarch64 cross-compilation entries are EXAMPLE CONFIG, not
+          # verified in the authoring environment.
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            rust: "1.100.0"
+            cross: true
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            rust: "1.100.1"
+            cross: true
+          - os: macos-13
+            target: x86_64-apple-darwin
+            rust: "1.100.0"
+          - os: macos-14
+            target: aarch64-apple-darwin
+            rust: "1.100.0"
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rust: "1.100.0"
+          # Windows/aarch64 cross-compilation: EXAMPLE CONFIG, not verified
+          # in the authoring environment.
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            rust: "1.100.0"
+            cross: true
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain ${{ matrix.rust }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.rust }}
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - name: Install cross-compiler (linux aarch64 only)
+        if: matrix.cross && runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: cargo fmt --check
+        run: cargo fmt --check
+
+      - name: cargo clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: cargo test --locked
+        run: cargo test --locked --all-features
+
+      - name: cargo build --release
+        run: cargo build --release --locked
+        env:
+          # Portable release binaries for all matrix targets.
+          # NO target-cpu=native, no target-feature flags.
+          RUSTFLAGS: ""
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc

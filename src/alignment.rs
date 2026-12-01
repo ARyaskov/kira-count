@@ -1,0 +1,1423 @@
+//! Alignment input: SAM text and BAM (BGZF) readers producing normalized
+//! records.
+//!
+//! Positions are 0-based (`None` when unmapped). BAM decoding is lazy: the
+//! raw record block is read into the caller's scratch buffer and only
+//! refID, POS, flag, MAPQ, CIGAR, mate fields, TLEN and the NH/CB/UB tags
+//! are decoded; SEQ/QUAL bytes are skipped by offset arithmetic and never
+//! materialized. Records spanning BGZF block boundaries are handled by the
+//! BGZF reader.
+//!
+//! Backend: `noodles-bgzf` 0.53.0 decompression plus `noodles-bam` 0.99.0
+//! magic verification and SAM-header parsing, with manual little-endian
+//! record-field decoding. Deviation note: the noodles record buffers
+//! materialize SEQ/QUAL for every record, which this crate deliberately
+//! avoids, so record fields are parsed directly from the raw block per the
+//! BAM specification.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::Path;
+
+use noodles_bam as bam;
+use noodles_bgzf as bgzf;
+
+use crate::annotation::sam_pos_to_zero_based;
+use crate::cigar::Cigar;
+use crate::error::{Error, Result};
+
+/// Reference sequence names in header order (index = ref id).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Header {
+    /// `@SQ SN` values, or BAM binary reference names, in order.
+    pub ref_names: Vec<String>,
+}
+
+impl Header {
+    /// The reference id for `name`, or `None` when absent.
+    pub fn ref_id(&self, name: &str) -> Option<u32> {
+        self.ref_names
+            .iter()
+            .position(|n| n == name)
+            .map(|i| i as u32)
+    }
+}
+
+/// One normalized alignment record.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AlignmentRecord {
+    /// QNAME as written in the source (empty only for corrupt input).
+    pub qname: String,
+    /// Raw SAM FLAG bits.
+    pub flag: u16,
+    /// Reference id (`None` when unmapped or unknown).
+    pub ref_id: Option<u32>,
+    /// 0-based alignment start (`None` when unmapped).
+    pub pos: Option<u64>,
+    /// MAPQ (`None` when 255/unavailable).
+    pub mapq: Option<u8>,
+    /// Parsed CIGAR (`None` when `*` or empty).
+    pub cigar: Option<Cigar>,
+    /// Mate reference id (`None` when absent).
+    pub mate_ref_id: Option<u32>,
+    /// Mate position, 0-based (`None` when absent).
+    pub mate_pos: Option<u64>,
+    /// Template length.
+    pub tlen: i32,
+    /// `NH` tag (`None` when missing; missing is not "unique").
+    pub nh: Option<u32>,
+    /// `CB` cell barcode tag.
+    pub cb: Option<String>,
+    /// `UB` UMI tag.
+    pub ub: Option<String>,
+}
+
+/// SAM FLAG bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SamFlags(pub u16);
+
+impl SamFlags {
+    /// Raw flag bits.
+    pub fn bits(self) -> u16 {
+        self.0
+    }
+    /// `0x1` paired.
+    pub fn paired(self) -> bool {
+        self.0 & 0x1 != 0
+    }
+    /// `0x2` proper pair.
+    pub fn proper_pair(self) -> bool {
+        self.0 & 0x2 != 0
+    }
+    /// `0x4` unmapped.
+    pub fn unmapped(self) -> bool {
+        self.0 & 0x4 != 0
+    }
+    /// `0x8` mate unmapped.
+    pub fn mate_unmapped(self) -> bool {
+        self.0 & 0x8 != 0
+    }
+    /// `0x10` reverse complemented.
+    pub fn reverse(self) -> bool {
+        self.0 & 0x10 != 0
+    }
+    /// `0x20` mate reverse complemented.
+    pub fn mate_reverse(self) -> bool {
+        self.0 & 0x20 != 0
+    }
+    /// `0x40` first segment.
+    pub fn read1(self) -> bool {
+        self.0 & 0x40 != 0
+    }
+    /// `0x80` last segment.
+    pub fn read2(self) -> bool {
+        self.0 & 0x80 != 0
+    }
+    /// `0x100` secondary alignment.
+    pub fn secondary(self) -> bool {
+        self.0 & 0x100 != 0
+    }
+    /// `0x200` QC failure.
+    pub fn qc_fail(self) -> bool {
+        self.0 & 0x200 != 0
+    }
+    /// `0x400` duplicate.
+    pub fn duplicate(self) -> bool {
+        self.0 & 0x400 != 0
+    }
+    /// `0x800` supplementary alignment.
+    pub fn supplementary(self) -> bool {
+        self.0 & 0x800 != 0
+    }
+}
+
+/// Alignment input format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaderKind {
+    /// SAM text.
+    Sam,
+    /// BAM (BGZF-compressed binary).
+    Bam,
+}
+
+/// Sequential alignment reader over SAM text or BAM.
+#[derive(Debug)]
+pub struct Reader {
+    /// Parsed header with reference names in order.
+    pub header: Header,
+    kind: ReaderKind,
+    inner: Inner,
+    /// Reference names observed in records but absent from the header.
+    unknown_refs: BTreeSet<String>,
+    /// SAM-only name-to-id lookup; empty for BAM.
+    sam_ref_index: HashMap<String, u32>,
+}
+
+enum Inner {
+    Sam {
+        input: Box<dyn BufRead>,
+        pending: Option<String>,
+    },
+    Bam {
+        input: bgzf::io::Reader<Box<dyn BufRead>>,
+    },
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Inner::Sam { .. } => f.write_str("Sam"),
+            Inner::Bam { .. } => f.write_str("Bam"),
+        }
+    }
+}
+
+/// One raw record read from the stream, before decoding.
+enum RawRecord {
+    /// A complete SAM text line.
+    Sam(String),
+    /// A BAM record block copied into `scratch[4..4 + len]`.
+    BamBlock { len: usize },
+}
+
+impl Reader {
+    /// Opens an alignment reader.
+    ///
+    /// `path` `None` or `-` reads stdin, which requires `stdin_ok`.
+    /// `hint` (`"sam"`/`"bam"`, case insensitive) selects the format
+    /// explicitly; without a hint the leading magic bytes decide (`0x1f8b`
+    /// gzip/BGZF, `BAM\1`, otherwise SAM text). On stdin without a hint,
+    /// detection blocks until four bytes or EOF arrive.
+    pub fn open(path: Option<&Path>, hint: Option<&str>, stdin_ok: bool) -> Result<Self> {
+        let kind = match hint {
+            Some(text) => Some(match text.to_ascii_lowercase().as_str() {
+                "sam" => ReaderKind::Sam,
+                "bam" => ReaderKind::Bam,
+                other => {
+                    return Err(Error::Config(format!(
+                        "unknown alignment format hint `{other}`"
+                    )));
+                }
+            }),
+            None => None,
+        };
+
+        let input: Box<dyn BufRead> = match path {
+            Some(p) if p.as_os_str() != "-" => {
+                let file = File::open(p)?;
+                Box::new(BufReader::new(file))
+            }
+            _ => {
+                if !stdin_ok {
+                    return Err(Error::Config(
+                        "stdin input requires explicit opt-in".to_string(),
+                    ));
+                }
+                Box::new(std::io::stdin().lock())
+            }
+        };
+
+        match kind {
+            Some(kind) => Self::from_stream(kind, input),
+            None => Self::from_detected(input),
+        }
+    }
+
+    /// Builds a reader, detecting SAM vs BAM from the leading magic bytes.
+    pub(crate) fn from_detected(mut input: Box<dyn BufRead>) -> Result<Self> {
+        let mut magic = Vec::with_capacity(4);
+        while magic.len() < 4 {
+            let buffered = input.fill_buf()?;
+            if buffered.is_empty() {
+                break;
+            }
+            let take = (4 - magic.len()).min(buffered.len());
+            magic.extend_from_slice(&buffered[..take]);
+            input.consume(take);
+        }
+        if magic.starts_with(b"BAM\x01") {
+            return Err(Error::Unsupported(
+                "uncompressed BAM is not supported; BGZF-compressed BAM required".to_string(),
+            ));
+        }
+        let kind = if magic.starts_with(&[0x1f, 0x8b]) {
+            ReaderKind::Bam
+        } else {
+            ReaderKind::Sam
+        };
+        let prefixed = Box::new(Prefixed {
+            prefix: magic,
+            pos: 0,
+            inner: input,
+        });
+        Self::from_stream(kind, prefixed)
+    }
+
+    /// Builds a reader with an explicit format.
+    pub(crate) fn from_stream(kind: ReaderKind, mut input: Box<dyn BufRead>) -> Result<Self> {
+        match kind {
+            ReaderKind::Bam => {
+                let bgzf_input = bgzf::io::Reader::new(input);
+                let mut bam_reader = bam::io::Reader::from(bgzf_input);
+                let sam_header = bam_reader.read_header()?;
+                let ref_names: Vec<String> = sam_header
+                    .reference_sequences()
+                    .keys()
+                    .map(|name| String::from_utf8_lossy(name).into_owned())
+                    .collect();
+                let input = bam_reader.into_inner();
+                Ok(Self {
+                    header: Header { ref_names },
+                    kind,
+                    inner: Inner::Bam { input },
+                    unknown_refs: BTreeSet::new(),
+                    sam_ref_index: HashMap::new(),
+                })
+            }
+            ReaderKind::Sam => {
+                let mut ref_names = Vec::new();
+                let mut pending = None;
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let read = input.read_line(&mut line)?;
+                    if read == 0 {
+                        break;
+                    }
+                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                    if trimmed.starts_with('@') {
+                        if trimmed.starts_with("@SQ")
+                            && let Some(name) = sam_sq_name(trimmed)?
+                        {
+                            ref_names.push(name);
+                        }
+                    } else {
+                        pending = Some(trimmed.to_string());
+                        break;
+                    }
+                }
+                let sam_ref_index: HashMap<String, u32> = ref_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| (name.clone(), i as u32))
+                    .collect();
+                Ok(Self {
+                    header: Header { ref_names },
+                    kind,
+                    inner: Inner::Sam { input, pending },
+                    unknown_refs: BTreeSet::new(),
+                    sam_ref_index,
+                })
+            }
+        }
+    }
+
+    /// Reads the next raw record into memory; `None` at end of stream.
+    fn read_raw(&mut self, scratch: &mut Vec<u8>) -> Result<Option<RawRecord>> {
+        match &mut self.inner {
+            Inner::Sam { input, pending } => {
+                let mut line = pending.take().unwrap_or_default();
+                loop {
+                    // Blank lines are ignored; comments (`@` lines) are
+                    // tolerated anywhere, including after the first record.
+                    if !line.is_empty() && !line.starts_with('@') {
+                        return Ok(Some(RawRecord::Sam(line)));
+                    }
+                    line.clear();
+                    let read = input.read_line(&mut line)?;
+                    if read == 0 {
+                        return Ok(None);
+                    }
+                    let trimmed_len = line.trim_end_matches(['\r', '\n']).len();
+                    line.truncate(trimmed_len);
+                }
+            }
+            Inner::Bam { input } => {
+                scratch.clear();
+                // A clean end of stream (zero bytes) ends the sequence; a
+                // partially read block-size field means truncated input.
+                scratch.resize(4, 0);
+                let mut got = 0usize;
+                while got < 4 {
+                    match input.read(&mut scratch[got..4])? {
+                        0 => {
+                            return if got == 0 {
+                                Ok(None)
+                            } else {
+                                Err(Error::Corrupt(format!(
+                                    "BAM record block size truncated after {got} of 4 bytes"
+                                )))
+                            };
+                        }
+                        n => got += n,
+                    }
+                }
+                let block_size =
+                    u32::from_le_bytes(scratch[..4].try_into().expect("scratch holds 4 bytes"))
+                        as usize;
+                if block_size == 0 {
+                    return Ok(None);
+                }
+                if block_size < 32 {
+                    return Err(Error::Corrupt(format!(
+                        "BAM record block size {block_size} is smaller than the fixed part"
+                    )));
+                }
+                scratch.resize(4 + block_size, 0);
+                input.read_exact(&mut scratch[4..])?;
+                Ok(Some(RawRecord::BamBlock { len: block_size }))
+            }
+        }
+    }
+
+    /// Reads the next record; `None` at end of stream. `scratch` is reused
+    /// as the raw record buffer for BAM.
+    ///
+    /// # Errors
+    /// Returns errors for truncated or corrupt input; never panics on
+    /// malformed data.
+    pub fn next_record(&mut self, scratch: &mut Vec<u8>) -> Result<Option<AlignmentRecord>> {
+        let Some(raw) = self.read_raw(scratch)? else {
+            return Ok(None);
+        };
+        match raw {
+            RawRecord::Sam(line) => {
+                let (record, unknown) = parse_sam_line(&line, &self.sam_ref_index)?;
+                for name in unknown {
+                    self.unknown_refs.insert(name);
+                }
+                Ok(Some(record))
+            }
+            RawRecord::BamBlock { len } => {
+                let record = decode_bam_record(&scratch[4..4 + len], &self.header)?;
+                Ok(Some(record))
+            }
+        }
+    }
+
+    /// Reference names observed in records but missing from the header.
+    pub fn unknown_references(&self) -> &BTreeSet<String> {
+        &self.unknown_refs
+    }
+
+    /// Input format of this reader.
+    pub fn kind(&self) -> ReaderKind {
+        self.kind
+    }
+}
+
+/// Buffers already-peeked leading bytes in front of an inner reader.
+struct Prefixed {
+    prefix: Vec<u8>,
+    pos: usize,
+    inner: Box<dyn BufRead>,
+}
+
+impl Read for Prefixed {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos < self.prefix.len() {
+            let n = (self.prefix.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        } else {
+            self.inner.read(buf)
+        }
+    }
+}
+
+impl BufRead for Prefixed {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.pos < self.prefix.len() {
+            Ok(&self.prefix[self.pos..])
+        } else {
+            self.inner.fill_buf()
+        }
+    }
+
+    fn consume(&mut self, amt: usize) {
+        let remaining = self.prefix.len() - self.pos;
+        if amt < remaining {
+            self.pos += amt;
+        } else {
+            self.pos = self.prefix.len();
+            self.inner.consume(amt - remaining);
+        }
+    }
+}
+
+/// Extracts `SN` from an `@SQ` header line.
+fn sam_sq_name(line: &str) -> Result<Option<String>> {
+    for field in line.split('\t').skip(1) {
+        if let Some(name) = field.strip_prefix("SN:") {
+            if name.is_empty() {
+                return Err(Error::Format("empty @SQ SN field".to_string()));
+            }
+            return Ok(Some(name.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// Parses one SAM alignment line, returning the record and any reference
+/// names absent from the header.
+fn parse_sam_line(
+    line: &str,
+    ref_index: &HashMap<String, u32>,
+) -> Result<(AlignmentRecord, Vec<String>)> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() < 11 {
+        return Err(Error::Format(format!(
+            "SAM record has {} fields, expected at least 11",
+            fields.len()
+        )));
+    }
+    let flag = fields[1]
+        .parse::<u16>()
+        .map_err(|_| Error::Format(format!("invalid FLAG `{}`", fields[1])))?;
+    let mut unknown_refs = Vec::new();
+    let ref_id = resolve_ref_name(fields[2], ref_index, &mut unknown_refs);
+    let pos = sam_pos_to_zero_based(parse_i64(fields[3], "POS")?)?;
+    let mapq_raw = fields[4]
+        .parse::<u8>()
+        .map_err(|_| Error::Format(format!("invalid MAPQ `{}`", fields[4])))?;
+    let cigar = if fields[5] == "*" {
+        None
+    } else {
+        Some(Cigar::parse_sam(fields[5])?)
+    };
+    let mate_ref_id = if fields[6] == "=" {
+        ref_id
+    } else if fields[6] == "*" {
+        None
+    } else {
+        resolve_ref_name(fields[6], ref_index, &mut unknown_refs)
+    };
+    let mate_pos = sam_pos_to_zero_based(parse_i64(fields[7], "PNEXT")?)?;
+    let tlen = fields[8]
+        .parse::<i32>()
+        .map_err(|_| Error::Format(format!("invalid TLEN `{}`", fields[8])))?;
+
+    // SEQ (8) and QUAL (9) are skipped without copying their contents.
+    let mut record = AlignmentRecord {
+        qname: fields[0].to_string(),
+        flag,
+        ref_id,
+        pos,
+        mapq: if mapq_raw == 255 {
+            None
+        } else {
+            Some(mapq_raw)
+        },
+        cigar,
+        mate_ref_id,
+        mate_pos,
+        tlen,
+        nh: None,
+        cb: None,
+        ub: None,
+    };
+    // Aux fields: only NH, CB and UB are decoded (types A, Z, i); all other
+    // tags are ignored.
+    for aux in &fields[11..] {
+        if aux.is_empty() {
+            continue; // trailing tab tolerance
+        }
+        let mut parts = aux.splitn(3, ':');
+        let (Some(tag), Some(ty), Some(value)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(Error::Format(format!("malformed SAM aux field `{aux}`")));
+        };
+        if !matches!(tag, "NH" | "CB" | "UB") {
+            continue;
+        }
+        if !matches!(ty, "A" | "Z" | "i") {
+            return Err(Error::Format(format!(
+                "tag {tag} has unsupported type `{ty}` (expected A, Z or i)"
+            )));
+        }
+        match tag {
+            "NH" => {
+                record.nh = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| Error::Format(format!("invalid NH value `{value}`")))?,
+                );
+            }
+            "CB" => record.cb = Some(value.to_string()),
+            _ => record.ub = Some(value.to_string()),
+        }
+    }
+    Ok((record, unknown_refs))
+}
+
+/// Looks up a reference name, collecting unknown names for diagnostics.
+fn resolve_ref_name(
+    name: &str,
+    ref_index: &HashMap<String, u32>,
+    unknown_refs: &mut Vec<String>,
+) -> Option<u32> {
+    if name == "*" {
+        return None;
+    }
+    match ref_index.get(name) {
+        Some(id) => Some(*id),
+        None => {
+            if !unknown_refs.iter().any(|u| u == name) {
+                unknown_refs.push(name.to_string());
+            }
+            None
+        }
+    }
+}
+
+fn parse_i64(text: &str, field: &str) -> Result<i64> {
+    text.parse()
+        .map_err(|_| Error::Format(format!("invalid {field} `{text}`")))
+}
+
+/// BAM fixed-portion field offsets after the 4-byte block size:
+/// refID 0, pos 4, l_read_name 8, mapq 9, bin 10, n_cigar_op 12, flag 14,
+/// l_seq 16, next_refID 20, next_pos 24, tlen 28.
+fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
+    let n_refs = header.ref_names.len();
+    if data.len() < 32 {
+        return Err(Error::Corrupt(format!(
+            "BAM record block has {} bytes, expected at least 32",
+            data.len()
+        )));
+    }
+    let le_u16 = |off: usize| -> Result<u16> {
+        data.get(off..off + 2)
+            .and_then(|b| b.try_into().ok())
+            .map(u16::from_le_bytes)
+            .ok_or_else(|| Error::Corrupt("BAM record truncated".to_string()))
+    };
+    let le_i32 = |off: usize| -> Result<i32> {
+        data.get(off..off + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(i32::from_le_bytes)
+            .ok_or_else(|| Error::Corrupt("BAM record truncated".to_string()))
+    };
+    let le_byte = |off: usize| -> Result<u8> {
+        data.get(off)
+            .copied()
+            .ok_or_else(|| Error::Corrupt("BAM record truncated".to_string()))
+    };
+
+    let ref_id = match le_i32(0)? {
+        -1 => None,
+        id if usize::try_from(id).is_ok_and(|u| u < n_refs) => Some(id as u32),
+        id => {
+            return Err(Error::Corrupt(format!(
+                "BAM reference id {id} is out of range (0..{n_refs})"
+            )));
+        }
+    };
+    // BAM POS and PNEXT are already 0-based; negative means unavailable.
+    let pos = match le_i32(4)? {
+        p if p < 0 => None,
+        p => Some(p as u64),
+    };
+    let l_read_name = usize::from(le_byte(8)?);
+    let mapq_raw = le_byte(9)?;
+    let n_cigar = usize::from(le_u16(12)?);
+    let flag = le_u16(14)?;
+    let l_seq = le_i32(16)?;
+    if l_seq < 0 {
+        return Err(Error::Corrupt(format!("BAM l_seq {l_seq} is negative")));
+    }
+    let l_seq = l_seq as usize;
+    let mate_ref_id = match le_i32(20)? {
+        -1 => None,
+        id if usize::try_from(id).is_ok_and(|u| u < n_refs) => Some(id as u32),
+        id => {
+            return Err(Error::Corrupt(format!(
+                "BAM mate reference id {id} is out of range"
+            )));
+        }
+    };
+    let mate_pos = match le_i32(24)? {
+        p if p < 0 => None,
+        p => Some(p as u64),
+    };
+    let tlen = le_i32(28)?;
+
+    let mut off = 32usize;
+    let take = |off: &mut usize, n: usize, what: &str| -> Result<&[u8]> {
+        let start = *off;
+        let end = start
+            .checked_add(n)
+            .ok_or_else(|| Error::Corrupt(format!("BAM {what} length overflows")))?;
+        let slice = data
+            .get(start..end)
+            .ok_or_else(|| Error::Corrupt(format!("BAM {what} exceeds record block")))?;
+        *off = end;
+        Ok(slice)
+    };
+
+    if l_read_name == 0 {
+        return Err(Error::Corrupt("BAM read name is empty".to_string()));
+    }
+    let name_bytes = take(&mut off, l_read_name, "read name")?;
+    if name_bytes[l_read_name - 1] != 0 {
+        return Err(Error::Corrupt(
+            "BAM read name is not NUL-terminated".to_string(),
+        ));
+    }
+    let qname = String::from_utf8_lossy(&name_bytes[..l_read_name - 1]).into_owned();
+
+    // One `u32` per CIGAR op: `(length << 4) | op_code`.
+    let cigar_words = take(
+        &mut off,
+        n_cigar.checked_mul(4).expect("fits usize"),
+        "CIGAR",
+    )?;
+    let mut entries = Vec::with_capacity(n_cigar);
+    // `take` above guarantees the slice length is a multiple of 4.
+    for word in cigar_words.as_chunks::<4>().0 {
+        let raw = u32::from_le_bytes(*word);
+        entries.push((raw >> 4, (raw & 0xF) as u8));
+    }
+    let cigar = if n_cigar == 0 {
+        None
+    } else {
+        Some(Cigar::from_bam(&entries)?)
+    };
+
+    // Skip sequence (4-bit packed) and quality scores without decoding.
+    let _seq = take(&mut off, l_seq.div_ceil(2), "sequence")?;
+    let _qual = take(&mut off, l_seq, "quality scores")?;
+
+    let mut record = AlignmentRecord {
+        qname,
+        flag,
+        ref_id,
+        pos,
+        mapq: if mapq_raw == 255 {
+            None
+        } else {
+            Some(mapq_raw)
+        },
+        cigar,
+        mate_ref_id,
+        mate_pos,
+        tlen,
+        nh: None,
+        cb: None,
+        ub: None,
+    };
+
+    while off < data.len() {
+        let tag = (le_byte(off)?, le_byte(off + 1)?);
+        let ty = le_byte(off + 2)?;
+        off += 3;
+        match tag {
+            (b'N', b'H') => {
+                record.nh = Some(read_bam_aux_int(data, &mut off, ty)?);
+            }
+            (b'C', b'B') | (b'U', b'B') => {
+                if ty != b'Z' {
+                    return Err(Error::Corrupt(format!(
+                        "BAM aux tag {}{} must be type Z, found `{}`",
+                        tag.0 as char, tag.1 as char, ty as char
+                    )));
+                }
+                let nul = data[off..].iter().position(|&b| b == 0).ok_or_else(|| {
+                    Error::Corrupt("BAM aux Z string is not NUL-terminated".to_string())
+                })?;
+                let value = String::from_utf8_lossy(&data[off..off + nul]).into_owned();
+                off += nul + 1;
+                if tag == (b'C', b'B') {
+                    record.cb = Some(value);
+                } else {
+                    record.ub = Some(value);
+                }
+            }
+            _ => skip_bam_aux(data, &mut off, ty)?,
+        }
+    }
+
+    Ok(record)
+}
+
+/// Reads an integer aux value of any SAM integer type as `u32`.
+fn read_bam_aux_int(data: &[u8], off: &mut usize, ty: u8) -> Result<u32> {
+    let mut take_bytes = |n: usize| -> Result<&[u8]> {
+        let start = *off;
+        let slice = data
+            .get(start..start + n)
+            .ok_or_else(|| Error::Corrupt("BAM aux truncated".to_string()))?;
+        *off = start + n;
+        Ok(slice)
+    };
+    let value = match ty {
+        b'c' => i8::from_le_bytes(take_bytes(1)?.try_into().expect("1 byte")) as i64,
+        b'C' => u8::from_le_bytes(take_bytes(1)?.try_into().expect("1 byte")) as i64,
+        b's' => i16::from_le_bytes(take_bytes(2)?.try_into().expect("2 bytes")) as i64,
+        b'S' => u16::from_le_bytes(take_bytes(2)?.try_into().expect("2 bytes")) as i64,
+        b'i' => i32::from_le_bytes(take_bytes(4)?.try_into().expect("4 bytes")) as i64,
+        b'I' => u32::from_le_bytes(take_bytes(4)?.try_into().expect("4 bytes")) as i64,
+        other => {
+            return Err(Error::Corrupt(format!(
+                "BAM NH tag has non-integer type `{}`",
+                other as char
+            )));
+        }
+    };
+    if value < 0 {
+        return Err(Error::Corrupt(format!("BAM NH value {value} is negative")));
+    }
+    Ok(value as u32)
+}
+
+/// Advances past an aux value that is not decoded.
+fn skip_bam_aux(data: &[u8], off: &mut usize, ty: u8) -> Result<()> {
+    let fixed = match ty {
+        b'A' | b'c' | b'C' => 1,
+        b's' | b'S' => 2,
+        b'i' | b'I' | b'f' => 4,
+        b'Z' | b'H' => {
+            let nul = data[*off..].iter().position(|&b| b == 0).ok_or_else(|| {
+                Error::Corrupt("BAM aux Z string is not NUL-terminated".to_string())
+            })?;
+            *off += nul + 1;
+            return Ok(());
+        }
+        b'B' => {
+            let sub = le_byte_at(data, *off)?;
+            let elem: usize = match sub {
+                b'c' | b'C' => 1,
+                b's' | b'S' => 2,
+                b'i' | b'I' | b'f' => 4,
+                other => {
+                    return Err(Error::Corrupt(format!(
+                        "BAM aux array has unknown subtype `{}`",
+                        other as char
+                    )));
+                }
+            };
+            let count_off = *off + 1;
+            let count = u32::from_le_bytes(
+                data.get(count_off..count_off + 4)
+                    .ok_or_else(|| Error::Corrupt("BAM aux truncated".to_string()))?
+                    .try_into()
+                    .expect("4 bytes"),
+            ) as usize;
+            *off += 5;
+            *off =
+                (*off)
+                    .checked_add(elem.checked_mul(count).ok_or_else(|| {
+                        Error::Corrupt("BAM aux array length overflows".to_string())
+                    })?)
+                    .ok_or_else(|| Error::Corrupt("BAM aux array length overflows".to_string()))?;
+            return Ok(());
+        }
+        other => {
+            return Err(Error::Corrupt(format!(
+                "BAM aux tag has unknown type `{}`",
+                other as char
+            )));
+        }
+    };
+    *off += fixed;
+    Ok(())
+}
+
+fn le_byte_at(data: &[u8], off: usize) -> Result<u8> {
+    data.get(off)
+        .copied()
+        .ok_or_else(|| Error::Corrupt("BAM aux truncated".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// SAM header with two references, mirrored by the BAM binary header.
+    const HEADER_TEXT: &str = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:2000\n";
+
+    /// Four records: paired mapped, spliced reverse, unmapped, secondary.
+    const SAM_TEXT: &str = concat!(
+        "@HD\tVN:1.6\n",
+        "@SQ\tSN:chr1\tLN:1000\n",
+        "@SQ\tSN:chr2\tLN:2000\n",
+        "read1\t0\tchr1\t101\t30\t4M\t=\t105\t300\tACGT\tIIII\tNH:i:1\tCB:Z:AAAC-1\tNM:i:3\n",
+        "read2\t16\tchr1\t301\t255\t2M1000N2M\tchr2\t201\t-300\tGGTT\t!!!!\tNH:i:2\tUB:Z:ACGT\n",
+        "read3\t4\t*\t0\t0\t*\t*\t0\t0\tNN\t!!\tNH:i:0\n",
+        "read4\t256\tchr1\t201\t0\t4M\t*\t0\t0\tACGT\tIIII\n",
+    );
+
+    /// Encodes one raw-deflate BGZF block (proper `BC` extra field).
+    fn bgzf_block(data: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let mut compressed = Vec::new();
+        {
+            let mut encoder = DeflateEncoder::new(&mut compressed, Compression::fast());
+            encoder.write_all(data).expect("deflate write");
+            encoder.finish().expect("deflate finish");
+        }
+        // 18 (header with BC extra) + deflate + 8 (CRC32+ISIZE)
+        let total = 18 + compressed.len() + 8;
+        let bsize = (total - 1) as u16;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff]);
+        out.extend_from_slice(&6u16.to_le_bytes());
+        out.extend_from_slice(b"BC");
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&bsize.to_le_bytes());
+        out.extend_from_slice(&compressed);
+        out.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+
+    /// Canonical 28-byte BGZF EOF marker block.
+    fn bgzf_eof_block() -> Vec<u8> {
+        vec![
+            0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43,
+            0x02, 0x00, 0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]
+    }
+
+    /// Serializes the BAM header (magic, text, reference entries with the
+    /// NUL byte included in `l_name`, as htslib writes them).
+    fn bam_header() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"BAM\x01");
+        out.extend_from_slice(&(HEADER_TEXT.len() as u32).to_le_bytes());
+        out.extend_from_slice(HEADER_TEXT.as_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes()); // n_ref
+        for (name, len) in [("chr1", 1000u32), ("chr2", 2000u32)] {
+            out.extend_from_slice(&((name.len() + 1) as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            out.extend_from_slice(&len.to_le_bytes());
+        }
+        out
+    }
+
+    /// One aux value for the fixture writer.
+    enum Aux {
+        Int(u32),
+        Text(&'static str),
+    }
+
+    /// Packs bases into BAM 4-bit encoding (first base in the high nibble).
+    fn packed_seq(seq: &str) -> Vec<u8> {
+        let nibble = |c: char| -> u8 {
+            match c {
+                '=' => 0,
+                'A' => 1,
+                'C' => 2,
+                'G' => 4,
+                'T' => 8,
+                _ => 15,
+            }
+        };
+        let mut out = Vec::with_capacity(seq.len().div_ceil(2));
+        let mut chars = seq.chars();
+        while let Some(first) = chars.next() {
+            let second = chars.next();
+            out.push(nibble(first) << 4 | second.map_or(0, nibble));
+        }
+        out
+    }
+
+    /// Serializes one BAM record exactly per the BAM spec; `pos` and
+    /// `mate_pos` are 0-based (`-1` when unavailable).
+    #[allow(clippy::too_many_arguments)] // test fixture mirrors the BAM field layout
+    fn bam_record(
+        name: &str,
+        flag: u16,
+        ref_id: i32,
+        pos: i32,
+        mapq: u8,
+        cigar: &[(u32, u8)],
+        mate_ref_id: i32,
+        mate_pos: i32,
+        tlen: i32,
+        seq: &str,
+        qual: &[u8],
+        aux: &[(&str, Aux)],
+    ) -> Vec<u8> {
+        assert_eq!(seq.len(), qual.len(), "fixture must store equal SEQ/QUAL");
+        let mut body = Vec::new();
+        body.extend_from_slice(&ref_id.to_le_bytes());
+        body.extend_from_slice(&pos.to_le_bytes());
+        body.extend_from_slice(&[(name.len() as u8 + 1), mapq]);
+        body.extend_from_slice(&0u16.to_le_bytes()); // bin
+        body.extend_from_slice(&(cigar.len() as u16).to_le_bytes());
+        body.extend_from_slice(&flag.to_le_bytes());
+        body.extend_from_slice(&(seq.len() as i32).to_le_bytes());
+        body.extend_from_slice(&mate_ref_id.to_le_bytes());
+        body.extend_from_slice(&mate_pos.to_le_bytes());
+        body.extend_from_slice(&tlen.to_le_bytes());
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        for &(len, code) in cigar {
+            body.extend_from_slice(&((len << 4) | u32::from(code)).to_le_bytes());
+        }
+        body.extend_from_slice(&packed_seq(seq));
+        body.extend_from_slice(qual);
+        for (tag, value) in aux {
+            body.extend_from_slice(tag.as_bytes());
+            match value {
+                Aux::Int(n) => {
+                    body.push(b'i');
+                    body.extend_from_slice(&(*n as i32).to_le_bytes());
+                }
+                Aux::Text(text) => {
+                    body.push(b'Z');
+                    body.extend_from_slice(text.as_bytes());
+                    body.push(0);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(4 + body.len());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn read1_record() -> Vec<u8> {
+        bam_record(
+            "read1",
+            0,
+            0,
+            100,
+            30,
+            &[(4, 0)],
+            0,
+            104,
+            300,
+            "ACGT",
+            b"IIII",
+            &[
+                ("NH", Aux::Int(1)),
+                ("CB", Aux::Text("AAAC-1")),
+                ("NM", Aux::Int(3)),
+            ],
+        )
+    }
+
+    fn read2_record() -> Vec<u8> {
+        bam_record(
+            "read2",
+            16,
+            0,
+            300,
+            255,
+            &[(2, 0), (1000, 3), (2, 0)],
+            1,
+            200,
+            -300,
+            "GGTT",
+            b"!!!!",
+            &[("NH", Aux::Int(2)), ("UB", Aux::Text("ACGT"))],
+        )
+    }
+
+    fn read3_record() -> Vec<u8> {
+        bam_record(
+            "read3",
+            4,
+            -1,
+            -1,
+            0,
+            &[],
+            -1,
+            -1,
+            0,
+            "NN",
+            b"!!",
+            &[("NH", Aux::Int(0))],
+        )
+    }
+
+    fn read4_record() -> Vec<u8> {
+        bam_record(
+            "read4",
+            256,
+            0,
+            200,
+            0,
+            &[(4, 0)],
+            -1,
+            -1,
+            0,
+            "ACGT",
+            b"IIII",
+            &[],
+        )
+    }
+
+    fn fixture_records() -> Vec<Vec<u8>> {
+        vec![
+            read1_record(),
+            read2_record(),
+            read3_record(),
+            read4_record(),
+        ]
+    }
+
+    /// The full uncompressed BAM payload: header plus all records.
+    fn bam_payload() -> Vec<u8> {
+        let mut payload = bam_header();
+        for record in fixture_records() {
+            payload.extend_from_slice(&record);
+        }
+        payload
+    }
+
+    /// The BGZF split point inside record 2, so one record spans members.
+    fn bam_split() -> usize {
+        bam_header().len() + read1_record().len() + 5
+    }
+
+    /// Assembles BAM bytes: payload wrapped in one or two BGZF members
+    /// (splitting at `split` within the payload) plus the EOF marker.
+    fn assemble_bam(records: Vec<Vec<u8>>, split: Option<usize>) -> Vec<u8> {
+        let mut payload = bam_header();
+        for record in &records {
+            payload.extend_from_slice(record);
+        }
+        let mut out = Vec::new();
+        match split {
+            Some(cut) if cut > 0 && cut < payload.len() => {
+                out.extend_from_slice(&bgzf_block(&payload[..cut]));
+                out.extend_from_slice(&bgzf_block(&payload[cut..]));
+            }
+            _ => out.extend_from_slice(&bgzf_block(&payload)),
+        }
+        out.extend_from_slice(&bgzf_eof_block());
+        out
+    }
+
+    /// Builds the BAM bytes equivalent to [`SAM_TEXT`], splitting the
+    /// payload inside record 2 so one record spans a BGZF block boundary.
+    fn bam_bytes() -> Vec<u8> {
+        assemble_bam(fixture_records(), Some(bam_split()))
+    }
+
+    fn collect_records(input: Vec<u8>, kind: ReaderKind) -> Result<Vec<AlignmentRecord>> {
+        let mut reader = Reader::from_stream(kind, Box::new(Cursor::new(input)))?;
+        let mut scratch = Vec::new();
+        let mut records = Vec::new();
+        while let Some(record) = reader.next_record(&mut scratch)? {
+            records.push(record);
+        }
+        Ok(records)
+    }
+
+    #[test]
+    fn bgzf_fixture_round_trips_through_noodles() {
+        // Independent check of the fixture writer: noodles-bgzf must
+        // reproduce the exact payload across the mid-record block split.
+        let payload = bam_payload();
+        let mut reader = bgzf::io::Reader::new(Cursor::new(bam_bytes()));
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).expect("bgzf read");
+        assert_eq!(out, payload);
+    }
+
+    type FlagCheck = (u16, fn(SamFlags) -> bool);
+
+    #[test]
+    fn sam_flags_each_bit() {
+        let checks: [FlagCheck; 12] = [
+            (0x1, SamFlags::paired),
+            (0x2, SamFlags::proper_pair),
+            (0x4, SamFlags::unmapped),
+            (0x8, SamFlags::mate_unmapped),
+            (0x10, SamFlags::reverse),
+            (0x20, SamFlags::mate_reverse),
+            (0x40, SamFlags::read1),
+            (0x80, SamFlags::read2),
+            (0x100, SamFlags::secondary),
+            (0x200, SamFlags::qc_fail),
+            (0x400, SamFlags::duplicate),
+            (0x800, SamFlags::supplementary),
+        ];
+        for (bit, flag) in checks {
+            assert!(flag(SamFlags(bit)), "bit {bit:#x} must read itself");
+            let neighbor = flag(SamFlags(bit << 1 | bit >> 1));
+            assert!(!neighbor, "bit {bit:#x} must not read neighboring flags");
+        }
+        assert_eq!(SamFlags(0x1 | 0x2 | 0x10 | 0x40 | 0x400).bits(), 0x453);
+        assert!(!SamFlags(0).paired());
+        assert!(!SamFlags(0).duplicate());
+    }
+
+    #[test]
+    fn header_ref_names_and_lookup() {
+        let header = Header {
+            ref_names: vec!["chr1".to_string(), "chr2".to_string()],
+        };
+        assert_eq!(header.ref_id("chr1"), Some(0));
+        assert_eq!(header.ref_id("chr2"), Some(1));
+        assert_eq!(header.ref_id("chrZ"), None);
+
+        let sam_reader = Reader::from_stream(
+            ReaderKind::Sam,
+            Box::new(Cursor::new(SAM_TEXT.as_bytes().to_vec())),
+        )
+        .expect("sam reader");
+        assert_eq!(
+            sam_reader.header.ref_names,
+            vec!["chr1".to_string(), "chr2".to_string()]
+        );
+        assert_eq!(sam_reader.header.ref_id("chr2"), Some(1));
+        let bam_reader = Reader::from_stream(ReaderKind::Bam, Box::new(Cursor::new(bam_bytes())))
+            .expect("bam reader");
+        assert_eq!(bam_reader.header.ref_names, sam_reader.header.ref_names);
+    }
+
+    #[test]
+    fn sam_and_bam_yield_identical_records() {
+        let sam_records =
+            collect_records(SAM_TEXT.as_bytes().to_vec(), ReaderKind::Sam).expect("sam records");
+        let bam_records = collect_records(bam_bytes(), ReaderKind::Bam).expect("bam records");
+        assert_eq!(sam_records.len(), 4);
+        assert_eq!(sam_records, bam_records);
+
+        let r0 = &sam_records[0];
+        assert_eq!(r0.qname, "read1");
+        assert_eq!(r0.ref_id, Some(0));
+        assert_eq!(r0.pos, Some(100));
+        assert_eq!(r0.mapq, Some(30));
+        assert_eq!(r0.mate_ref_id, Some(0)); // RNEXT "="
+        assert_eq!(r0.mate_pos, Some(104));
+        assert_eq!(r0.tlen, 300);
+        assert_eq!(r0.nh, Some(1));
+        assert_eq!(r0.cb.as_deref(), Some("AAAC-1"));
+        assert_eq!(r0.ub, None);
+
+        let r1 = &sam_records[1];
+        assert_eq!(r1.pos, Some(300));
+        assert_eq!(r1.mapq, None); // 255 means unavailable
+        let cigar = r1.cigar.as_ref().expect("spliced cigar");
+        assert_eq!(
+            cigar.junctions(r1.pos.expect("pos")).expect("junctions"),
+            vec![(302, 1302)]
+        );
+        assert_eq!(r1.mate_ref_id, Some(1));
+        assert_eq!(r1.mate_pos, Some(200));
+        assert_eq!(r1.tlen, -300);
+        assert_eq!(r1.ub.as_deref(), Some("ACGT"));
+
+        let r2 = &sam_records[2];
+        assert!(SamFlags(r2.flag).unmapped());
+        assert_eq!(r2.ref_id, None);
+        assert_eq!(r2.pos, None);
+        assert_eq!(r2.cigar, None);
+        assert_eq!(r2.nh, Some(0));
+
+        assert!(SamFlags(sam_records[3].flag).secondary());
+        assert_eq!(sam_records[3].pos, Some(200));
+        assert_eq!(sam_records[3].nh, None);
+    }
+
+    #[test]
+    fn truncated_bam_returns_err() {
+        let mut bytes = bam_bytes();
+        bytes.truncate(bytes.len() - 3); // cut into the EOF marker and data
+        let result = collect_records(bytes, ReaderKind::Bam);
+        assert!(result.is_err(), "truncated BAM must fail, got {result:?}");
+    }
+
+    #[test]
+    fn truncated_bgzf_member_returns_err() {
+        // Keep the first member whole, then only a partial second member:
+        // the BGZF reader must report the truncation, not a clean EOF.
+        let bytes = bam_bytes();
+        let second = bam_split_block_start(&bytes);
+        let mut truncated = bytes[..second].to_vec();
+        truncated.extend_from_slice(&bytes[second..second + 12]);
+        assert!(collect_records(truncated, ReaderKind::Bam).is_err());
+    }
+
+    /// Start offset of the second BGZF member in `bytes`.
+    fn bam_split_block_start(bytes: &[u8]) -> usize {
+        let first = bytes
+            .windows(2)
+            .position(|w| w == [0x1f, 0x8b])
+            .expect("member");
+        // Member sizes are authoritative: walk by BSIZE from the first
+        // member start instead of scanning for 0x1f8b inside deflate data.
+        let bsize = u16::from_le_bytes(bytes[first + 16..first + 18].try_into().expect("2 bytes"));
+        first + usize::from(bsize) + 1
+    }
+
+    #[test]
+    fn corrupt_bam_block_size_returns_err() {
+        // Corrupt the raw record's block_size before compression: the
+        // reader must fail on the overlong read instead of panicking.
+        let mut records = fixture_records();
+        let mut record = records.swap_remove(0);
+        let true_size = u32::from_le_bytes(record[..4].try_into().expect("4 bytes"));
+        record[..4].copy_from_slice(&(true_size + 10_000).to_le_bytes());
+        records.insert(0, record);
+        let bytes = assemble_bam(records, None);
+        assert!(collect_records(bytes, ReaderKind::Bam).is_err());
+    }
+
+    #[test]
+    fn corrupt_bam_aux_type_returns_err() {
+        let mut records = fixture_records();
+        let mut record = records.swap_remove(0);
+        let aux = record
+            .windows(2)
+            .position(|w| w == b"NH")
+            .expect("NH tag present");
+        record[aux + 2] = b'x';
+        records.insert(0, record);
+        let bytes = assemble_bam(records, None);
+        assert!(collect_records(bytes, ReaderKind::Bam).is_err());
+    }
+
+    #[test]
+    fn corrupt_bam_reference_id_returns_err() {
+        let mut record = read1_record();
+        record[4..8].copy_from_slice(&7i32.to_le_bytes()); // out of range
+        let bytes = assemble_bam(vec![record], None);
+        assert!(collect_records(bytes, ReaderKind::Bam).is_err());
+    }
+
+    #[test]
+    fn corrupt_bam_magic_returns_err() {
+        let mut header = bam_header();
+        header[3] = b'2';
+        let mut payload = header;
+        payload.extend_from_slice(&read1_record());
+        let bytes = assemble_bam_raw(payload);
+        assert!(collect_records(bytes, ReaderKind::Bam).is_err());
+    }
+
+    /// Assembles BAM bytes from a raw (possibly corrupt) payload.
+    fn assemble_bam_raw(payload: Vec<u8>) -> Vec<u8> {
+        let mut out = bgzf_block(&payload);
+        out.extend_from_slice(&bgzf_eof_block());
+        out
+    }
+
+    #[test]
+    fn corrupt_sam_field_returns_err() {
+        let bad = "read1\tnotanumber\tchr1\t101\t30\t50M\t*\t0\t0\t*\t*\n";
+        let result = collect_records(bad.as_bytes().to_vec(), ReaderKind::Sam);
+        assert!(result.is_err(), "bad FLAG must fail");
+        let short = "read1\t0\tchr1\t101\t30\t50M\n";
+        assert!(collect_records(short.as_bytes().to_vec(), ReaderKind::Sam).is_err());
+        let bad_aux_type = "read1\t0\tchr1\t101\t30\t*\t*\t0\t0\t*\t*\tNH:f:1.5\n";
+        assert!(collect_records(bad_aux_type.as_bytes().to_vec(), ReaderKind::Sam).is_err());
+    }
+
+    #[test]
+    fn blank_lines_and_late_comments_are_tolerated() {
+        let text = concat!(
+            "@SQ\tSN:chr1\tLN:1000\n",
+            "\n",
+            "read1\t0\tchr1\t1\t30\t*\t*\t0\t0\t*\t*\n",
+            "@PG\tID:tool\tVN:1\n",
+            "\n",
+            "read2\t16\tchr1\t2\t30\t*\t*\t0\t0\t*\t*\n",
+        );
+        let records = collect_records(text.as_bytes().to_vec(), ReaderKind::Sam).expect("records");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].qname, "read1");
+        assert_eq!(records[1].pos, Some(1));
+    }
+
+    #[test]
+    fn whitespace_line_is_error() {
+        let text = concat!(
+            "@SQ\tSN:chr1\tLN:1000\n",
+            "read1\t0\tchr1\t1\t30\t*\t*\t0\t0\t*\t*\n",
+            "   \n",
+        );
+        assert!(collect_records(text.as_bytes().to_vec(), ReaderKind::Sam).is_err());
+    }
+
+    #[test]
+    fn unknown_sam_reference_is_diagnostic_not_silent() {
+        let text = concat!(
+            "@SQ\tSN:chr1\tLN:1000\n",
+            "read1\t0\tchrZ\t101\t30\t50M\t*\t0\t0\t*\t*\n",
+        );
+        let mut reader = Reader::from_stream(
+            ReaderKind::Sam,
+            Box::new(Cursor::new(text.as_bytes().to_vec())),
+        )
+        .expect("reader");
+        let mut scratch = Vec::new();
+        let record = reader
+            .next_record(&mut scratch)
+            .expect("record")
+            .expect("some");
+        assert_eq!(record.ref_id, None);
+        assert_eq!(record.pos, Some(100));
+        assert_eq!(
+            reader.unknown_references(),
+            &BTreeSet::from(["chrZ".to_string()])
+        );
+    }
+
+    #[test]
+    fn sam_mate_fields_and_aux_types() {
+        let text = concat!(
+            "@SQ\tSN:chr1\tLN:1000\n",
+            "@SQ\tSN:chr2\tLN:1000\n",
+            "r\t99\tchr1\t101\t60\t50M\tchr2\t201\t100\t*\t*\tNH:i:1\tUB:Z:AT\tNM:i:0\n",
+        );
+        let mut reader = Reader::from_stream(
+            ReaderKind::Sam,
+            Box::new(Cursor::new(text.as_bytes().to_vec())),
+        )
+        .expect("reader");
+        let mut scratch = Vec::new();
+        let record = reader
+            .next_record(&mut scratch)
+            .expect("record")
+            .expect("some");
+        assert_eq!(record.mate_ref_id, Some(1));
+        assert_eq!(record.mate_pos, Some(200));
+        assert_eq!(record.tlen, 100);
+        assert_eq!(record.ub.as_deref(), Some("AT"));
+        assert!(record.cb.is_none());
+        // Unknown aux tag NM must be ignored without error.
+    }
+
+    #[test]
+    fn format_detection_by_magic_bytes() {
+        let sam = Reader::from_detected(Box::new(Cursor::new(SAM_TEXT.as_bytes().to_vec())))
+            .expect("detected sam");
+        assert_eq!(sam.kind(), ReaderKind::Sam);
+        let bam = Reader::from_detected(Box::new(Cursor::new(bam_bytes()))).expect("detected bam");
+        assert_eq!(bam.kind(), ReaderKind::Bam);
+        assert_eq!(
+            bam.header.ref_names,
+            vec!["chr1".to_string(), "chr2".to_string()]
+        );
+        // Raw (non-BGZF) BAM is detected as BAM but reported unsupported.
+        let raw = Reader::from_detected(Box::new(Cursor::new(b"BAM\x01junk".to_vec())));
+        assert!(matches!(raw, Err(Error::Unsupported(_))), "{raw:?}");
+    }
+
+    #[test]
+    fn open_requires_stdin_opt_in() {
+        assert!(Reader::open(None, Some("sam"), false).is_err());
+        assert!(Reader::open(Some(Path::new("-")), Some("bam"), false).is_err());
+        assert!(Reader::open(None, Some("nope"), true).is_err());
+    }
+
+    #[test]
+    fn missing_file_is_io_error() {
+        let err = Reader::open(Some(Path::new("tests/tmp/does-not-exist.bam")), None, false)
+            .expect_err("missing file");
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+    }
+}

@@ -1,0 +1,255 @@
+//! Aggregation of assignments into per-feature counters.
+//!
+//! Weights are fixed-point integers ([`crate::counting::SCALE`]), so sums
+//! are exact and merging thread counters in any order yields identical
+//! vectors; `merge_thread_counters` still processes them in the given
+//! (fixed thread-index) order for reproducible stats/warnings ordering.
+
+use std::collections::BTreeMap;
+
+use crate::counting::{Assignment, AssignmentStatus, SCALE, Stats};
+
+/// Special HTSeq-style counters.
+pub const SPECIAL_NO_FEATURE: &str = "__no_feature";
+pub const SPECIAL_AMBIGUOUS: &str = "__ambiguous";
+pub const SPECIAL_TOO_LOW_AQUAL: &str = "__too_low_aQual";
+pub const SPECIAL_NOT_ALIGNED: &str = "__not_aligned";
+pub const SPECIAL_ALIGNMENT_NOT_UNIQUE: &str = "__alignment_not_unique";
+
+/// Per-feature totals plus special counters and run statistics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Counter {
+    /// Number of interned features.
+    pub n_features: usize,
+    /// Units counted with weight exactly 1.0.
+    pub integer: Vec<u64>,
+    /// Fixed-point partial weights (1.0 == `SCALE`).
+    pub fractional: Vec<i128>,
+    /// Special counters (`__no_feature`, ...).
+    pub special: BTreeMap<&'static str, u64>,
+    /// Run statistics of this counter's inputs.
+    pub stats: Stats,
+}
+
+impl Counter {
+    /// Creates a zero counter for `n_features` features.
+    pub fn new(n_features: usize) -> Self {
+        Self {
+            n_features,
+            integer: vec![0; n_features],
+            fractional: vec![0; n_features],
+            special: BTreeMap::new(),
+            stats: Stats::default(),
+        }
+    }
+
+    /// Adds one assignment: full-weight contributions bump the integer
+    /// vector, partial weights the fixed-point vector; non-assigned
+    /// statuses bump the matching special counter.
+    pub fn add(&mut self, assignment: &Assignment) {
+        match assignment.status {
+            AssignmentStatus::Assigned => {
+                for &(fid, weight) in &assignment.contributions {
+                    if fid as usize >= self.n_features {
+                        self.stats.warnings.push(format!(
+                            "contribution references feature id {fid} outside 0..{}",
+                            self.n_features
+                        ));
+                        continue;
+                    }
+                    if weight == SCALE {
+                        self.integer[fid as usize] += 1;
+                    } else {
+                        self.fractional[fid as usize] += weight;
+                    }
+                }
+            }
+            AssignmentStatus::NoFeature => {
+                *self.special.entry(SPECIAL_NO_FEATURE).or_insert(0) += 1
+            }
+            AssignmentStatus::Ambiguous => {
+                *self.special.entry(SPECIAL_AMBIGUOUS).or_insert(0) += 1;
+            }
+            AssignmentStatus::TooLowQual => {
+                *self.special.entry(SPECIAL_TOO_LOW_AQUAL).or_insert(0) += 1;
+            }
+            AssignmentStatus::NotAligned => {
+                *self.special.entry(SPECIAL_NOT_ALIGNED).or_insert(0) += 1;
+            }
+            AssignmentStatus::AlignmentNotUnique => {
+                *self
+                    .special
+                    .entry(SPECIAL_ALIGNMENT_NOT_UNIQUE)
+                    .or_insert(0) += 1;
+            }
+        }
+    }
+
+    /// Merges thread counters in the given fixed thread-index order.
+    /// Exact integer sums make the result independent of order; the fixed
+    /// order only pins stats/warnings ordering.
+    pub fn merge_thread_counters(counters: Vec<Counter>) -> Counter {
+        let mut iter = counters.into_iter();
+        let Some(mut merged) = iter.next() else {
+            return Counter::new(0);
+        };
+        for other in iter {
+            let shared = merged.n_features.min(other.n_features);
+            if other.n_features != merged.n_features {
+                merged.stats.warnings.push(format!(
+                    "counter feature count {} differs from {}",
+                    other.n_features, merged.n_features
+                ));
+            }
+            for i in 0..shared {
+                merged.integer[i] += other.integer[i];
+                merged.fractional[i] += other.fractional[i];
+            }
+            for (key, value) in &other.special {
+                *merged.special.entry(*key).or_insert(0) += value;
+            }
+            merged.stats.merge(&other.stats);
+        }
+        merged
+    }
+
+    /// Total assigned units in fixed-point scale (1.0 == `SCALE`).
+    pub fn total_assigned(&self) -> i128 {
+        let integer: u64 = self.integer.iter().sum();
+        let fractional: i128 = self.fractional.iter().sum();
+        i128::from(integer) * SCALE + fractional
+    }
+}
+
+/// Formats a fixed-point value as a deterministic decimal string with no
+/// floating point. Trailing fractional zeros are trimmed; integral values
+/// omit the decimal point.
+pub fn fmt_fixed(value: i128) -> String {
+    let negative = value < 0;
+    let magnitude = value.unsigned_abs();
+    let integral = magnitude / SCALE as u128;
+    let fractional = magnitude % SCALE as u128;
+    let sign = if negative { "-" } else { "" };
+    if fractional == 0 {
+        return format!("{sign}{integral}");
+    }
+    let mut text = format!("{sign}{integral}.{fractional:09}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::counting::{Assignment, AssignmentStatus, SCALE};
+    use std::collections::BTreeMap;
+
+    fn counter_with(n_features: usize, assignments: &[Assignment]) -> Counter {
+        let mut counter = Counter::new(n_features);
+        for a in assignments {
+            counter.add(a);
+        }
+        counter
+    }
+
+    fn assigned(pairs: &[(u32, i128)]) -> Assignment {
+        Assignment {
+            status: AssignmentStatus::Assigned,
+            contributions: pairs.to_vec(),
+        }
+    }
+
+    #[test]
+    fn add_routes_by_status_and_weight() {
+        let counter = counter_with(
+            2,
+            &[
+                assigned(&[(0, SCALE)]),
+                assigned(&[(1, SCALE / 4)]),
+                Assignment {
+                    status: AssignmentStatus::NoFeature,
+                    contributions: Vec::new(),
+                },
+                Assignment {
+                    status: AssignmentStatus::Ambiguous,
+                    contributions: Vec::new(),
+                },
+                Assignment {
+                    status: AssignmentStatus::TooLowQual,
+                    contributions: Vec::new(),
+                },
+                Assignment {
+                    status: AssignmentStatus::NotAligned,
+                    contributions: Vec::new(),
+                },
+                Assignment {
+                    status: AssignmentStatus::AlignmentNotUnique,
+                    contributions: Vec::new(),
+                },
+            ],
+        );
+        assert_eq!(counter.integer, vec![1, 0]);
+        assert_eq!(counter.fractional, vec![0, SCALE / 4]);
+        assert_eq!(counter.special.get(SPECIAL_NO_FEATURE), Some(&1));
+        assert_eq!(counter.special.get(SPECIAL_AMBIGUOUS), Some(&1));
+        assert_eq!(counter.special.get(SPECIAL_TOO_LOW_AQUAL), Some(&1));
+        assert_eq!(counter.special.get(SPECIAL_NOT_ALIGNED), Some(&1));
+        assert_eq!(counter.special.get(SPECIAL_ALIGNMENT_NOT_UNIQUE), Some(&1));
+        assert_eq!(counter.total_assigned(), SCALE + SCALE / 4);
+    }
+
+    #[test]
+    fn merge_is_exact_and_order_independent() {
+        let a = counter_with(2, &[assigned(&[(0, SCALE)]), assigned(&[(1, SCALE / 3)])]);
+        let b = counter_with(2, &[assigned(&[(0, SCALE / 3)]), assigned(&[(1, SCALE)])]);
+        let merged = Counter::merge_thread_counters(vec![a.clone(), b.clone()]);
+        assert_eq!(merged.integer, vec![1, 1]);
+        assert_eq!(merged.fractional, vec![SCALE / 3, SCALE / 3]);
+        // Swapping the input order must not change any total.
+        let swapped = Counter::merge_thread_counters(vec![b, a]);
+        assert_eq!(merged.integer, swapped.integer);
+        assert_eq!(merged.fractional, swapped.fractional);
+        assert_eq!(merged.special, swapped.special);
+        assert_eq!(merged.stats, swapped.stats);
+        assert_eq!(merged.total_assigned(), 2 * SCALE + 2 * (SCALE / 3));
+        assert!(merged.stats.warnings.is_empty());
+    }
+
+    #[test]
+    fn out_of_range_contribution_warns() {
+        let mut counter = Counter::new(1);
+        counter.add(&assigned(&[(5, SCALE)]));
+        assert_eq!(counter.integer, vec![0]);
+        assert_eq!(counter.stats.warnings.len(), 1);
+    }
+
+    #[test]
+    fn empty_merge_yields_zero_counter() {
+        let merged = Counter::merge_thread_counters(Vec::new());
+        assert_eq!(merged.n_features, 0);
+        assert_eq!(merged.total_assigned(), 0);
+    }
+
+    #[test]
+    fn fmt_fixed_is_deterministic() {
+        assert_eq!(fmt_fixed(0), "0");
+        assert_eq!(fmt_fixed(SCALE), "1");
+        assert_eq!(fmt_fixed(2 * SCALE), "2");
+        assert_eq!(fmt_fixed(SCALE / 2), "0.5");
+        assert_eq!(fmt_fixed(SCALE / 4), "0.25");
+        assert_eq!(fmt_fixed(1), "0.000000001");
+        assert_eq!(fmt_fixed(-SCALE), "-1");
+        assert_eq!(fmt_fixed(-SCALE / 2), "-0.5");
+        assert_eq!(fmt_fixed(3 * SCALE + 125_000_000), "3.125");
+        let mut map: BTreeMap<i128, String> = BTreeMap::new();
+        for v in [0, SCALE / 2, SCALE, 3 * SCALE / 2] {
+            map.insert(v, fmt_fixed(v));
+        }
+        assert_eq!(
+            map.values().collect::<Vec<_>>(),
+            vec!["0", "0.5", "1", "1.5"]
+        );
+    }
+}

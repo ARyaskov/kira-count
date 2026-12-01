@@ -1,0 +1,44 @@
+# UNPUBLISHED example recipe. This file has NOT been submitted to
+# Bioconda, NOT reviewed and NOT published; it is reference material only.
+# `sha256` and `git_url` placeholders below are marked PROVISIONAL and must
+# be replaced with real release values before any submission attempt.
+package:
+  name: kira-count
+  version: "0.1.0"
+
+source:
+  # PROVISIONAL: no public repository URL exists yet; replace before use.
+  url: https://example.invalid/PROVISIONAL/kira-count-0.1.0.tar.gz
+  # PROVISIONAL: no checksum has been computed for any release artifact.
+  sha256: PROVISIONAL_PLACEHOLDER_REPLACE_BEFORE_SUBMISSION
+
+build:
+  number: 0
+  # The recipe must produce a portable binary: no target-cpu=native,
+  # no compile-time target features (SIMD dispatch is runtime-detected).
+  script: |
+    set -euxo pipefail
+    cargo build --release --locked
+    mkdir -p "$PREFIX/bin"
+    cp target/release/kira-count "$PREFIX/bin/"
+
+requirements:
+  build:
+    - {{ compiler('rust') }}
+    - cargo
+  host: []
+  run: []
+
+test:
+  commands:
+    - kira-count --version
+
+about:
+  home: https://example.invalid/PROVISIONAL
+  license: MIT OR Apache-2.0
+  license_file:
+    - LICENSE
+    - LICENSE-APACHE
+  summary: Alignment-based read/fragment counting against GTF/GFF3/BED/SAF
+    annotations with HTSeq-count- and featureCounts-compatible interfaces.
+  dev_url: https://example.invalid/PROVISIONAL

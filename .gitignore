@@ -1,0 +1,11 @@
+/target
+*.tmp
+/tests/tmp
+
+# benchmark and workflow scratch output
+/bench-out/
+__pycache__/
+
+# cargo-fuzz scratch (targets are committed, corpora/artifacts are not)
+fuzz/corpus
+fuzz/artifacts

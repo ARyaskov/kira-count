@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+title: kira-count
+version: 0.1.0
+date-released: 2026-12-01
+license: MIT OR Apache-2.0
+abstract: >-
+  kira-count counts alignment records against genomic annotations. It assigns
+  SAM/BAM reads or fragments to annotated features (GTF, GFF3, BED, SAF) using
+  interval set operations with HTSeq-count- and featureCounts-compatible
+  interfaces, deterministic fixed-point weighting and a versioned binary
+  annotation index (KCI). This is alignment-based read/fragment assignment,
+  not probabilistic transcript quantification.
+authors:
+  - name: kira-count contributors
+keywords:
+  - bioinformatics
+  - rna-seq
+  - counting
+  - genomics
+  - rust
+message: >-
+  If you use kira-count in your work, cite this software. NOTE: version 0.1.0
+  is provisional. Differential comparisons against reference tools have NOT
+  been executed; see docs/VALIDATION.md and the Status section of README.md
+  before relying on numerical equivalence claims. The repository-code URL
+  below is an RFC 2606 .invalid placeholder standing in for a not-yet-published
+  repository location; replace it with the real repository when one exists.
+repository-code: "https://example.invalid/kira-count"
