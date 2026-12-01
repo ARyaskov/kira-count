@@ -803,7 +803,7 @@ fn cmd_count(
     let run = run_count(&params)?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
-    let fractional = params.filters.fractional;
+    let fractional = output_fractional(&params.filters, params.nonunique);
     match output {
         Some(path) => atomic_write(path, |buffer| {
             emit_native(
@@ -865,7 +865,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     fs::create_dir_all(out_dir)?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
-    let fractional = params.filters.fractional;
+    let fractional = output_fractional(&params.filters, params.nonunique);
 
     let counts_path = out_dir.join("counts.tsv");
     atomic_write(&counts_path, |buffer| {
@@ -1144,21 +1144,22 @@ fn cmd_htseq(
     let run = run_count(&params)?;
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let feature_ids = &run.feature_ids;
+    let fractional = output_fractional(&params.filters, params.nonunique);
     match counts_output {
         Some(path) => atomic_write(path, |buffer| {
             if counters.len() == 1 {
-                write_htseq(buffer, feature_ids, counters[0])
+                write_htseq(buffer, feature_ids, counters[0], fractional)
             } else {
-                write_htseq_multi(buffer, feature_ids, &counters)
+                write_htseq_multi(buffer, feature_ids, &counters, fractional)
             }
         }),
         None => {
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
             if counters.len() == 1 {
-                write_htseq(&mut lock, feature_ids, counters[0])?;
+                write_htseq(&mut lock, feature_ids, counters[0], fractional)?;
             } else {
-                write_htseq_multi(&mut lock, feature_ids, &counters)?;
+                write_htseq_multi(&mut lock, feature_ids, &counters, fractional)?;
             }
             lock.flush()?;
             Ok(())
@@ -1361,6 +1362,15 @@ fn nonunique_from_arg(nonunique: NonUniqueArg) -> NonUnique {
         NonUniqueArg::Fraction => NonUnique::Fraction,
         NonUniqueArg::Random => NonUnique::Random,
     }
+}
+
+/// Output shows fractional weights when explicitly requested
+/// (`--fractional`/`--fraction`) or when `--nonunique fraction` produced
+/// fractional contributions: HTSeq pins `--nonunique fraction` to 1/n
+/// counting per feature (docs/COMPATIBILITY.md), so the fractional vector
+/// must reach the writers, not only the integer one.
+fn output_fractional(filters: &Filters, nonunique: NonUnique) -> bool {
+    filters.fractional || nonunique == NonUnique::Fraction
 }
 
 fn order_from_arg(order: OrderArg) -> InputOrder {

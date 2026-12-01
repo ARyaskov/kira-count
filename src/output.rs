@@ -85,9 +85,16 @@ pub fn write_native(
 
 /// Writes HTSeq-count-style output: features sorted alphabetically as
 /// `id\tcount`, then the five special counters in [`HTSEQ_SPECIAL`] order
-/// (missing counters as 0). No header and no extra text. Counts come from
-/// the integer vector; fractional fixed-point weights are not printed.
-pub fn write_htseq(w: &mut dyn Write, feature_ids: &[String], counter: &Counter) -> Result<()> {
+/// (missing counters as 0). No header and no extra text. With `fractional`
+/// the count is the exact fixed-point total (`integer + fractional`,
+/// HTSeq `--nonunique fraction` semantics); otherwise only the integer
+/// vector is printed.
+pub fn write_htseq(
+    w: &mut dyn Write,
+    feature_ids: &[String],
+    counter: &Counter,
+    fractional: bool,
+) -> Result<()> {
     let mut order: Vec<usize> = (0..feature_ids.len()).collect();
     order.sort_unstable_by(|&a, &b| feature_ids[a].cmp(&feature_ids[b]));
     for i in order {
@@ -95,7 +102,7 @@ pub fn write_htseq(w: &mut dyn Write, feature_ids: &[String], counter: &Counter)
             w,
             "{}\t{}",
             feature_ids[i],
-            counter.integer.get(i).copied().unwrap_or(0)
+            count_cell(counter, i, fractional)
         )?;
     }
     for name in HTSEQ_SPECIAL {
@@ -140,19 +147,21 @@ pub fn write_native_multi(
 }
 
 /// Writes HTSeq-count-style output with one count column per alignment
-/// input (no header): sorted `id` rows, then the five special counters
-/// in [`HTSEQ_SPECIAL`] order. No extra text on stdout.
+/// input (no header): sorted `id` rows using the same cell logic as
+/// [`write_htseq`], then the five special counters in [`HTSEQ_SPECIAL`]
+/// order. No extra text on stdout.
 pub fn write_htseq_multi(
     w: &mut dyn Write,
     feature_ids: &[String],
     counters: &[&Counter],
+    fractional: bool,
 ) -> Result<()> {
     let mut order: Vec<usize> = (0..feature_ids.len()).collect();
     order.sort_unstable_by(|&a, &b| feature_ids[a].cmp(&feature_ids[b]));
     for i in order {
         let mut cells = vec![feature_ids[i].clone()];
         for counter in counters {
-            cells.push(counter.integer.get(i).copied().unwrap_or(0).to_string());
+            cells.push(count_cell(counter, i, fractional));
         }
         writeln!(w, "{}", cells.join("\t"))?;
     }
@@ -710,7 +719,7 @@ mod tests {
         counter.add(&status(AssignmentStatus::NoFeature));
         counter.add(&status(AssignmentStatus::Ambiguous));
         assert_eq!(
-            out(|w| write_htseq(w, &ids, &counter)),
+            out(|w| write_htseq(w, &ids, &counter, false)),
             concat!(
                 "a\t1\n",
                 "b\t0\n",
@@ -720,6 +729,44 @@ mod tests {
                 "__not_aligned\t0\n",
                 "__alignment_not_unique\t0\n"
             )
+        );
+    }
+
+    #[test]
+    fn htseq_prints_fractional_when_requested() {
+        // Feature 0 holds a 0.5 fixed-point weight (e.g. a multimapper
+        // with NH=2 under --nonunique fraction).
+        let ids = vec!["G1".to_string()];
+        let mut counter = Counter::new(1);
+        counter.add(&assigned(&[(0, SCALE / 2)]));
+        let counters = vec![&counter];
+        assert_eq!(
+            out(|w| write_htseq(w, &ids, &counter, false)),
+            concat!(
+                "G1\t0\n",
+                "__no_feature\t0\n",
+                "__ambiguous\t0\n",
+                "__too_low_aQual\t0\n",
+                "__not_aligned\t0\n",
+                "__alignment_not_unique\t0\n"
+            )
+        );
+        assert_eq!(
+            out(|w| write_htseq(w, &ids, &counter, true)),
+            concat!(
+                "G1\t0.5\n",
+                "__no_feature\t0\n",
+                "__ambiguous\t0\n",
+                "__too_low_aQual\t0\n",
+                "__not_aligned\t0\n",
+                "__alignment_not_unique\t0\n"
+            )
+        );
+        assert_eq!(
+            out(|w| write_htseq_multi(w, &ids, &counters, true))
+                .lines()
+                .next(),
+            Some("G1\t0.5")
         );
     }
 
