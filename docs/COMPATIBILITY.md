@@ -47,7 +47,7 @@ kind exists.
 |---|---|---|---|
 | `-m union` / `intersection-strict` / `intersection-nonempty` | `--mode`, same three values, defaults to `union` | EXACT semantic | elementary-interval set arithmetic, not per-base iteration |
 | `-s yes` / `no` / `reverse` | mapped to forward / unstranded / reverse | CLI | `-s yes` (forward) is the profile default — *different* from featureCounts |
-| `-a 10` (min alignment quality) | `min_mapq = 10` in the `htseq` profile | EXACT semantic | missing MAPQ (255) counts as 0 |
+| `-a 10` (min alignment quality) | `min_mapq = 10` in the `htseq` profile | EXACT semantic | 255 (unavailable) passes the quality filter, matching HTSeq 2.0.5 |
 | `-t exon`, `-i gene_id` | `--feature-type exon`, `--group-by gene_id` defaults | CLI | |
 | `-r pos` / `name` | `--order pos` / `name`; unsorted input partitions via `--tmp-dir` | PARTIAL | `-r name` streams one fragment at a time assuming name-sorted input; a QNAME reappearing after others becomes a second fragment (`shortcut:` in `src/pairing.rs`) |
 | alignment files first, annotation LAST positional | same positional convention | CLI | |

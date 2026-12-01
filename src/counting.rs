@@ -18,7 +18,8 @@
 //! 1. unmapped -> `NotAligned`
 //! 2. qc_fail / duplicate / secondary / supplementary by flags
 //!    (`primary_only` drops both secondary and supplementary)
-//! 3. MAPQ < min_mapq -> `TooLowQual` (missing MAPQ counts as 0)
+//! 3. MAPQ < min_mapq -> `TooLowQual` (unavailable MAPQ 255 passes, as in
+//!    HTSeq 2.0.5)
 //! 4. NH > 1 or `primary_only` -> tracked as multimapping; policy applied
 //!    at step 10
 //! 5. proper_pair / mate_unmapped / fragment length bounds
@@ -86,7 +87,8 @@ pub enum NonUnique {
 /// Record filters; `Default` is the NATIVE profile (nothing filtered).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Filters {
-    /// Minimum MAPQ; missing MAPQ (255) counts as 0.
+    /// Minimum MAPQ; unavailable MAPQ (255) passes the filter (HTSeq
+    /// 2.0.5 `-a` comparison).
     pub min_mapq: u8,
     /// Drop secondary alignments (flag 0x100).
     pub skip_secondary: bool,
@@ -288,7 +290,7 @@ pub fn assign(
     }
 
     // 3. MAPQ -> TooLowQual when everything fails.
-    kept.retain(|r| r.mapq.unwrap_or(0) >= filters.min_mapq);
+    kept.retain(|r| r.mapq.is_none_or(|q| q >= filters.min_mapq));
     if kept.is_empty() {
         stats.too_low_qual += 1;
         return Assignment {
@@ -763,12 +765,12 @@ mod tests {
         let a = assign(&fragment("r", vec![rec]), &index, &header, &cfg, &mut stats);
         assert_eq!(a.status, AssignmentStatus::TooLowQual);
         assert_eq!(stats.too_low_qual, 1);
-        // Missing MAPQ (255) counts as 0 and also fails.
+        // Unavailable MAPQ (255) passes the filter, matching HTSeq 2.0.5.
         let mut rec = record("r", 0, Some(0), Some(10), "50M");
         rec.mapq = None;
         stats = Stats::default();
         let a = assign(&fragment("r", vec![rec]), &index, &header, &cfg, &mut stats);
-        assert_eq!(a.status, AssignmentStatus::TooLowQual);
+        assert_eq!(a.status, AssignmentStatus::Assigned);
     }
 
     #[test]

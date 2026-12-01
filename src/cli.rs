@@ -289,7 +289,7 @@ struct CountArgs {
     /// Assumed sort order of the alignment input
     #[arg(long, value_enum, default_value_t = OrderArg::Name)]
     order: OrderArg,
-    /// Minimum MAPQ (missing MAPQ counts as 0)
+    /// Minimum MAPQ (unavailable MAPQ 255 passes)
     #[arg(long = "min-mapq", value_name = "Q", default_value_t = 0)]
     min_mapq: u8,
     /// Minimum read-feature overlap in bases

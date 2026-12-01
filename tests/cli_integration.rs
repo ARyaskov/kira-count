@@ -367,6 +367,41 @@ fn htseq_stdout_is_clean_and_ordered() {
     assert_eq!(stdout_verbose, expected);
 }
 
+/// HTSeq 2.0.5 grounding: with `-a 10`, `255 < 10` is false, so a read
+/// whose MAPQ is unavailable (255) still counts. kira parses MAPQ 255 to
+/// `None`, and `None` must pass the filter the same way. Regression: the
+/// filter compared `unwrap_or(0)` and sent such reads to
+/// `__too_low_aQual`. Verified against a live HTSeq 2.0.5 run.
+#[test]
+fn htseq_counts_mapq_255_through_minaqual() {
+    let tmp = TempDir::new("mapq255");
+    let gtf = path_text(&fixture("genes.gtf"));
+    let seq = "A".repeat(50);
+    let qual = "I".repeat(50);
+    let expected = concat!(
+        "G1\t1\n",
+        "G2\t0\n",
+        "__no_feature\t0\n",
+        "__ambiguous\t0\n",
+        "__too_low_aQual\t0\n",
+        "__not_aligned\t0\n",
+        "__alignment_not_unique\t0\n",
+    );
+    for mapq in ["255", "30"] {
+        let sam = tmp.path().join(format!("mapq-{mapq}.sam"));
+        fs::write(
+            &sam,
+            format!(
+                "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:4000\nr1\t0\tchr1\t101\t{mapq}\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+            ),
+        )
+        .expect("write sam");
+        let (code, stdout, stderr) = run_cli(&["htseq", &path_text(&sam), &gtf]);
+        assert_success(code, &stderr, "htseq");
+        assert_eq!(stdout, expected, "MAPQ {mapq}");
+    }
+}
+
 /// `--nonunique fraction` must print fractional counts, not silently
 /// round down to the integer vector.
 ///
