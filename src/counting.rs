@@ -8,11 +8,14 @@
 //! [`Stats::missing_nh`] and contributes weight as if `nh == 1`.
 //!
 //! Multiplicative fractional weight for one unit assigned to `n` distinct
-//! features with alignment multiplicity `nh`:
-//! `weight = SCALE / (n * nh)`. The division is exact only when `n * nh`
-//! divides `SCALE`; otherwise the remainder is dropped (truncation), which
-//! biases totals downward by at most one count unit — reported via the
-//! fixed-point aggregates rather than silently renormalized.
+//! features: HTSeq `--nonunique fraction` uses `weight = SCALE / n`
+//! (verified against HTSeq 2.0.5; the alignment multiplicity NH does not
+//! enter the denominator), while the featureCounts `--fraction` filter
+//! keeps `weight = SCALE / (n * nh)`. The division is exact only when the
+//! denominator divides `SCALE`; otherwise the remainder is dropped
+//! (truncation), which biases totals downward by at most one count unit —
+//! reported via the fixed-point aggregates rather than silently
+//! renormalized.
 //!
 //! Filter order (applied in [`assign`]):
 //! 1. unmapped -> `NotAligned`
@@ -77,7 +80,8 @@ pub enum NonUnique {
     None,
     /// Count every hit at full weight (HTSeq `--nonunique all`).
     All,
-    /// Fractional count `1/nh` per hit (HTSeq `--nonunique fraction`).
+    /// Fractional `1/n` per overlapping feature, no NH division (HTSeq
+    /// `--nonunique fraction`).
     Fraction,
     /// Pick one hit deterministically (seeded SplitMix64, no rand
     /// dependency).
@@ -502,7 +506,13 @@ pub fn assign(
     let fractional_mode = filters.fractional
         || (multimapping && cfg.nonunique == NonUnique::Fraction)
         || (share_between_features && cfg.nonunique == NonUnique::Fraction);
-    let weight = if fractional_mode {
+    let weight = if fractional_mode && cfg.nonunique == NonUnique::Fraction {
+        // HTSeq 2.0.5 `--nonunique fraction` divides only by the number of
+        // distinct features (`1/len(fs)`), never by the alignment count.
+        SCALE / n_features
+    } else if fractional_mode {
+        // featureCounts `--fraction`: split by features and alignment
+        // multiplicity.
         SCALE / (n_features * nh_effective)
     } else {
         SCALE
@@ -807,7 +817,8 @@ mod tests {
         assert_eq!(a.status, AssignmentStatus::Assigned);
         assert_eq!(a.contributions[0].1, SCALE);
 
-        // Fraction -> 1/nh.
+        // Fraction -> full weight for the one distinct feature; HTSeq
+        // 2.0.5 does not divide by the alignment count.
         cfg.nonunique = NonUnique::Fraction;
         stats = Stats::default();
         let a = assign(
@@ -818,7 +829,7 @@ mod tests {
             &mut stats,
         );
         assert_eq!(a.status, AssignmentStatus::Assigned);
-        assert_eq!(a.contributions[0].1, SCALE / 2);
+        assert_eq!(a.contributions[0].1, SCALE);
     }
 
     #[test]

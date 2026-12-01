@@ -405,14 +405,16 @@ fn htseq_counts_mapq_255_through_minaqual() {
 /// `--nonunique fraction` must print fractional counts, not silently
 /// round down to the integer vector.
 ///
-/// Hand calculation for the fixture (kira's OWN `1/(n*nh)` weight, NOT
-/// HTSeq 2.0.5: HTSeq's multimapper equivalence is UNVERIFIED here and
-/// would differ — the read hits N=2 positions but only 1 distinct
-/// feature, so kira gives G1 1/(1*2) = 0.5 where a live HTSeq 2.0.5 run
-/// would give 1.0). Read `m1` has NH=2, one locus inside G1 (chr1:101,
-/// 50 bases) and one intergenic locus; the same shape holds for `m2`
-/// and G2. Default output (no --nonunique) must stay integer:
-/// multimappers are dropped (__alignment_not_unique = 2).
+/// Verified against a live HTSeq 2.0.5 run (H4): a fragment with NH=2 that
+/// touches only ONE distinct feature contributes the full weight
+/// (`1/len(fs)` = 1), NOT `1/(n*nh)` — HTSeq never divides by the
+/// alignment count. kira used to print 0.5 here. Read `m1` has NH=2, one
+/// locus inside G1 (chr1:101, 50 bases) and one intergenic locus; the
+/// same shape holds for `m2` and G2. Known divergence outside this fix's
+/// scope: the live HTSeq run reports `__no_feature 2` and
+/// `__alignment_not_unique 4` where kira reports 0. Default output (no
+/// --nonunique) must stay integer: multimappers are dropped
+/// (__alignment_not_unique = 2).
 #[test]
 fn nonunique_fraction_prints_fractional_counts() {
     let tmp = TempDir::new("nonunique-fraction");
@@ -446,8 +448,8 @@ fn nonunique_fraction_prints_fractional_counts() {
     assert_eq!(
         stdout,
         concat!(
-            "G1\t0.5\n",
-            "G2\t0.5\n",
+            "G1\t1\n",
+            "G2\t1\n",
             "__no_feature\t0\n",
             "__ambiguous\t0\n",
             "__too_low_aQual\t0\n",
@@ -466,8 +468,8 @@ fn nonunique_fraction_prints_fractional_counts() {
         "fraction",
     ]);
     assert_success(code, &stderr, "count --nonunique fraction");
-    assert!(stdout.contains("G1\t0.5\n"), "{stdout}");
-    assert!(stdout.contains("G2\t0.5\n"), "{stdout}");
+    assert!(stdout.contains("G1\t1\n"), "{stdout}");
+    assert!(stdout.contains("G2\t1\n"), "{stdout}");
 
     // Default policy: same fixture without --nonunique stays integer-only.
     let (code, stdout, stderr) = run_cli(&["htseq", &sam, &gtf]);
@@ -477,6 +479,43 @@ fn nonunique_fraction_prints_fractional_counts() {
         !stdout.contains('.'),
         "default htseq output must stay integer: {stdout}"
     );
+}
+
+/// Contrast with the HTSeq fix above: the featureCounts `--fraction`
+/// semantics keep the `1/(n*nh)` weight, so a unit with NH=2 still
+/// contributes 0.5 to its single distinct feature. `--nonunique all` only
+/// prevents the multimapper drop; the division comes from `--fraction`.
+#[test]
+fn feature_fraction_keeps_nh_division() {
+    let tmp = TempDir::new("fraction-nh");
+    let gtf = tmp.path().join("genes.gtf");
+    fs::write(
+        &gtf,
+        "chr1\ttest\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+    )
+    .expect("write gtf");
+    let seq = "A".repeat(50);
+    let qual = "I".repeat(50);
+    let sam = tmp.path().join("frac-nh.sam");
+    fs::write(
+        &sam,
+        format!(
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:4000\nr1\t0\tchr1\t101\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:2\n",
+        ),
+    )
+    .expect("write sam");
+    let (code, stdout, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &path_text(&sam),
+        "--annotation",
+        &path_text(&gtf),
+        "--nonunique",
+        "all",
+        "--fractional",
+    ]);
+    assert_success(code, &stderr, "count --fractional");
+    assert!(stdout.contains("G1\t0.5\n"), "{stdout}");
 }
 
 /// HTSeq 2.0.5 grounding (count_features_per_file.py
