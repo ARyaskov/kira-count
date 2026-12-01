@@ -31,8 +31,10 @@
 //!    min_feature_overlap_fraction / largest_overlap / assign_to_all
 //! 9. multiple intervals of the SAME meta-feature are deduplicated by the
 //!    interned feature id and count once
-//! 10. `NonUnique` policy. More than one distinct feature is `Ambiguous` (HTSeq
-//!     semantics); `assign_to_all` implements featureCounts `-O`.
+//! 10. `NonUnique` policy. More than one distinct feature is `Ambiguous`
+//!     (HTSeq semantics), except that `--nonunique fraction`/`all` share
+//!     the unit between all overlapping features while still recording
+//!     `__ambiguous`; `assign_to_all` implements featureCounts `-O`.
 
 use std::collections::BTreeMap;
 
@@ -481,15 +483,23 @@ pub fn assign(
             contributions: Vec::new(),
         };
     }
-    if n_features > 1 && !filters.assign_to_all {
+    // HTSeq 2.0.5 `_update_feature_set_counts` counts a multi-feature
+    // overlap in every overlapping feature (`fraction`: 1/len(fs) each)
+    // and still records `__ambiguous`; the bare-ambiguous early return
+    // only applies to the other policies.
+    let share_between_features = n_features > 1
+        && !filters.assign_to_all
+        && matches!(cfg.nonunique, NonUnique::Fraction | NonUnique::All);
+    if n_features > 1 && !filters.assign_to_all && !share_between_features {
         stats.ambiguous += 1;
         return Assignment {
             status: AssignmentStatus::Ambiguous,
             contributions: Vec::new(),
         };
     }
-    let fractional_mode =
-        filters.fractional || (multimapping && cfg.nonunique == NonUnique::Fraction);
+    let fractional_mode = filters.fractional
+        || (multimapping && cfg.nonunique == NonUnique::Fraction)
+        || (share_between_features && cfg.nonunique == NonUnique::Fraction);
     let weight = if fractional_mode {
         SCALE / (n_features * nh_effective)
     } else {
@@ -501,6 +511,13 @@ pub fn assign(
     } else {
         candidates.iter().map(|(fid, _)| (*fid, weight)).collect()
     };
+    if share_between_features {
+        stats.ambiguous += 1;
+        return Assignment {
+            status: AssignmentStatus::Ambiguous,
+            contributions,
+        };
+    }
     stats.assigned += 1;
     Assignment {
         status: AssignmentStatus::Assigned,

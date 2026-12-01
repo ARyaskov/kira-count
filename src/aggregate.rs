@@ -45,10 +45,12 @@ impl Counter {
 
     /// Adds one assignment: full-weight contributions bump the integer
     /// vector, partial weights the fixed-point vector; non-assigned
-    /// statuses bump the matching special counter.
+    /// statuses bump the matching special counter. `Ambiguous` under
+    /// `--nonunique fraction`/`all` both records the special counter and
+    /// carries contributions for every overlapping feature.
     pub fn add(&mut self, assignment: &Assignment) {
         match assignment.status {
-            AssignmentStatus::Assigned => {
+            AssignmentStatus::Assigned | AssignmentStatus::Ambiguous => {
                 for &(fid, weight) in &assignment.contributions {
                     if fid as usize >= self.n_features {
                         self.stats.warnings.push(format!(
@@ -63,12 +65,12 @@ impl Counter {
                         self.fractional[fid as usize] += weight;
                     }
                 }
+                if assignment.status == AssignmentStatus::Ambiguous {
+                    *self.special.entry(SPECIAL_AMBIGUOUS).or_insert(0) += 1;
+                }
             }
             AssignmentStatus::NoFeature => {
                 *self.special.entry(SPECIAL_NO_FEATURE).or_insert(0) += 1
-            }
-            AssignmentStatus::Ambiguous => {
-                *self.special.entry(SPECIAL_AMBIGUOUS).or_insert(0) += 1;
             }
             AssignmentStatus::TooLowQual => {
                 *self.special.entry(SPECIAL_TOO_LOW_AQUAL).or_insert(0) += 1;

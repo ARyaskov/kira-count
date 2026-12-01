@@ -367,15 +367,17 @@ fn htseq_stdout_is_clean_and_ordered() {
     assert_eq!(stdout_verbose, expected);
 }
 
-/// `--nonunique fraction` must print fractional counts (HTSeq 2.0.5
-/// semantics: a unit assigned to N positions contributes 1/N per feature),
-/// not silently round down to the integer vector.
+/// `--nonunique fraction` must print fractional counts, not silently
+/// round down to the integer vector.
 ///
-/// Hand calculation for the fixture: read `m1` has NH=2, one locus inside
-/// G1 (chr1:101, 50 bases) and one intergenic locus; it hits N=2 positions
-/// but only 1 distinct feature, so G1 receives 1/(1*2) = 0.5. Read `m2` is
-/// the same shape for G2. Default output (no --nonunique) must stay
-/// integer: multimappers are dropped (__alignment_not_unique = 2).
+/// Hand calculation for the fixture (kira's OWN `1/(n*nh)` weight, NOT
+/// HTSeq 2.0.5: HTSeq's multimapper equivalence is UNVERIFIED here and
+/// would differ — the read hits N=2 positions but only 1 distinct
+/// feature, so kira gives G1 1/(1*2) = 0.5 where a live HTSeq 2.0.5 run
+/// would give 1.0). Read `m1` has NH=2, one locus inside G1 (chr1:101,
+/// 50 bases) and one intergenic locus; the same shape holds for `m2`
+/// and G2. Default output (no --nonunique) must stay integer:
+/// multimappers are dropped (__alignment_not_unique = 2).
 #[test]
 fn nonunique_fraction_prints_fractional_counts() {
     let tmp = TempDir::new("nonunique-fraction");
@@ -440,6 +442,67 @@ fn nonunique_fraction_prints_fractional_counts() {
         !stdout.contains('.'),
         "default htseq output must stay integer: {stdout}"
     );
+}
+
+/// HTSeq 2.0.5 grounding (count_features_per_file.py
+/// `_update_feature_set_counts`): with `--nonunique fraction`, a unit
+/// overlapping N>1 distinct features contributes 1/N to EACH of them AND
+/// still records `__ambiguous`. Pre-fix regression: the engine returned a
+/// bare ambiguous with empty contributions, so both genes got 0.
+#[test]
+fn nonunique_fraction_counts_fractionally_across_multi_feature_overlap() {
+    let tmp = TempDir::new("nonunique-fraction-overlap");
+    let gtf = tmp.path().join("genes.gtf");
+    fs::write(
+        &gtf,
+        concat!(
+            "chr1\ttest\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+            "chr1\ttest\texon\t201\t400\t.\t+\t.\tgene_id \"G2\"; transcript_id \"T2\";\n",
+        ),
+    )
+    .expect("write gtf");
+    let sam = tmp.path().join("reads.sam");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\n",
+            "@SQ\tSN:chr1\tLN:4000\n",
+            // No NH tag: a unique alignment covering 200-259, inside the
+            // G1/G2 overlap; hand calc 1/len(fs) = 1/2 = 0.5 per gene.
+            "q1\t0\tchr1\t200\t30\t60M\t*\t0\t0\tACGT\tIIII\n",
+        ),
+    )
+    .expect("write sam");
+    let sam = path_text(&sam);
+    let gtf = path_text(&gtf);
+
+    let (code, stdout, stderr) = run_cli(&["htseq", "--nonunique", "fraction", &sam, &gtf]);
+    assert_success(code, &stderr, "htseq --nonunique fraction");
+    assert_eq!(
+        stdout,
+        concat!(
+            "G1\t0.5\n",
+            "G2\t0.5\n",
+            "__no_feature\t0\n",
+            "__ambiguous\t1\n",
+            "__too_low_aQual\t0\n",
+            "__not_aligned\t0\n",
+            "__alignment_not_unique\t0\n",
+        )
+    );
+
+    let (code, stdout, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--annotation",
+        &gtf,
+        "--nonunique",
+        "fraction",
+    ]);
+    assert_success(code, &stderr, "count --nonunique fraction");
+    assert!(stdout.contains("G1\t0.5\n"), "{stdout}");
+    assert!(stdout.contains("G2\t0.5\n"), "{stdout}");
 }
 
 /// `featurecounts` writes the count table and the `.summary` file.
