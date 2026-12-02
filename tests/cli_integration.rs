@@ -932,6 +932,136 @@ fn featurecounts_per_exon_columns_and_full_summary() {
     );
 }
 
+/// HTSeq 2.0.5 grounding (executed probe under `-r name -a 10 -s no -m
+/// union --nonunique none`): the MAPQ threshold applies to the WHOLE
+/// counting unit — a proper pair where ONE mate has MAPQ 5 (below
+/// `-a 10`) is rejected entirely to `__too_low_aQual`. Rejects the old
+/// defect and the incomplete fix that drops only the low-MAPQ mate and
+/// counts the surviving mate for the gene (G 1, TLQ 0).
+#[test]
+fn htseq_pair_rejected_on_low_mapq_mate() {
+    let tmp = TempDir::new("htseq-pair-mapq");
+    let gtf = tmp.path().join("genes.gtf");
+    fs::write(
+        &gtf,
+        "chr1\tprobe\texon\t101\t300\t.\t+\t.\tgene_id \"G\"; transcript_id \"T\";\n",
+    )
+    .expect("write gtf");
+    let seq = "A".repeat(50);
+    let qual = "I".repeat(50);
+    let sam = tmp.path().join("pe.sam");
+    fs::write(
+        &sam,
+        format!(
+            concat!(
+                "@HD\tVN:1.6\n",
+                "@SQ\tSN:chr1\tLN:5000\n",
+                "fragA\t99\tchr1\t110\t30\t50M\t=\t210\t150\t{seq}\t{qual}\tNH:i:1\n",
+                "fragA\t147\tchr1\t210\t5\t50M\t=\t110\t-150\t{seq}\t{qual}\tNH:i:1\n",
+            ),
+            seq = seq,
+            qual = qual,
+        ),
+    )
+    .expect("write sam");
+    let sam = path_text(&sam);
+    let gtf = path_text(&gtf);
+
+    let (code, stdout, stderr) = run_cli(&[
+        "htseq", "-r", "name", "-a", "10", "-s", "no", "-m", "union", &sam, &gtf,
+    ]);
+    assert_success(code, &stderr, "htseq pair mapq");
+    assert_eq!(
+        stdout,
+        concat!(
+            "G\t0\n",
+            "__no_feature\t0\n",
+            "__ambiguous\t0\n",
+            "__too_low_aQual\t1\n",
+            "__not_aligned\t0\n",
+            "__alignment_not_unique\t0\n",
+        )
+    );
+}
+
+/// HTSeq 2.0.5 grounding (executed probes): NH>1 is checked BEFORE the
+/// MAPQ threshold for single-end units — an NH=2 record with MAPQ 5 goes
+/// to `__alignment_not_unique` alone under the default `--nonunique
+/// none` (TLQ 0), while `--nonunique all` accounts NU AND still rejects
+/// the record at the MAPQ filter (TLQ 1 AND NU 1). Rejects both the old
+/// defect (MAPQ filter first: TLQ 1, NU 0) and the incomplete fix that
+/// increments both counters under `none`.
+#[test]
+fn htseq_nh_checked_before_mapq() {
+    let tmp = TempDir::new("htseq-nh-before-mapq");
+    let gtf = tmp.path().join("genes.gtf");
+    fs::write(
+        &gtf,
+        "chr1\tprobe\texon\t101\t300\t.\t+\t.\tgene_id \"G\"; transcript_id \"T\";\n",
+    )
+    .expect("write gtf");
+    let seq = "A".repeat(30);
+    let qual = "I".repeat(30);
+    let sam = tmp.path().join("se.sam");
+    fs::write(
+        &sam,
+        format!(
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:5000\nlowq_nh2\t0\tchr1\t110\t5\t30M\t*\t0\t0\t{seq}\t{qual}\tNH:i:2\n",
+            seq = seq,
+            qual = qual,
+        ),
+    )
+    .expect("write sam");
+    let sam = path_text(&sam);
+    let gtf = path_text(&gtf);
+
+    // Default policy: skipped at the NH check, TLQ untouched.
+    let (code, stdout, stderr) = run_cli(&[
+        "htseq", "-r", "name", "-a", "10", "-s", "no", "-m", "union", &sam, &gtf,
+    ]);
+    assert_success(code, &stderr, "htseq nh before mapq");
+    assert_eq!(
+        stdout,
+        concat!(
+            "G\t0\n",
+            "__no_feature\t0\n",
+            "__ambiguous\t0\n",
+            "__too_low_aQual\t0\n",
+            "__not_aligned\t0\n",
+            "__alignment_not_unique\t1\n",
+        )
+    );
+
+    // `--nonunique all`: NU accounted AND the MAPQ filter still rejects.
+    let (code, stdout, stderr) = run_cli(&[
+        "htseq",
+        "-r",
+        "name",
+        "-a",
+        "10",
+        "-s",
+        "no",
+        "-m",
+        "union",
+        "--nonunique",
+        "all",
+        &sam,
+        &gtf,
+    ]);
+    assert_success(code, &stderr, "htseq nh before mapq (all)");
+    assert_eq!(
+        stdout,
+        concat!(
+            "G\t0\n",
+            "__no_feature\t0\n",
+            "__ambiguous\t0\n",
+            "__too_low_aQual\t1\n",
+            "__not_aligned\t0\n",
+            "__alignment_not_unique\t1\n",
+        )
+    );
+}
+
 /// index -> inspect -> count --index must equal count --annotation.
 #[test]
 fn index_then_inspect_then_count_matches_annotation() {

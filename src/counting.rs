@@ -22,10 +22,11 @@
 //! 2. qc_fail / duplicate / secondary / supplementary by flags
 //!    (`primary_only` drops both secondary and supplementary)
 //! 3. MAPQ < min_mapq -> `TooLowQual` (unavailable MAPQ 255 passes, as in
-//!    HTSeq 2.0.5)
+//!    HTSeq 2.0.5; the `htseq` profile applies the threshold to the whole
+//!    counting unit — one low-MAPQ mate rejects the pair)
 //! 4. NH > 1 or `primary_only` -> tracked as multimapping; policy applied
-//!    at step 10 (the `htseq` profile accounts NH>1 units at step 6a and
-//!    skips them there under `--nonunique none`)
+//!    at step 10 (the `htseq` profile accounts NH>1 units BEFORE the MAPQ
+//!    check and skips them there under `--nonunique none`)
 //! 5. proper_pair / mate_unmapped / fragment length bounds
 //! 6. strandedness vs feature strand (Forward: single-end reads share the
 //!    feature strand, pairs take read1 same + read2 opposite; Reverse
@@ -312,26 +313,64 @@ pub fn assign(
         };
     }
 
-    // 3. MAPQ -> TooLowQual when everything fails.
-    kept.retain(|r| r.mapq.is_none_or(|q| q >= filters.min_mapq));
-    if kept.is_empty() {
-        stats.too_low_qual += 1;
-        return Assignment {
-            status: AssignmentStatus::TooLowQual,
-            contributions: Vec::new(),
-            multimapped: false,
-        };
-    }
-
-    // 4. NH multiplicity (independent of feature ambiguity).
-    let nh_max = kept.iter().filter_map(|r| r.nh).max();
-    let any_missing_nh = kept.iter().any(|r| r.nh.is_none());
-    let multimapping = nh_max.is_some_and(|n| n > 1);
-    if any_missing_nh {
-        stats.missing_nh += 1;
-    }
-    if multimapping {
-        stats.multimapping += 1;
+    // 3/4. MAPQ and NH multiplicity. The htseq profile follows executed
+    // HTSeq 2.0.5 order: NH>1 is accounted in `__alignment_not_unique`
+    // BEFORE the MAPQ check (NH=2 with MAPQ 5 lands in
+    // `__alignment_not_unique` — and under `--nonunique all` in BOTH that
+    // and `__too_low_aQual`), under `--nonunique none` a multimapping
+    // unit is skipped there, and the MAPQ threshold applies to the WHOLE
+    // counting unit (one mate below `-a` rejects the entire pair).
+    // Other profiles keep the per-record MAPQ filter and evaluate NH
+    // afterwards.
+    let (nh_max, multimapping, any_missing_nh);
+    if cfg.htseq_accounting {
+        nh_max = kept.iter().filter_map(|r| r.nh).max();
+        any_missing_nh = kept.iter().any(|r| r.nh.is_none());
+        multimapping = nh_max.is_some_and(|n| n > 1);
+        if any_missing_nh {
+            stats.missing_nh += 1;
+        }
+        if multimapping {
+            stats.multimapping += 1;
+            stats.alignment_not_unique += 1;
+            if cfg.nonunique == NonUnique::None {
+                return Assignment {
+                    status: AssignmentStatus::AlignmentNotUnique,
+                    contributions: Vec::new(),
+                    multimapped: false,
+                };
+            }
+        }
+        if kept
+            .iter()
+            .any(|r| r.mapq.is_some_and(|q| q < filters.min_mapq))
+        {
+            stats.too_low_qual += 1;
+            return Assignment {
+                status: AssignmentStatus::TooLowQual,
+                contributions: Vec::new(),
+                multimapped: multimapping,
+            };
+        }
+    } else {
+        kept.retain(|r| r.mapq.is_none_or(|q| q >= filters.min_mapq));
+        if kept.is_empty() {
+            stats.too_low_qual += 1;
+            return Assignment {
+                status: AssignmentStatus::TooLowQual,
+                contributions: Vec::new(),
+                multimapped: false,
+            };
+        }
+        nh_max = kept.iter().filter_map(|r| r.nh).max();
+        any_missing_nh = kept.iter().any(|r| r.nh.is_none());
+        multimapping = nh_max.is_some_and(|n| n > 1);
+        if any_missing_nh {
+            stats.missing_nh += 1;
+        }
+        if multimapping {
+            stats.multimapping += 1;
+        }
     }
     let nh_effective = i128::from(nh_max.unwrap_or(1).max(1));
 
@@ -361,23 +400,9 @@ pub fn assign(
         };
     }
 
-    // 6a. HTSeq 2.0.5 accounts every NH>1 unit in `__alignment_not_unique`
-    // BEFORE feature categorization: under `--nonunique none` the unit is
-    // then skipped without touching `__no_feature`/`__ambiguous`, while
-    // `all`/`fraction`/`random` continue to be scored. Verified against a
-    // live HTSeq 2.0.5 matrix run.
-    if cfg.htseq_accounting && multimapping {
-        stats.alignment_not_unique += 1;
-        if cfg.nonunique == NonUnique::None {
-            return Assignment {
-                status: AssignmentStatus::AlignmentNotUnique,
-                contributions: Vec::new(),
-                multimapped: false,
-            };
-        }
-    }
     // Multimappers scored past this point still record
-    // `__alignment_not_unique` (see [`Assignment::multimapped`]).
+    // `__alignment_not_unique` (see [`Assignment::multimapped`]); the
+    // NH accounting itself already happened before the MAPQ check.
     let htseq_multimapped = cfg.htseq_accounting && multimapping;
 
     // 7. covered blocks per chromosome across all surviving records.
