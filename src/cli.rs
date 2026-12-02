@@ -1018,6 +1018,21 @@ fn validate_bam(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Scans one alignment input for paired-end records (flag 0x1). Used by
+/// the `featurecounts` subcommand to mirror featureCounts 2.1.1's
+/// paired-end/single-end library mismatch errors; the whole file is read
+/// because a paired record may appear anywhere in the input.
+fn library_has_paired_records(path: &str) -> Result<bool> {
+    let mut reader = Reader::open(Some(Path::new(path)), None, true)?;
+    let mut scratch = Vec::new();
+    while let Some(record) = reader.next_record(&mut scratch)? {
+        if SamFlags(record.flag).paired() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn cmd_benchmark(records: u64, globals: &Globals) -> Result<()> {
     // Synthetic single-end reads over synthetic genes; no external dataset.
     let sam = synthetic_sam(records);
@@ -1235,6 +1250,41 @@ fn cmd_featurecounts(
         fractional,
         primary,
     )?;
+    // featureCounts 2.1.1 library checks (executed reference): paired-end
+    // records given without `-p` fail with "Paired-end reads were detected
+    // in single-end read library", and `--countReadPairs` on a library
+    // without paired records fails with "No paired-end reads were detected
+    // in paired-end read library". `-p` alone on single-end input is
+    // accepted. stdin (`-`) cannot be pre-scanned without consuming it, so
+    // it is exempt here.
+    for bam in bams {
+        if bam == "-" {
+            continue;
+        }
+        let paired_records = library_has_paired_records(bam)?;
+        if paired_records && !paired {
+            return Err(Error::Config(format!(
+                "`{bam}`: paired-end reads were detected in a single-end read library; \
+                 pass -p to count paired-end input (featureCounts 2.1.1 behavior)"
+            )));
+        }
+        if paired && count_read_pairs && !paired_records {
+            return Err(Error::Config(format!(
+                "`{bam}`: no paired-end reads were detected in a paired-end read library; \
+                 drop --countReadPairs or check the input"
+            )));
+        }
+    }
+    // featureCounts 2.1.1: `-p` alone counts READS — every alignment
+    // record is its own unit — and only `-p --countReadPairs` groups a
+    // pair into one fragment. The pipeline groups by QNAME for the Read
+    // unit, so read-level counting maps to the internal Alignment unit
+    // (which splits every record); the native `--unit read` contract is
+    // unaffected.
+    let unit = match config.unit {
+        CountingUnit::Read => CountingUnit::Alignment,
+        other => other,
+    };
     let params = CountParams {
         inputs: bams
             .iter()
@@ -1250,7 +1300,7 @@ fn cmd_featurecounts(
         feature_type: feature_type.to_string(),
         group_by: group_by.to_string(),
         alignment_format: None,
-        unit: config.unit,
+        unit,
         mode: config.mode,
         strandedness: config.strandedness,
         nonunique: config.nonunique,

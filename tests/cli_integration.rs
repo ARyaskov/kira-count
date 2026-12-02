@@ -745,6 +745,134 @@ fn featurecounts_writes_table_and_summary() {
     }
 }
 
+/// featureCounts 2.1.1 grounding (executed on the pinned reference):
+/// `-p` ALONE counts READS — every alignment record is its own unit, so
+/// two proper pairs yield GP 4 — and only `-p --countReadPairs` counts
+/// fragments (GP 2). kira used to count fragments whenever `-p` was
+/// present. The reference also EXITS NONZERO on library mismatches:
+/// paired-end records without `-p` and `--countReadPairs` on a
+/// single-end library. `-p` alone on single-end input stays accepted.
+#[test]
+fn featurecounts_p_count_read_pairs_unit_and_library_checks() {
+    let tmp = TempDir::new("fc-pairs");
+    let gtf = tmp.path().join("genes.gtf");
+    fs::write(
+        &gtf,
+        "chr1\ttest\texon\t101\t400\t.\t+\t.\tgene_id \"GP\"; transcript_id \"T\";\n",
+    )
+    .expect("write gtf");
+    let seq = "A".repeat(50);
+    let qual = "I".repeat(50);
+    let pe = tmp.path().join("pe.sam");
+    fs::write(
+        &pe,
+        format!(
+            concat!(
+                "@HD\tVN:1.6\n",
+                "@SQ\tSN:chr1\tLN:5000\n",
+                "fragA\t99\tchr1\t110\t30\t50M\t=\t210\t150\t{seq}\t{qual}\tNH:i:1\n",
+                "fragA\t147\tchr1\t210\t30\t50M\t=\t110\t-150\t{seq}\t{qual}\tNH:i:1\n",
+                "fragB\t99\tchr1\t120\t30\t50M\t=\t220\t150\t{seq}\t{qual}\tNH:i:1\n",
+                "fragB\t147\tchr1\t220\t30\t50M\t=\t120\t-150\t{seq}\t{qual}\tNH:i:1\n",
+            ),
+            seq = seq,
+            qual = qual,
+        ),
+    )
+    .expect("write pe sam");
+    let se = tmp.path().join("se.sam");
+    fs::write(
+        &se,
+        format!(
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:5000\nr1\t0\tchr1\t110\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+            seq = seq,
+            qual = qual,
+        ),
+    )
+    .expect("write se sam");
+    let pe = path_text(&pe);
+    let se = path_text(&se);
+    let gtf = path_text(&gtf);
+
+    // `-p` alone counts reads: 4 records -> GP 4.
+    let out = tmp.path().join("p-only.txt");
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-p",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&out),
+        &pe,
+    ]);
+    assert_success(code, &stderr, "featurecounts -p");
+    let table = fs::read_to_string(&out).expect("p-only counts");
+    assert!(table.contains("GP\tchr1\t101\t400\t+\t300\t4"), "{table}");
+
+    // `-p --countReadPairs` counts fragments: 2 pairs -> GP 2.
+    let out = tmp.path().join("p-countpairs.txt");
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-p",
+        "--countReadPairs",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&out),
+        &pe,
+    ]);
+    assert_success(code, &stderr, "featurecounts -p --countReadPairs");
+    let table = fs::read_to_string(&out).expect("p-countpairs counts");
+    assert!(table.contains("GP\tchr1\t101\t400\t+\t300\t2"), "{table}");
+
+    // Paired-end records without -p: library mismatch, nonzero exit.
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&tmp.path().join("no-p.txt")),
+        &pe,
+    ]);
+    assert_ne!(code, 0, "paired-end input without -p must fail");
+    assert!(
+        stderr.contains("paired-end reads were detected in a single-end read library"),
+        "{stderr}"
+    );
+
+    // --countReadPairs on a single-end library: library mismatch.
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-p",
+        "--countReadPairs",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&tmp.path().join("se-countpairs.txt")),
+        &se,
+    ]);
+    assert_ne!(code, 0, "--countReadPairs on single-end input must fail");
+    assert!(
+        stderr.contains("no paired-end reads were detected in a paired-end read library"),
+        "{stderr}"
+    );
+
+    // `-p` alone on single-end input stays accepted and counts reads.
+    let out = tmp.path().join("p-se.txt");
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-p",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&out),
+        &se,
+    ]);
+    assert_success(code, &stderr, "featurecounts -p on single-end input");
+    let table = fs::read_to_string(&out).expect("p-se counts");
+    assert!(table.contains("GP\tchr1\t101\t400\t+\t300\t1"), "{table}");
+}
+
 /// index -> inspect -> count --index must equal count --annotation.
 #[test]
 fn index_then_inspect_then_count_matches_annotation() {
