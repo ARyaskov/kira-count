@@ -662,6 +662,7 @@ mod tests {
         Assignment {
             status: AssignmentStatus::Assigned,
             contributions: pairs.to_vec(),
+            multimapped: false,
         }
     }
 
@@ -669,6 +670,7 @@ mod tests {
         Assignment {
             status,
             contributions: Vec::new(),
+            multimapped: false,
         }
     }
 

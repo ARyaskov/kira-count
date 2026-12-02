@@ -28,7 +28,7 @@ use flate2::Compression;
 
 use crate::VERSION;
 use crate::aggregate::Counter;
-use crate::alignment::{Header, Reader, ReaderKind};
+use crate::alignment::{Header, Reader, ReaderKind, SamFlags};
 use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
 use crate::compatibility::{featurecounts_config, htseq_config, htseq_mode, htseq_stranded};
 use crate::counting::{
@@ -438,6 +438,9 @@ pub struct CountParams {
     pub order: InputOrder,
     /// Record and overlap filters.
     pub filters: Filters,
+    /// HTSeq-profile multimapper accounting and single-end independent
+    /// scoring (see [`CountingConfig::htseq_accounting`]).
+    pub htseq_accounting: bool,
     /// Seed for `NonUnique::Random`.
     pub seed: u64,
     /// Worker threads (at least 1).
@@ -500,6 +503,7 @@ pub fn run_count(params: &CountParams) -> Result<CountRun> {
         nonunique: params.nonunique,
         filters: params.filters.clone(),
         seed: params.seed,
+        htseq_accounting: params.htseq_accounting,
     });
     if params.verbose {
         progress(params, format!("resolved counting config: {config:?}"));
@@ -553,8 +557,12 @@ fn count_reader(
     let header = Arc::new(header);
     let (tx, rx) = sync_channel::<Fragment>(1024);
     // Alignment-unit counting splits every QNAME group into single-record
-    // units; Read/Fragment units count the whole QNAME group as one.
+    // units; Read/Fragment units count the whole QNAME group as one. The
+    // HTSeq profile scores each single-end record independently (HTSeq
+    // does not QNAME-merge NH>1 siblings) while keeping paired records
+    // grouped as one fragment unit.
     let split_units = params.unit == CountingUnit::Alignment;
+    let htseq_single_end_independent = config.htseq_accounting;
     let mut producer_error: Option<Error> = None;
     let worker_counters = std::thread::scope(|scope| {
         let rx = Arc::new(Mutex::new(rx));
@@ -603,6 +611,35 @@ fn count_reader(
                         sent = false;
                         break;
                     }
+                }
+                if !sent {
+                    break;
+                }
+            } else if htseq_single_end_independent {
+                // Single-end records become one unit each; every paired
+                // record (flag 0x1) of the QNAME group stays together.
+                let mut paired = Vec::new();
+                let mut sent = true;
+                for record in fragment.records {
+                    if SamFlags(record.flag).paired() {
+                        paired.push(record);
+                        continue;
+                    }
+                    let unit = Fragment {
+                        qname: fragment.qname.clone(),
+                        records: vec![record],
+                    };
+                    if tx.send(unit).is_err() {
+                        sent = false;
+                        break;
+                    }
+                }
+                if sent && !paired.is_empty() {
+                    let unit = Fragment {
+                        qname: fragment.qname.clone(),
+                        records: paired,
+                    };
+                    sent = tx.send(unit).is_ok();
                 }
                 if !sent {
                     break;
@@ -1006,6 +1043,7 @@ fn cmd_benchmark(records: u64, globals: &Globals) -> Result<()> {
         nonunique: config.nonunique,
         order: InputOrder::Name,
         filters: config.filters.clone(),
+        htseq_accounting: false,
         seed: globals.seed,
         threads: effective_threads(globals.threads),
         memory_limit: globals.memory_limit,
@@ -1134,6 +1172,7 @@ fn cmd_htseq(
         nonunique: config.nonunique,
         order,
         filters: config.filters,
+        htseq_accounting: true,
         seed: globals.seed,
         threads: effective_threads(globals.threads),
         memory_limit: globals.memory_limit,
@@ -1217,6 +1256,7 @@ fn cmd_featurecounts(
         nonunique: config.nonunique,
         order: InputOrder::Name,
         filters: config.filters.clone(),
+        htseq_accounting: false,
         seed: globals.seed,
         threads: threads.unwrap_or_else(|| effective_threads(globals.threads)),
         memory_limit: globals.memory_limit,
@@ -1309,6 +1349,7 @@ fn count_params(
         nonunique: nonunique_from_arg(args.nonunique),
         order: order_from_arg(args.order),
         filters,
+        htseq_accounting: false,
         seed: globals.seed,
         threads: effective_threads(globals.threads),
         memory_limit: globals.memory_limit,

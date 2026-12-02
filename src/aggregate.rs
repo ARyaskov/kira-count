@@ -49,6 +49,15 @@ impl Counter {
     /// `--nonunique fraction`/`all` both records the special counter and
     /// carries contributions for every overlapping feature.
     pub fn add(&mut self, assignment: &Assignment) {
+        // HTSeq accounting: a multimapping unit that was still scored
+        // (`--nonunique all`/`fraction`/`random`) records
+        // `__alignment_not_unique` alongside its status counter.
+        if assignment.multimapped {
+            *self
+                .special
+                .entry(SPECIAL_ALIGNMENT_NOT_UNIQUE)
+                .or_insert(0) += 1;
+        }
         match assignment.status {
             AssignmentStatus::Assigned | AssignmentStatus::Ambiguous => {
                 for &(fid, weight) in &assignment.contributions {
@@ -160,6 +169,7 @@ mod tests {
         Assignment {
             status: AssignmentStatus::Assigned,
             contributions: pairs.to_vec(),
+            multimapped: false,
         }
     }
 
@@ -173,22 +183,27 @@ mod tests {
                 Assignment {
                     status: AssignmentStatus::NoFeature,
                     contributions: Vec::new(),
+                    multimapped: false,
                 },
                 Assignment {
                     status: AssignmentStatus::Ambiguous,
                     contributions: Vec::new(),
+                    multimapped: false,
                 },
                 Assignment {
                     status: AssignmentStatus::TooLowQual,
                     contributions: Vec::new(),
+                    multimapped: false,
                 },
                 Assignment {
                     status: AssignmentStatus::NotAligned,
                     contributions: Vec::new(),
+                    multimapped: false,
                 },
                 Assignment {
                     status: AssignmentStatus::AlignmentNotUnique,
                     contributions: Vec::new(),
+                    multimapped: false,
                 },
             ],
         );
@@ -200,6 +215,20 @@ mod tests {
         assert_eq!(counter.special.get(SPECIAL_NOT_ALIGNED), Some(&1));
         assert_eq!(counter.special.get(SPECIAL_ALIGNMENT_NOT_UNIQUE), Some(&1));
         assert_eq!(counter.total_assigned(), SCALE + SCALE / 4);
+    }
+
+    /// A scored multimapper (HTSeq `--nonunique all`/`fraction`/`random`)
+    /// records `__alignment_not_unique` in addition to its status counter.
+    #[test]
+    fn scored_multimapper_also_bumps_not_unique() {
+        let mut counter = Counter::new(1);
+        counter.add(&Assignment {
+            status: AssignmentStatus::Assigned,
+            contributions: vec![(0, SCALE)],
+            multimapped: true,
+        });
+        assert_eq!(counter.integer, vec![1]);
+        assert_eq!(counter.special.get(SPECIAL_ALIGNMENT_NOT_UNIQUE), Some(&1));
     }
 
     #[test]

@@ -41,10 +41,13 @@ impl Profile {
 }
 
 /// HTSeq-count 2.0.5 defaults: `-s yes` (forward), `union` mode,
-/// `-a 10`, `--nonunique none`, secondary/supplementary alignments
-/// retained (HTSeq's `score` behavior approximated: no skip flags set),
-/// paired-end libraries count fragments (`unit` is
-/// [`CountingUnit::Fragment`]) while single-end counts reads.
+/// `-a 10`, `--nonunique none`. Verified against a live HTSeq 2.0.5 run:
+/// secondary (0x100) and supplementary (0x800) alignment records are
+/// ignored by default (skipped here), and every NH>1 record is accounted
+/// in `__alignment_not_unique` before the policy applies
+/// ([`CountingConfig::htseq_accounting`]). Paired-end libraries count
+/// fragments (`unit` is [`CountingUnit::Fragment`]) while single-end
+/// counts reads.
 pub fn htseq_config(paired: bool) -> CountingConfig {
     CountingConfig {
         unit: if paired {
@@ -57,8 +60,11 @@ pub fn htseq_config(paired: bool) -> CountingConfig {
         nonunique: NonUnique::None,
         filters: Filters {
             min_mapq: 10,
+            skip_secondary: true,
+            skip_supplementary: true,
             ..Filters::default()
         },
+        htseq_accounting: true,
         ..CountingConfig::default()
     }
 }
@@ -173,8 +179,11 @@ mod tests {
         assert_eq!(paired.strandedness, Strandedness::Forward);
         assert_eq!(paired.nonunique, NonUnique::None);
         assert_eq!(paired.filters.min_mapq, 10);
-        assert!(!paired.filters.skip_secondary);
-        assert!(!paired.filters.skip_supplementary);
+        // Verified against a live HTSeq 2.0.5 run: secondary and
+        // supplementary records are ignored by default.
+        assert!(paired.filters.skip_secondary);
+        assert!(paired.filters.skip_supplementary);
+        assert!(paired.htseq_accounting);
         assert_eq!(htseq_config(false).unit, CountingUnit::Read);
     }
 

@@ -24,7 +24,8 @@
 //! 3. MAPQ < min_mapq -> `TooLowQual` (unavailable MAPQ 255 passes, as in
 //!    HTSeq 2.0.5)
 //! 4. NH > 1 or `primary_only` -> tracked as multimapping; policy applied
-//!    at step 10
+//!    at step 10 (the `htseq` profile accounts NH>1 units at step 6a and
+//!    skips them there under `--nonunique none`)
 //! 5. proper_pair / mate_unmapped / fragment length bounds
 //! 6. strandedness vs feature strand (Forward: single-end reads share the
 //!    feature strand, pairs take read1 same + read2 opposite; Reverse
@@ -144,6 +145,14 @@ pub struct CountingConfig {
     pub filters: Filters,
     /// Seed for `NonUnique::Random`.
     pub seed: u64,
+    /// HTSeq 2.0.5 multimapper accounting: every NH>1 unit increments
+    /// `__alignment_not_unique` before feature categorization and is
+    /// skipped entirely under `--nonunique none`; `all`/`fraction`/
+    /// `random` still score it. Other profiles keep the late policy so
+    /// featureCounts separates `Unassigned_MultiMapping` from
+    /// `Unassigned_NoFeatures`. The pairing pipeline also reads this
+    /// flag to score single-end records independently.
+    pub htseq_accounting: bool,
 }
 
 /// One counting unit: all records sharing a QNAME (or a single record).
@@ -180,6 +189,14 @@ pub struct Assignment {
     pub status: AssignmentStatus,
     /// `(feature id, fixed-point weight)` pairs; empty unless `Assigned`.
     pub contributions: Vec<(u32, i128)>,
+    /// A multimapping unit that was still SCORED under the HTSeq
+    /// accounting (`--nonunique all`/`fraction`/`random`):
+    /// [`crate::aggregate::Counter::add`] then records
+    /// `__alignment_not_unique` in addition to the status counter.
+    /// Dropped multimappers report
+    /// [`AssignmentStatus::AlignmentNotUnique`] instead and keep this
+    /// false.
+    pub multimapped: bool,
 }
 
 /// Fixed-point scale: 1.0 == `SCALE`.
@@ -261,6 +278,7 @@ pub fn assign(
         return Assignment {
             status: AssignmentStatus::NotAligned,
             contributions: Vec::new(),
+            multimapped: false,
         };
     }
 
@@ -290,6 +308,7 @@ pub fn assign(
         return Assignment {
             status: AssignmentStatus::Assigned,
             contributions: Vec::new(),
+            multimapped: false,
         };
     }
 
@@ -300,6 +319,7 @@ pub fn assign(
         return Assignment {
             status: AssignmentStatus::TooLowQual,
             contributions: Vec::new(),
+            multimapped: false,
         };
     }
 
@@ -337,8 +357,28 @@ pub fn assign(
         return Assignment {
             status: AssignmentStatus::Assigned,
             contributions: Vec::new(),
+            multimapped: false,
         };
     }
+
+    // 6a. HTSeq 2.0.5 accounts every NH>1 unit in `__alignment_not_unique`
+    // BEFORE feature categorization: under `--nonunique none` the unit is
+    // then skipped without touching `__no_feature`/`__ambiguous`, while
+    // `all`/`fraction`/`random` continue to be scored. Verified against a
+    // live HTSeq 2.0.5 matrix run.
+    if cfg.htseq_accounting && multimapping {
+        stats.alignment_not_unique += 1;
+        if cfg.nonunique == NonUnique::None {
+            return Assignment {
+                status: AssignmentStatus::AlignmentNotUnique,
+                contributions: Vec::new(),
+                multimapped: false,
+            };
+        }
+    }
+    // Multimappers scored past this point still record
+    // `__alignment_not_unique` (see [`Assignment::multimapped`]).
+    let htseq_multimapped = cfg.htseq_accounting && multimapping;
 
     // 7. covered blocks per chromosome across all surviving records.
     let mut blocks_by_chr: BTreeMap<u32, Vec<Interval>> = BTreeMap::new();
@@ -384,6 +424,7 @@ pub fn assign(
         return Assignment {
             status: AssignmentStatus::NoFeature,
             contributions: Vec::new(),
+            multimapped: htseq_multimapped,
         };
     }
 
@@ -475,6 +516,7 @@ pub fn assign(
         return Assignment {
             status: AssignmentStatus::NoFeature,
             contributions: Vec::new(),
+            multimapped: htseq_multimapped,
         };
     }
 
@@ -487,6 +529,7 @@ pub fn assign(
         return Assignment {
             status: AssignmentStatus::AlignmentNotUnique,
             contributions: Vec::new(),
+            multimapped: false,
         };
     }
     // HTSeq 2.0.5 `_update_feature_set_counts` counts a multi-feature
@@ -501,6 +544,7 @@ pub fn assign(
         return Assignment {
             status: AssignmentStatus::Ambiguous,
             contributions: Vec::new(),
+            multimapped: htseq_multimapped,
         };
     }
     let fractional_mode = filters.fractional
@@ -528,12 +572,14 @@ pub fn assign(
         return Assignment {
             status: AssignmentStatus::Ambiguous,
             contributions,
+            multimapped: htseq_multimapped,
         };
     }
     stats.assigned += 1;
     Assignment {
         status: AssignmentStatus::Assigned,
         contributions,
+        multimapped: htseq_multimapped,
     }
 }
 
@@ -830,6 +876,71 @@ mod tests {
         );
         assert_eq!(a.status, AssignmentStatus::Assigned);
         assert_eq!(a.contributions[0].1, SCALE);
+    }
+
+    /// HTSeq 2.0.5 accounts every NH>1 unit in `__alignment_not_unique`
+    /// BEFORE feature categorization: a strand-mismatched multimapper
+    /// lands in NU under `--nonunique none` (skipped, no `__no_feature`)
+    /// and in BOTH counters under `all`. Other profiles keep the late
+    /// policy: the same unit is a plain `__no_feature` with NU untouched.
+    #[test]
+    fn htseq_accounts_multimappers_before_categorization() {
+        let records = vec![feature("G", "chr0", Strand::Forward, vec![iv(0, 100)])];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+        // Forward protocol rejects the reverse-stranded read, so the
+        // feature is strand-filtered out; NH=2 makes it a multimapper.
+        let build = || {
+            let mut rec = record("r", 0x10, Some(0), Some(10), "50M");
+            rec.nh = Some(2);
+            rec
+        };
+        let mut cfg = native();
+        cfg.strandedness = Strandedness::Forward;
+        cfg.filters.min_mapq = 10;
+
+        // HTSeq `--nonunique none`: accounted, then skipped.
+        cfg.htseq_accounting = true;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![build()]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::AlignmentNotUnique);
+        assert_eq!(stats.alignment_not_unique, 1);
+        assert_eq!(stats.no_feature, 0);
+
+        // HTSeq `--nonunique all`: accounted AND still categorized.
+        cfg.nonunique = NonUnique::All;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![build()]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+        assert_eq!(stats.alignment_not_unique, 1);
+        assert_eq!(stats.no_feature, 1);
+
+        // Native profile: late policy, plain __no_feature, NU untouched.
+        cfg.htseq_accounting = false;
+        cfg.nonunique = NonUnique::None;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![build()]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+        assert_eq!(stats.no_feature, 1);
+        assert_eq!(stats.alignment_not_unique, 0);
     }
 
     #[test]
@@ -1378,15 +1489,18 @@ mod tests {
         first.add(&Assignment {
             status: AssignmentStatus::Assigned,
             contributions: vec![(0, SCALE), (1, SCALE / 2)],
+            multimapped: false,
         });
         let mut second = Counter::new(2);
         second.add(&Assignment {
             status: AssignmentStatus::NoFeature,
             contributions: Vec::new(),
+            multimapped: false,
         });
         second.add(&Assignment {
             status: AssignmentStatus::Assigned,
             contributions: vec![(1, SCALE)],
+            multimapped: false,
         });
         let merged_direct = Counter::merge_thread_counters(vec![first.clone(), second.clone()]);
         let merged_swapped = Counter::merge_thread_counters(vec![second, first.clone()]);

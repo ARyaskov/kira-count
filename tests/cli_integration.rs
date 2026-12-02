@@ -425,16 +425,16 @@ fn htseq_counts_mapq_255_through_minaqual() {
 /// `--nonunique fraction` must print fractional counts, not silently
 /// round down to the integer vector.
 ///
-/// Verified against a live HTSeq 2.0.5 run (H4): a fragment with NH=2 that
-/// touches only ONE distinct feature contributes the full weight
-/// (`1/len(fs)` = 1), NOT `1/(n*nh)` — HTSeq never divides by the
-/// alignment count. kira used to print 0.5 here. Read `m1` has NH=2, one
-/// locus inside G1 (chr1:101, 50 bases) and one intergenic locus; the
-/// same shape holds for `m2` and G2. Known divergence outside this fix's
-/// scope: the live HTSeq run reports `__no_feature 2` and
-/// `__alignment_not_unique 4` where kira reports 0. Default output (no
-/// --nonunique) must stay integer: multimappers are dropped
-/// (__alignment_not_unique = 2).
+/// Verified against a live HTSeq 2.0.5 run: read `m1` has NH=2, one locus
+/// inside G1 (chr1:101, 50 bases) and one intergenic locus; the same shape
+/// holds for `m2` and G2. HTSeq scores each single-end record
+/// independently and accounts every NH>1 record in
+/// `__alignment_not_unique` regardless of `--nonunique`, so the
+/// `--nonunique fraction` run yields G1 1, G2 1, `__no_feature` 2 and
+/// `__alignment_not_unique` 4 (the two intergenic NH=2 loci are scored
+/// into `__no_feature`, fractionally at full weight). Default output (no
+/// --nonunique) must stay integer: multimappers are dropped and
+/// accounted (`__alignment_not_unique` = 4).
 #[test]
 fn nonunique_fraction_prints_fractional_counts() {
     let tmp = TempDir::new("nonunique-fraction");
@@ -470,11 +470,11 @@ fn nonunique_fraction_prints_fractional_counts() {
         concat!(
             "G1\t1\n",
             "G2\t1\n",
-            "__no_feature\t0\n",
+            "__no_feature\t2\n",
             "__ambiguous\t0\n",
             "__too_low_aQual\t0\n",
             "__not_aligned\t0\n",
-            "__alignment_not_unique\t0\n",
+            "__alignment_not_unique\t4\n",
         )
     );
 
@@ -492,12 +492,114 @@ fn nonunique_fraction_prints_fractional_counts() {
     assert!(stdout.contains("G2\t1\n"), "{stdout}");
 
     // Default policy: same fixture without --nonunique stays integer-only.
+    // Every NH>1 record is dropped and accounted, so both genes stay 0.
     let (code, stdout, stderr) = run_cli(&["htseq", &sam, &gtf]);
     assert_success(code, &stderr, "htseq default");
-    assert!(stdout.contains("__alignment_not_unique\t2\n"), "{stdout}");
+    assert_eq!(
+        stdout,
+        concat!(
+            "G1\t0\n",
+            "G2\t0\n",
+            "__no_feature\t0\n",
+            "__ambiguous\t0\n",
+            "__too_low_aQual\t0\n",
+            "__not_aligned\t0\n",
+            "__alignment_not_unique\t4\n",
+        )
+    );
     assert!(
         !stdout.contains('.'),
         "default htseq output must stay integer: {stdout}"
+    );
+}
+
+/// HTSeq 2.0.5 grounding (executed live): secondary alignments (flag
+/// 256) are ignored, every NH>1 record is accounted in
+/// `__alignment_not_unique` regardless of `--nonunique` and is scored
+/// (fractionally under `fraction`), and single-end records are scored
+/// INDEPENDENTLY — no QNAME merging of same-QNAME NH>1 siblings. `m1`
+/// has a primary NH=2 locus inside G1 plus an intergenic NH=2 sibling;
+/// the unique paired fragment adds one G1 count; the secondary record
+/// overlapping G2 must not be scored at all. Rejects the pre-fix
+/// behavior (QNAME-merged m1: NU 0, NF 0), an incomplete fix without
+/// the single-end split (NU 1, NF 0) and one that scores secondaries
+/// (G2 1) or splits paired records (NF 2).
+#[test]
+fn htseq_multimapper_secondary_and_single_end_accounting() {
+    let tmp = TempDir::new("htseq-multimapper");
+    let gtf = tmp.path().join("genes.gtf");
+    fs::write(
+        &gtf,
+        concat!(
+            "chr1\ttest\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+            "chr1\ttest\texon\t901\t1100\t.\t+\t.\tgene_id \"G2\"; transcript_id \"T2\";\n",
+        ),
+    )
+    .expect("write gtf");
+    let seq = "A".repeat(50);
+    let qual = "I".repeat(50);
+    let sam = tmp.path().join("multimapper.sam");
+    fs::write(
+        &sam,
+        format!(
+            concat!(
+                "@HD\tVN:1.6\n",
+                "@SQ\tSN:chr1\tLN:4000\n",
+                // Primary NH=2 in G1 and intergenic NH=2 sibling under
+                // the same QNAME: each single-end record is scored on
+                // its own and accounted in __alignment_not_unique.
+                "m1\t0\tchr1\t101\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:2\n",
+                "m1\t0\tchr1\t2001\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:2\n",
+                // Unique paired fragment: read1 in G1, read2 intergenic;
+                // paired records must stay grouped as one unit.
+                "pair\t99\tchr1\t101\t30\t50M\t=\t2001\t1901\t{seq}\t{qual}\tNH:i:1\n",
+                "pair\t147\tchr1\t2001\t30\t50M\t=\t101\t-1901\t{seq}\t{qual}\tNH:i:1\n",
+                // Secondary alignment (flag 256) inside G2: ignored by
+                // HTSeq 2.0.5, never scored.
+                "sec\t256\tchr1\t901\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+            ),
+            seq = seq,
+            qual = qual,
+        ),
+    )
+    .expect("write sam");
+    let sam = path_text(&sam);
+    let gtf = path_text(&gtf);
+
+    // --nonunique fraction: G1 = m1 primary (1.0) + grouped pair (1.0),
+    // the intergenic NH>1 sibling lands in __no_feature, both m1
+    // records are accounted in __alignment_not_unique, and the
+    // secondary record contributes nothing.
+    let (code, stdout, stderr) = run_cli(&["htseq", "--nonunique", "fraction", &sam, &gtf]);
+    assert_success(code, &stderr, "htseq --nonunique fraction");
+    assert_eq!(
+        stdout,
+        concat!(
+            "G1\t2\n",
+            "G2\t0\n",
+            "__no_feature\t1\n",
+            "__ambiguous\t0\n",
+            "__too_low_aQual\t0\n",
+            "__not_aligned\t0\n",
+            "__alignment_not_unique\t2\n",
+        )
+    );
+
+    // Default policy: NH>1 records are dropped but still accounted;
+    // only the unique pair is scored and the secondary stays unscored.
+    let (code, stdout, stderr) = run_cli(&["htseq", &sam, &gtf]);
+    assert_success(code, &stderr, "htseq default");
+    assert_eq!(
+        stdout,
+        concat!(
+            "G1\t1\n",
+            "G2\t0\n",
+            "__no_feature\t0\n",
+            "__ambiguous\t0\n",
+            "__too_low_aQual\t0\n",
+            "__not_aligned\t0\n",
+            "__alignment_not_unique\t2\n",
+        )
     );
 }
 
