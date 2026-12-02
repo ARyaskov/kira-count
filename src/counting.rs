@@ -228,6 +228,9 @@ pub struct Stats {
     pub not_aligned: u64,
     /// Units dropped by `NonUnique::None`.
     pub alignment_not_unique: u64,
+    /// Alignment records excluded as secondary (flag 0x100); reported as
+    /// featureCounts `Unassigned_Secondary`.
+    pub secondary: u64,
     /// Units fully removed by flag or pairing filters.
     pub filtered: u64,
     /// Units whose NH exceeds 1 (independent of the policy outcome).
@@ -251,6 +254,7 @@ impl Stats {
         self.too_low_qual += other.too_low_qual;
         self.not_aligned += other.not_aligned;
         self.alignment_not_unique += other.alignment_not_unique;
+        self.secondary += other.secondary;
         self.filtered += other.filtered;
         self.multimapping += other.multimapping;
         self.missing_nh += other.missing_nh;
@@ -290,6 +294,9 @@ pub fn assign(
     }
 
     // 2. flag filters (qc_fail, duplicate, secondary, supplementary).
+    // Secondary exclusions are counted per record (featureCounts
+    // `Unassigned_Secondary`).
+    let mut dropped_secondary = 0u64;
     let kept: Vec<&AlignmentRecord> = mapped
         .into_iter()
         .filter(|r| {
@@ -298,6 +305,7 @@ pub fn assign(
                 return false;
             }
             if filters.skip_secondary && f.secondary() {
+                dropped_secondary += 1;
                 return false;
             }
             if filters.skip_supplementary && f.supplementary() {
@@ -309,6 +317,7 @@ pub fn assign(
             !(filters.skip_qc_fail && f.qc_fail())
         })
         .collect();
+    stats.secondary += dropped_secondary;
     let mut kept = kept;
     if kept.is_empty() {
         stats.filtered += 1;
@@ -1051,6 +1060,35 @@ mod tests {
         assert_eq!(a.status, AssignmentStatus::NoFeature);
         assert_eq!(stats.no_feature, 1);
         assert_eq!(stats.alignment_not_unique, 0);
+    }
+
+    /// `Filters::skip_secondary` counts every excluded 0x100 record in
+    /// `stats.secondary` (featureCounts `Unassigned_Secondary`) while the
+    /// supplementary record (0x800) is kept and assigned.
+    #[test]
+    fn skip_secondary_counts_excluded_records() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+        let mut cfg = native();
+        cfg.filters.skip_secondary = true;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment(
+                "r",
+                vec![
+                    record("r", 0, Some(0), Some(10), "50M"),
+                    record("r", 0x100, Some(0), Some(10), "50M"),
+                    record("r", 0x800, Some(0), Some(20), "50M"),
+                ],
+            ),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+        assert_eq!(stats.secondary, 1);
+        assert_eq!(stats.multimapping, 0);
     }
 
     #[test]

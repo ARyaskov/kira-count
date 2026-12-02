@@ -240,8 +240,9 @@ enum Command {
         /// Split counts fractionally across assigned features
         #[arg(long = "fraction")]
         fractional: bool,
-        /// Count primary alignments only (featureCounts' on-by-default
-        /// primary filter; opt-in here)
+        /// Exclude secondary alignments (flag 0x100); supplementary
+        /// alignments (0x800) are kept (featureCounts 2.1.1 has no
+        /// primary filter on by default)
         #[arg(long)]
         primary: bool,
         /// Alignment files (SAM or BAM), one output column each

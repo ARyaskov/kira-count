@@ -72,8 +72,9 @@ pub fn htseq_config(paired: bool) -> CountingConfig {
 /// featureCounts 2.1.1 defaults: `-t exon -g gene_id`, `union` assignment,
 /// `-s {0,1,2}` -> unstranded/forward/reverse, `--countReadPairs` counts
 /// fragments for paired data, secondary/supplementary alignments kept by
-/// default (featureCounts' on-by-default primary filter is OPT-IN here via
-/// `primary` -> `primary_only`), `-O` assigns to all overlapping features
+/// default (featureCounts 2.1.1 has NO primary filter on by default;
+/// `--primary` excludes ONLY 0x100 secondary alignments and keeps
+/// supplementary ones), `-O` assigns to all overlapping features
 /// and `-O` plus fractional weights split contributions. Any other `-s`
 /// value is a configuration error.
 pub fn featurecounts_config(
@@ -103,7 +104,7 @@ pub fn featurecounts_config(
         mode: OverlapMode::Union,
         strandedness,
         filters: Filters {
-            primary_only: primary,
+            skip_secondary: primary,
             assign_to_all: assign_all,
             fractional,
             ..Filters::default()
@@ -197,17 +198,21 @@ mod tests {
             let cfg = featurecounts_config(true, value, true, true, true, false).expect("valid -s");
             assert_eq!(cfg.strandedness, expected, "-s {value}");
             assert_eq!(cfg.mode, OverlapMode::Union);
-            // featureCounts filters secondary/supplementary by default;
-            // kira-count keeps them unless `--primary` is given.
+            // featureCounts 2.1.1 keeps secondary/supplementary records by
+            // default; kira-count keeps them unless `--primary` is given.
             assert!(!cfg.filters.primary_only);
+            assert!(!cfg.filters.skip_secondary);
             assert!(cfg.filters.assign_to_all);
             assert!(cfg.filters.fractional);
             assert_eq!(cfg.filters.min_mapq, 0);
             assert_eq!(cfg.unit, CountingUnit::Fragment);
         }
-        // `--primary` opts in to featureCounts' primary-only filter.
+        // `--primary` excludes ONLY secondary (0x100) alignments;
+        // supplementary records are kept.
         let opted = featurecounts_config(false, 0, false, false, false, true).expect("valid -s");
-        assert!(opted.filters.primary_only);
+        assert!(opted.filters.skip_secondary);
+        assert!(!opted.filters.skip_supplementary);
+        assert!(!opted.filters.primary_only);
         // Read pairs only count as fragments when both -p and
         // --countReadPairs are set.
         let single = featurecounts_config(true, 0, false, false, false, false).expect("valid -s");

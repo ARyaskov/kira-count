@@ -62,8 +62,11 @@ special counter (HTSeq names):
 3. **MAPQ** — records with `MAPQ < --min-mapq` are dropped; **missing MAPQ (255) counts as
    0**. If all fail → `__too_low_aQual`.
 4. **Alignment multiplicity (NH)** — `NH > 1` marks the unit multimapping; the policy is
-   applied later, at step 10. A **missing** `NH` tag is *not* treated as confirmed unique:
-   it is tracked separately in `stats.missing_nh` and contributes weight as if `nh == 1`.
+   applied later, at step 10 — except in non-HTSeq profiles with the default `--nonunique
+   none`, where the unit is classified `__alignment_not_unique` immediately (real
+   featureCounts detects NH>1 reads before feature assignment). A **missing** `NH` tag is
+   *not* treated as confirmed unique: it is tracked separately in `stats.missing_nh` and
+   contributes weight as if `nh == 1`.
 5. **Pairing / fragment length** — `--require-proper-pair`, `--skip-unmapped-mate`,
    `--min-fragment-len`, `--max-fragment-len` (a TLEN of 0 always passes the length
    bounds). If all fail → counted in `stats.filtered` (no special counter).
@@ -96,8 +99,10 @@ There is no separate secondary-alignment mode: handling is governed **only** by
 `Filters.skip_secondary` / `Filters.skip_supplementary` (and `primary_only`,
 which drops both). With the default flags (`false`) those alignments are
 **retained** and counted like any other record — this approximates HTSeq's
-`score` behavior for secondary alignments. featureCounts' on-by-default
-primary-only filter is opt-in here via `kira-count featurecounts --primary`.
+`score` behavior for secondary alignments and matches featureCounts 2.1.1,
+which has NO primary filter on by default (observed). `kira-count
+featurecounts --primary` excludes ONLY 0x100 secondary alignments (supplementary
+0x800 records are kept) and reports them in `Unassigned_Secondary`.
 
 ## Ambiguity vs alignment multiplicity
 
@@ -137,7 +142,7 @@ because similar option names do not share semantics:
 | Unit | fragment for paired data, read for single-end | read, unless `--countReadPairs` with `-p` (then fragment) |
 | Mode | union | union |
 | MAPQ | min 10 (`-a 10`) | none |
-| Multimappers | `--nonunique none` | kept unless `--primary` is given (`primary_only` opt-in — a documented divergence from featureCounts' on-by-default secondary/supplementary filter) |
+| Multimappers | `--nonunique none` | `--nonunique none`: NH>1 units are classified `Unassigned_MultiMapping` before feature assignment (observed featureCounts 2.1.1 behavior); secondary/supplementary records are kept unless `--primary` excludes 0x100 secondaries |
 | Multi-feature | `__ambiguous` | `-O` assigns to all; `--fraction` splits |
 
 Compatibility means mirroring the documented defaults of those versions; it does **not**

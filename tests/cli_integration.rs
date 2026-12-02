@@ -1272,3 +1272,82 @@ fn featurecounts_multimapper_without_features_is_multi_mapping() {
     );
     assert!(summary.contains("Unassigned_NoFeatures\t0\n"), "{summary}");
 }
+
+/// featureCounts 2.1.1 grounding (executed reference): `--primary`
+/// excludes ONLY 0x100 secondary alignments and KEEPS supplementary
+/// (0x800) records — a fixture with primary, secondary and supplementary
+/// records in one gene counts G1=2 with `Unassigned_Secondary=1`, while
+/// the default (no `--primary`) keeps all three records (G1=3;
+/// featureCounts 2.1.1 has NO primary filter on by default). Rejects the
+/// old mapping where `--primary` set `primary_only` and dropped BOTH
+/// secondary and supplementary records (G1=1, Unassigned_Secondary=0).
+#[test]
+fn featurecounts_primary_keeps_supplementary_drops_secondary() {
+    let tmp = TempDir::new("fc-primary");
+    let gtf_path = tmp.path().join("genes.gtf");
+    fs::write(
+        &gtf_path,
+        "chr1\tprobe\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T\";\n",
+    )
+    .expect("write gtf");
+    let seq = "A".repeat(50);
+    let qual = "I".repeat(50);
+    let sam_path = tmp.path().join("primary.sam");
+    fs::write(
+        &sam_path,
+        format!(
+            concat!(
+                "@HD\tVN:1.6\n",
+                "@SQ\tSN:chr1\tLN:5000\n",
+                "primary\t0\tchr1\t110\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "secondary\t256\tchr1\t120\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "supplementary\t2048\tchr1\t130\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+            ),
+            seq = seq,
+            qual = qual,
+        ),
+    )
+    .expect("write sam");
+    let sam = path_text(&sam_path);
+    let gtf = path_text(&gtf_path);
+
+    // Default: all three records count (featureCounts has no primary
+    // filter on by default) and Unassigned_Secondary stays 0.
+    let counts = tmp.path().join("default.txt");
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-s",
+        "0",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&counts),
+        &sam,
+    ]);
+    assert_success(code, &stderr, "featurecounts default");
+    let table = fs::read_to_string(&counts).expect("default counts");
+    assert!(table.contains("G1\tchr1\t101\t300\t+\t200\t3"), "{table}");
+    let summary = fs::read_to_string(tmp.path().join("default.txt.summary")).expect("summary");
+    assert!(summary.contains("Unassigned_Secondary\t0\n"), "{summary}");
+
+    // `--primary`: the 0x100 record is excluded (Unassigned_Secondary=1),
+    // the 0x800 record is kept and assigned.
+    let counts = tmp.path().join("primary.txt");
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-s",
+        "0",
+        "--primary",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&counts),
+        &sam,
+    ]);
+    assert_success(code, &stderr, "featurecounts --primary");
+    let table = fs::read_to_string(&counts).expect("primary counts");
+    assert!(table.contains("G1\tchr1\t101\t300\t+\t200\t2"), "{table}");
+    let summary = fs::read_to_string(tmp.path().join("primary.txt.summary")).expect("summary");
+    assert!(summary.contains("Assigned\t2\n"), "{summary}");
+    assert!(summary.contains("Unassigned_Secondary\t1\n"), "{summary}");
+}

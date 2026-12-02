@@ -330,9 +330,9 @@ pub fn write_featurecounts(
 /// Writes the featureCounts-style `.summary` table with MultiQC-friendly
 /// labels in the row order of executed featureCounts 2.1.1 (14 rows).
 /// Categories our [`Stats`] cannot distinguish — read type, singleton,
-/// chimera, overlapping length, fragment-length, duplicate, secondary and
-/// non-split rejections, which fold into the flag-filter counters — are
-/// written as 0 rather than invented.
+/// chimera, overlapping length, fragment-length, duplicate and non-split
+/// rejections, which fold into the flag-filter counters — are written as 0
+/// rather than invented.
 pub fn write_featurecounts_summary(
     w: &mut dyn Write,
     sample_names: &[String],
@@ -352,7 +352,7 @@ pub fn write_featurecounts_summary(
         ("Unassigned_FragmentLength", |_| 0),
         ("Unassigned_Duplicate", |_| 0),
         ("Unassigned_MultiMapping", |s| s.alignment_not_unique),
-        ("Unassigned_Secondary", |_| 0),
+        ("Unassigned_Secondary", |s| s.secondary),
         ("Unassigned_NonSplit", |_| 0),
         ("Unassigned_NoFeatures", |s| s.no_feature),
         ("Unassigned_Overlapping_Length", |_| 0),

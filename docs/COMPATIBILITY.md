@@ -68,7 +68,7 @@ kind exists.
 | `-t exon`, `-g gene_id` | same defaults | CLI | |
 | `-s 0/1/2` → unstranded / forward / reverse | mapped; any other value is a configuration error | CLI | `-s 0` (unstranded) is the profile default — *different* from HTSeq's `-s yes`; this is the clearest example of similar option names NOT sharing semantics across profiles |
 | `-p` / `--countReadPairs` | supported; fragments counted only when both are set with paired input | EXACT semantic | |
-| primary alignments only by default (ON in featureCounts) | OFF by default; `--primary` sets `primary_only` | PARTIAL | featureCounts filters secondary/supplementary alignments by default; kira-count keeps them unless `--primary` is given — a documented divergence |
+| `--primary` (exclude secondary alignments) | OFF by default; `--primary` sets `skip_secondary` | EXACT semantic | featureCounts 2.1.1 has NO primary filter on by default (observed: defaults keep secondary/supplementary records); `--primary` excludes ONLY 0x100 secondary alignments and keeps supplementary (0x800) records, reported in `Unassigned_Secondary` |
 | `-O` (assign to all overlapping features) | `--assign-all`, plus `--fraction` splitting `1/(n*nh)` | EXACT semantic | |
 | `-B` (both mates mapped) / `-C` / `-Q` / fragment-length filters | UNSUPPORTED | | corresponding `.summary` categories are written as 0 rather than invented (see `KNOWN_LIMITATIONS.md`) |
 | count table: `# Program:` comment, `Geneid Chr Start End Strand Length <samples>` | written with 1-based inclusive back-converted spans and merged-exon `Length` | OUTPUT format | multi-value `Chr/Start/End/Strand` cells joined with `;`, per featureCounts convention |
