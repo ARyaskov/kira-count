@@ -297,6 +297,7 @@ pub fn assign(
     // Secondary exclusions are counted per record (featureCounts
     // `Unassigned_Secondary`).
     let mut dropped_secondary = 0u64;
+    let mut dropped_multimapping = 0u64;
     let kept: Vec<&AlignmentRecord> = mapped
         .into_iter()
         .filter(|r| {
@@ -305,7 +306,15 @@ pub fn assign(
                 return false;
             }
             if filters.skip_secondary && f.secondary() {
-                dropped_secondary += 1;
+                // featureCounts 2.1.1 checks NH>1 before the 0x100
+                // exclusion (readSummary.c), so under the featureCounts
+                // profile a dropped secondary record with NH>1 is
+                // `Unassigned_MultiMapping`, not `Unassigned_Secondary`.
+                if !cfg.htseq_accounting && r.nh.is_some_and(|nh| nh > 1) {
+                    dropped_multimapping += 1;
+                } else {
+                    dropped_secondary += 1;
+                }
                 return false;
             }
             if filters.skip_supplementary && f.supplementary() {
@@ -318,6 +327,7 @@ pub fn assign(
         })
         .collect();
     stats.secondary += dropped_secondary;
+    stats.alignment_not_unique += dropped_multimapping;
     let mut kept = kept;
     if kept.is_empty() {
         stats.filtered += 1;
@@ -1089,6 +1099,49 @@ mod tests {
         assert_eq!(a.status, AssignmentStatus::Assigned);
         assert_eq!(stats.secondary, 1);
         assert_eq!(stats.multimapping, 0);
+    }
+
+    /// featureCounts 2.1.1 checks NH>1 before the 0x100 exclusion, so
+    /// with `skip_secondary` (the `--primary` path) a dropped secondary
+    /// record with NH>1 is `Unassigned_MultiMapping`
+    /// (`alignment_not_unique`), while NH<=1/absent stays
+    /// `Unassigned_Secondary`. The HTSeq profile is unaffected.
+    #[test]
+    fn skip_secondary_multimapper_takes_precedence_over_secondary() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+        let sec_nh = |nh: Option<u32>| {
+            let mut rec = record("r", 0x100, Some(0), Some(10), "50M");
+            rec.nh = nh;
+            fragment("r", vec![rec])
+        };
+
+        let mut stats = Stats::default();
+        let mut cfg = native(); // featureCounts profile
+        cfg.filters.skip_secondary = true;
+        let a = assign(&sec_nh(Some(2)), &index, &header, &cfg, &mut stats);
+        assert_eq!(a.status, AssignmentStatus::Assigned);
+        assert_eq!(stats.alignment_not_unique, 1);
+        assert_eq!(stats.secondary, 0);
+
+        let mut stats = Stats::default();
+        assign(&sec_nh(Some(1)), &index, &header, &cfg, &mut stats);
+        assert_eq!(stats.alignment_not_unique, 0);
+        assert_eq!(stats.secondary, 1);
+
+        let mut stats = Stats::default();
+        assign(&sec_nh(None), &index, &header, &cfg, &mut stats);
+        assert_eq!(stats.alignment_not_unique, 0);
+        assert_eq!(stats.secondary, 1);
+
+        // HTSeq profile: classification unchanged.
+        let mut htseq = native();
+        htseq.htseq_accounting = true;
+        htseq.filters.skip_secondary = true;
+        let mut stats = Stats::default();
+        assign(&sec_nh(Some(2)), &index, &header, &htseq, &mut stats);
+        assert_eq!(stats.alignment_not_unique, 0);
+        assert_eq!(stats.secondary, 1);
     }
 
     #[test]

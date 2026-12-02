@@ -1351,3 +1351,97 @@ fn featurecounts_primary_keeps_supplementary_drops_secondary() {
     assert!(summary.contains("Assigned\t2\n"), "{summary}");
     assert!(summary.contains("Unassigned_Secondary\t1\n"), "{summary}");
 }
+
+/// featureCounts 2.1.1 grounding (executed reference): with `--primary`
+/// the NH>1 check precedes the 0x100 exclusion, so a multimapping read
+/// whose secondary (0x100) record is dropped still lands in
+/// `Unassigned_MultiMapping`, not `Unassigned_Secondary`. Fixture: one
+/// unique read (NH:i:1, G1) and one multimapping read with a primary and
+/// a 0x100 secondary alignment, both `NH:i:2`. Reference `--primary`:
+/// G1=1, `Unassigned_MultiMapping=2`, `Unassigned_Secondary=0`; default
+/// (no `--primary`): `Unassigned_MultiMapping=2`, `Unassigned_Secondary=0`.
+#[test]
+fn featurecounts_primary_nh_precedes_secondary_exclusion() {
+    let tmp = TempDir::new("fc-mmsec");
+    let gtf_path = tmp.path().join("genes.gtf");
+    fs::write(
+        &gtf_path,
+        concat!(
+            "chr1\tprobe\texon\t100\t199\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T\";\n",
+            "chr1\tprobe\texon\t300\t399\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T\";\n",
+            "chr1\tprobe\texon\t500\t599\t.\t-\t.\tgene_id \"G2\"; transcript_id \"T\";\n",
+            "chr1\tprobe\texon\t150\t249\t.\t+\t.\tgene_id \"G3\"; transcript_id \"T\";\n",
+        ),
+    )
+    .expect("write gtf");
+    let seq = "A".repeat(10);
+    let qual = "I".repeat(10);
+    let sam_path = tmp.path().join("mmsec.sam");
+    fs::write(
+        &sam_path,
+        format!(
+            concat!(
+                "@HD\tVN:1.6\n",
+                "@SQ\tSN:chr1\tLN:5000\n",
+                "uniq\t0\tchr1\t120\t60\t10M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "mm\t0\tchr1\t120\t60\t10M\t*\t0\t0\t{seq}\t{qual}\tNH:i:2\n",
+                "mm\t256\tchr1\t320\t60\t10M\t*\t0\t0\t{seq}\t{qual}\tNH:i:2\n",
+            ),
+            seq = seq,
+            qual = qual,
+        ),
+    )
+    .expect("write sam");
+    let sam = path_text(&sam_path);
+    let gtf = path_text(&gtf_path);
+
+    // `--primary`: the 0x100 record is excluded but counted as
+    // Unassigned_MultiMapping (NH>1 precedes the secondary check in
+    // featureCounts 2.1.1); the primary record is also multimapping.
+    let counts = tmp.path().join("primary.txt");
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-s",
+        "0",
+        "--primary",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&counts),
+        &sam,
+    ]);
+    assert_success(code, &stderr, "featurecounts --primary");
+    let table = fs::read_to_string(&counts).expect("primary counts");
+    assert!(
+        table.contains("G1\tchr1;chr1\t100;300\t199;399\t+;+\t200\t1"),
+        "{table}"
+    );
+    let summary = fs::read_to_string(tmp.path().join("primary.txt.summary")).expect("summary");
+    assert!(summary.contains("Assigned\t1\n"), "{summary}");
+    assert!(
+        summary.contains("Unassigned_MultiMapping\t2\n"),
+        "{summary}"
+    );
+    assert!(summary.contains("Unassigned_Secondary\t0\n"), "{summary}");
+
+    // Default (no `--primary`): both NH>1 records are
+    // Unassigned_MultiMapping.
+    let counts = tmp.path().join("default.txt");
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-s",
+        "0",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&counts),
+        &sam,
+    ]);
+    assert_success(code, &stderr, "featurecounts default");
+    let summary = fs::read_to_string(tmp.path().join("default.txt.summary")).expect("summary");
+    assert!(
+        summary.contains("Unassigned_MultiMapping\t2\n"),
+        "{summary}"
+    );
+    assert!(summary.contains("Unassigned_Secondary\t0\n"), "{summary}");
+}
