@@ -176,19 +176,21 @@ pub fn write_htseq_multi(
 }
 
 /// One featureCounts count-table row. `chr`, `start`, `end` and `strand`
-/// are parallel vectors with one entry per chromosome the gene spans.
+/// are parallel vectors with one entry per EXON block, in annotation
+/// order (executed featureCounts 2.1.1 emits `;`-joined per-exon values,
+/// e.g. `chr1;chr1`, `101;301`, `200;400`, `+;+` for a two-exon gene).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureCountsRow {
     /// Group identifier (gene id) exactly as interned.
     pub geneid: String,
-    /// Chromosome names, sorted.
+    /// Chromosome names, one per exon block.
     pub chr: Vec<String>,
-    /// 1-based inclusive span starts, parallel to `chr`.
+    /// 1-based inclusive exon starts, parallel to `chr`.
     pub start: Vec<u64>,
-    /// 1-based inclusive span ends, parallel to `chr`.
+    /// 1-based inclusive exon ends, parallel to `chr`.
     pub end: Vec<u64>,
-    /// Strands, parallel to `chr`; conflicting strands degrade to
-    /// [`Strand::Unknown`].
+    /// Exon strands, parallel to `chr` (each exon keeps its own record's
+    /// strand).
     pub strand: Vec<Strand>,
     /// Total length of MERGED non-overlapping exon blocks.
     pub length: u64,
@@ -196,12 +198,12 @@ pub struct FeatureCountsRow {
 
 /// Groups annotation records by gene id and converts the internal 0-based
 /// half-open coordinates BACK to featureCounts' 1-based inclusive
-/// `Start`/`End` columns, while `Length` is the sum of MERGED
-/// non-overlapping exon blocks (overlapping or adjacent exons count once).
-/// Rows follow sorted gene ids — the same order as
-/// [`FeatureIndex::feature_ids`] and the counter vectors — and per-gene
-/// chromosome entries follow sorted chromosome names. Only records whose
-/// group id is interned in `index` are emitted.
+/// `Start`/`End` columns, one value per exon block in annotation order
+/// (verified against executed featureCounts 2.1.1). `Length` REMAINS the
+/// sum of MERGED non-overlapping exon blocks (overlapping or adjacent
+/// exons count once). Rows follow sorted gene ids — the same order as
+/// [`FeatureIndex::feature_ids`] and the counter vectors. Only records
+/// whose group id is interned in `index` are emitted.
 pub fn build_featurecounts_rows(
     index: &FeatureIndex,
     records: &[FeatureRecord],
@@ -221,7 +223,11 @@ pub fn build_featurecounts_rows(
     }
     let mut rows = Vec::with_capacity(by_gene.len());
     for (gene, gene_records) in by_gene {
-        let mut per_chr: BTreeMap<&str, Vec<&FeatureRecord>> = BTreeMap::new();
+        let mut chr_col = Vec::new();
+        let mut start_col = Vec::new();
+        let mut end_col = Vec::new();
+        let mut strand_col = Vec::new();
+        let mut per_chr_blocks: BTreeMap<&str, Vec<Interval>> = BTreeMap::new();
         for record in &gene_records {
             for block in &record.blocks {
                 if block.start >= block.end {
@@ -230,39 +236,27 @@ pub fn build_featurecounts_rows(
                         block.start, block.end
                     )));
                 }
+                chr_col.push(record.chr.clone());
+                // Back-conversion: 0-based half-open [start, end) becomes
+                // the 1-based inclusive exon [start + 1, end].
+                start_col.push(block.start + 1);
+                end_col.push(block.end);
+                strand_col.push(record.strand);
+                per_chr_blocks
+                    .entry(record.chr.as_str())
+                    .or_default()
+                    .push(*block);
             }
-            per_chr.entry(record.chr.as_str()).or_default().push(record);
         }
-        if per_chr.is_empty() {
+        if chr_col.is_empty() {
             return Err(Error::InvalidCoordinate(format!(
                 "feature `{gene}` has no exon blocks"
             )));
         }
-        let mut chr_col = Vec::with_capacity(per_chr.len());
-        let mut start_col = Vec::with_capacity(per_chr.len());
-        let mut end_col = Vec::with_capacity(per_chr.len());
-        let mut strand_col = Vec::with_capacity(per_chr.len());
         let mut length = 0u64;
-        for (chr, items) in per_chr {
-            let mut intervals: Vec<Interval> = items
-                .iter()
-                .flat_map(|r| r.blocks.iter().copied())
-                .collect();
-            merge_segments(&mut intervals);
-            length += intervals.iter().map(Interval::len).sum::<u64>();
-            let mut strand = items[0].strand;
-            for record in &items[1..] {
-                if record.strand != strand {
-                    strand = Strand::Unknown;
-                    break;
-                }
-            }
-            chr_col.push(chr.to_string());
-            // Back-conversion: 0-based half-open [start, end) becomes the
-            // 1-based inclusive span [start + 1, end].
-            start_col.push(intervals[0].start + 1);
-            end_col.push(intervals[intervals.len() - 1].end);
-            strand_col.push(strand);
+        for blocks in per_chr_blocks.values_mut() {
+            merge_segments(blocks);
+            length += blocks.iter().map(Interval::len).sum::<u64>();
         }
         rows.push(FeatureCountsRow {
             geneid: gene.to_string(),
@@ -334,9 +328,11 @@ pub fn write_featurecounts(
 }
 
 /// Writes the featureCounts-style `.summary` table with MultiQC-friendly
-/// labels. Categories our [`Stats`] cannot distinguish — fragment-length,
-/// duplicate, secondary and non-split rejections, which fold into the
-/// flag-filter counters — are written as 0 rather than invented.
+/// labels in the row order of executed featureCounts 2.1.1 (14 rows).
+/// Categories our [`Stats`] cannot distinguish — read type, singleton,
+/// chimera, overlapping length, fragment-length, duplicate, secondary and
+/// non-split rejections, which fold into the flag-filter counters — are
+/// written as 0 rather than invented.
 pub fn write_featurecounts_summary(
     w: &mut dyn Write,
     sample_names: &[String],
@@ -346,17 +342,21 @@ pub fn write_featurecounts_summary(
     header.extend(sample_names.iter().cloned());
     writeln!(w, "{}", header.join("\t"))?;
     type Category = (&'static str, fn(&Stats) -> u64);
-    let categories: [Category; 10] = [
+    let categories: [Category; 14] = [
         ("Assigned", |s| s.assigned),
-        ("Unassigned_Ambiguity", |s| s.ambiguous),
-        ("Unassigned_MultiMapping", |s| s.alignment_not_unique),
-        ("Unassigned_NoFeatures", |s| s.no_feature),
         ("Unassigned_Unmapped", |s| s.not_aligned),
+        ("Unassigned_Read_Type", |_| 0),
+        ("Unassigned_Singleton", |_| 0),
         ("Unassigned_MappingQuality", |s| s.too_low_qual),
+        ("Unassigned_Chimera", |_| 0),
         ("Unassigned_FragmentLength", |_| 0),
         ("Unassigned_Duplicate", |_| 0),
+        ("Unassigned_MultiMapping", |s| s.alignment_not_unique),
         ("Unassigned_Secondary", |_| 0),
         ("Unassigned_NonSplit", |_| 0),
+        ("Unassigned_NoFeatures", |s| s.no_feature),
+        ("Unassigned_Overlapping_Length", |_| 0),
+        ("Unassigned_Ambiguity", |s| s.ambiguous),
     ];
     for (label, value) in categories {
         let mut cells = vec![label.to_string()];
@@ -774,7 +774,8 @@ mod tests {
 
     #[test]
     fn featurecounts_header_and_merged_length() {
-        // Two exons, overlapping: raw sum 100 + 250 = 350, merged = 300.
+        // Two exon blocks, overlapping: raw sum 100 + 250 = 350, merged
+        // length = 300; the metadata columns keep one value PER BLOCK.
         let records = vec![FeatureRecord {
             group_id: "G".to_string(),
             chr: "chr1".to_string(),
@@ -793,11 +794,11 @@ mod tests {
         let rows = build_featurecounts_rows(&index, &records).expect("rows");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].geneid, "G");
-        assert_eq!(rows[0].chr, vec!["chr1".to_string()]);
-        // 0-based 99 -> 1-based 100; exclusive end 399 stays 399.
-        assert_eq!(rows[0].start, vec![100]);
-        assert_eq!(rows[0].end, vec![399]);
-        assert_eq!(rows[0].strand, vec![Strand::Forward]);
+        assert_eq!(rows[0].chr, vec!["chr1".to_string(), "chr1".to_string()]);
+        // 0-based 99/149 -> 1-based 100/150; exclusive ends stay 199/399.
+        assert_eq!(rows[0].start, vec![100, 150]);
+        assert_eq!(rows[0].end, vec![199, 399]);
+        assert_eq!(rows[0].strand, vec![Strand::Forward, Strand::Forward]);
         assert_eq!(rows[0].length, 300);
 
         let counter = counter();
@@ -815,8 +816,65 @@ mod tests {
             concat!(
                 "# Program:kira-count.v0.1.0; args\n",
                 "Geneid\tChr\tStart\tEnd\tStrand\tLength\tS1\n",
-                "G\tchr1\t100\t399\t+\t300\t2\n"
+                "G\tchr1;chr1\t100;150\t199;399\t+;+\t300\t2\n"
             )
+        );
+    }
+
+    /// Executed featureCounts 2.1.1 grounding (modes.gtf / GM): a
+    /// two-exon gene emits `;`-joined per-exon metadata while `Length`
+    /// stays the merged union (200), and single-exon genes are unchanged.
+    #[test]
+    fn featurecounts_per_exon_metadata() {
+        let records = vec![
+            FeatureRecord {
+                group_id: "G".to_string(),
+                chr: "chr1".to_string(),
+                start: 100,
+                end: 200,
+                strand: Strand::Forward,
+                feature_type: "exon".to_string(),
+                attrs: Default::default(),
+                blocks: vec![Interval::new(100, 200).expect("interval")],
+                parents: Vec::new(),
+            },
+            FeatureRecord {
+                group_id: "G".to_string(),
+                chr: "chr1".to_string(),
+                start: 300,
+                end: 400,
+                strand: Strand::Forward,
+                feature_type: "exon".to_string(),
+                attrs: Default::default(),
+                blocks: vec![Interval::new(300, 400).expect("interval")],
+                parents: Vec::new(),
+            },
+        ];
+        let index = FeatureIndex::build(&records).expect("index");
+        let rows = build_featurecounts_rows(&index, &records).expect("rows");
+        assert_eq!(rows[0].chr, vec!["chr1".to_string(), "chr1".to_string()]);
+        assert_eq!(rows[0].start, vec![101, 301]);
+        assert_eq!(rows[0].end, vec![200, 400]);
+        assert_eq!(rows[0].strand, vec![Strand::Forward, Strand::Forward]);
+        assert_eq!(rows[0].length, 200);
+
+        let mut counter = Counter::new(1);
+        counter.add(&assigned(&[(0, SCALE)]));
+        counter.add(&assigned(&[(0, SCALE)]));
+        let samples = vec!["S1".to_string()];
+        let counters = vec![&counter];
+        assert_eq!(
+            out(|w| write_featurecounts(
+                w,
+                &rows,
+                &samples,
+                &counters,
+                false,
+                "kira-count.v0.1.0; args"
+            ))
+            .lines()
+            .nth(2),
+            Some("G\tchr1;chr1\t101;301\t200;400\t+;+\t200\t2")
         );
     }
 
@@ -832,20 +890,26 @@ mod tests {
             ..Stats::default()
         };
         let samples = vec!["S1".to_string()];
+        // Row order and the four always-0 categories follow executed
+        // featureCounts 2.1.1 `.summary` output.
         assert_eq!(
             out(|w| write_featurecounts_summary(w, &samples, &[&stats])),
             concat!(
                 "Status\tS1\n",
                 "Assigned\t1\n",
-                "Unassigned_Ambiguity\t2\n",
-                "Unassigned_MultiMapping\t3\n",
-                "Unassigned_NoFeatures\t4\n",
                 "Unassigned_Unmapped\t5\n",
+                "Unassigned_Read_Type\t0\n",
+                "Unassigned_Singleton\t0\n",
                 "Unassigned_MappingQuality\t6\n",
+                "Unassigned_Chimera\t0\n",
                 "Unassigned_FragmentLength\t0\n",
                 "Unassigned_Duplicate\t0\n",
+                "Unassigned_MultiMapping\t3\n",
                 "Unassigned_Secondary\t0\n",
-                "Unassigned_NonSplit\t0\n"
+                "Unassigned_NonSplit\t0\n",
+                "Unassigned_NoFeatures\t4\n",
+                "Unassigned_Overlapping_Length\t0\n",
+                "Unassigned_Ambiguity\t2\n"
             )
         );
     }

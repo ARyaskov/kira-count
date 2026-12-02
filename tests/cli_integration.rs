@@ -719,7 +719,12 @@ fn featurecounts_writes_table_and_summary() {
         .find(|line| line.starts_with("Geneid\t"))
         .expect("header line");
     assert!(header.contains(&format!("Length\t{sam}")), "{header}");
-    assert!(table.contains("G1\tchr1\t101\t700\t+\t400\t3"), "{table}");
+    // featureCounts 2.1.1 emits `;`-joined PER-EXON metadata columns
+    // (executed reference) while `Length` stays the merged union.
+    assert!(
+        table.contains("G1\tchr1;chr1\t101;501\t300;700\t+;+\t400\t3"),
+        "{table}"
+    );
     assert!(table.contains("G2\tchr1\t901\t1100\t-\t200\t1"), "{table}");
 
     let summary = fs::read_to_string(tmp.path().join("counts.txt.summary")).expect("summary");
@@ -730,6 +735,7 @@ fn featurecounts_writes_table_and_summary() {
         "{summary}"
     );
     assert_eq!(lines.next(), Some("Assigned\t4"));
+    let status_lines: Vec<&str> = lines.collect();
     for label in [
         "Unassigned_Ambiguity",
         "Unassigned_MultiMapping",
@@ -741,7 +747,10 @@ fn featurecounts_writes_table_and_summary() {
         "Unassigned_Secondary",
         "Unassigned_NonSplit",
     ] {
-        assert!(lines.any(|line| line.starts_with(label)), "missing {label}");
+        assert!(
+            status_lines.iter().any(|line| line.starts_with(label)),
+            "missing {label}"
+        );
     }
 }
 
@@ -871,6 +880,56 @@ fn featurecounts_p_count_read_pairs_unit_and_library_checks() {
     assert_success(code, &stderr, "featurecounts -p on single-end input");
     let table = fs::read_to_string(&out).expect("p-se counts");
     assert!(table.contains("GP\tchr1\t101\t400\t+\t300\t1"), "{table}");
+}
+
+/// featureCounts 2.1.1 output fidelity (executed reference): a two-exon
+/// gene emits `;`-joined PER-EXON Chr/Start/End/Strand with the merged
+/// union `Length`, and the `.summary` file carries all 14 status rows in
+/// the reference order (Read_Type, Singleton, Chimera and
+/// Overlapping_Length are always 0). Rejects the old merged-span columns
+/// and the incomplete fixes that add only the columns or only the
+/// summary rows.
+#[test]
+fn featurecounts_per_exon_columns_and_full_summary() {
+    let tmp = TempDir::new("fc-output-fidelity");
+    let sam = path_text(&fixture("reads.sam"));
+    let gtf = path_text(&fixture("genes.gtf"));
+    let counts = tmp.path().join("counts.txt");
+    let (code, _, stderr) =
+        run_cli(&["featurecounts", "-a", &gtf, "-o", &path_text(&counts), &sam]);
+    assert_success(code, &stderr, "featurecounts");
+
+    let table = fs::read_to_string(&counts).expect("counts.txt");
+    assert!(
+        table.contains("G1\tchr1;chr1\t101;501\t300;700\t+;+\t400\t3"),
+        "{table}"
+    );
+    assert!(table.contains("G2\tchr1\t901\t1100\t-\t200\t1"), "{table}");
+
+    let summary = fs::read_to_string(tmp.path().join("counts.txt.summary")).expect("summary");
+    assert_eq!(
+        summary,
+        format!(
+            concat!(
+                "Status\t{sam}\n",
+                "Assigned\t4\n",
+                "Unassigned_Unmapped\t0\n",
+                "Unassigned_Read_Type\t0\n",
+                "Unassigned_Singleton\t0\n",
+                "Unassigned_MappingQuality\t0\n",
+                "Unassigned_Chimera\t0\n",
+                "Unassigned_FragmentLength\t0\n",
+                "Unassigned_Duplicate\t0\n",
+                "Unassigned_MultiMapping\t0\n",
+                "Unassigned_Secondary\t0\n",
+                "Unassigned_NonSplit\t0\n",
+                "Unassigned_NoFeatures\t1\n",
+                "Unassigned_Overlapping_Length\t0\n",
+                "Unassigned_Ambiguity\t0\n",
+            ),
+            sam = sam
+        )
+    );
 }
 
 /// index -> inspect -> count --index must equal count --annotation.
