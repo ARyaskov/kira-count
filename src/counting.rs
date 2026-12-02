@@ -24,9 +24,11 @@
 //! 3. MAPQ < min_mapq -> `TooLowQual` (unavailable MAPQ 255 passes, as in
 //!    HTSeq 2.0.5; the `htseq` profile applies the threshold to the whole
 //!    counting unit — one low-MAPQ mate rejects the pair)
-//! 4. NH > 1 or `primary_only` -> tracked as multimapping; policy applied
-//!    at step 10 (the `htseq` profile accounts NH>1 units BEFORE the MAPQ
-//!    check and skips them there under `--nonunique none`)
+//! 4. NH > 1 -> tracked as multimapping; policy applied at step 10 (the
+//!    `htseq` profile accounts NH>1 units BEFORE the MAPQ check and skips
+//!    them there under `--nonunique none`; other profiles with the
+//!    default `--nonunique none` classify NH>1 units as `AlignmentNotUnique`
+//!    right after the MAPQ check, before feature assignment)
 //! 5. proper_pair / mate_unmapped / fragment length bounds
 //! 6. strandedness vs feature strand (Forward: single-end reads share the
 //!    feature strand, pairs take read1 same + read2 opposite; Reverse
@@ -149,9 +151,13 @@ pub struct CountingConfig {
     /// HTSeq 2.0.5 multimapper accounting: every NH>1 unit increments
     /// `__alignment_not_unique` before feature categorization and is
     /// skipped entirely under `--nonunique none`; `all`/`fraction`/
-    /// `random` still score it. Other profiles keep the late policy so
-    /// featureCounts separates `Unassigned_MultiMapping` from
-    /// `Unassigned_NoFeatures`. The pairing pipeline also reads this
+    /// `random` still score it. Other profiles keep the per-record MAPQ
+    /// filter and evaluate NH afterwards; with the default
+    /// `--nonunique none` an NH>1 unit is classified as
+    /// `AlignmentNotUnique` immediately after the MAPQ check — before
+    /// strand/overlap resolution — so featureCounts separates
+    /// `Unassigned_MultiMapping` from `Unassigned_NoFeatures` exactly
+    /// like the reference. The pairing pipeline also reads this
     /// flag to score single-end records independently.
     pub htseq_accounting: bool,
 }
@@ -370,6 +376,19 @@ pub fn assign(
         }
         if multimapping {
             stats.multimapping += 1;
+            // Real featureCounts detects NH>1 alignments before feature
+            // assignment: under the default `--nonunique none` the unit is
+            // `Unassigned_MultiMapping` even when nothing overlaps it, so
+            // classify it here instead of falling through to the
+            // no-feature early return.
+            if cfg.nonunique == NonUnique::None {
+                stats.alignment_not_unique += 1;
+                return Assignment {
+                    status: AssignmentStatus::AlignmentNotUnique,
+                    contributions: Vec::new(),
+                    multimapped: false,
+                };
+            }
         }
     }
     let nh_effective = i128::from(nh_max.unwrap_or(1).max(1));
@@ -906,8 +925,10 @@ mod tests {
     /// HTSeq 2.0.5 accounts every NH>1 unit in `__alignment_not_unique`
     /// BEFORE feature categorization: a strand-mismatched multimapper
     /// lands in NU under `--nonunique none` (skipped, no `__no_feature`)
-    /// and in BOTH counters under `all`. Other profiles keep the late
-    /// policy: the same unit is a plain `__no_feature` with NU untouched.
+    /// and in BOTH counters under `all`. Non-HTSeq profiles with the
+    /// default `--nonunique none` also classify NH>1 units as
+    /// `AlignmentNotUnique` right after the MAPQ check (featureCounts
+    /// behavior); `--nonunique all` keeps the late policy.
     #[test]
     fn htseq_accounts_multimappers_before_categorization() {
         let records = vec![feature("G", "chr0", Strand::Forward, vec![iv(0, 100)])];
@@ -952,9 +973,73 @@ mod tests {
         assert_eq!(stats.alignment_not_unique, 1);
         assert_eq!(stats.no_feature, 1);
 
-        // Native profile: late policy, plain __no_feature, NU untouched.
+        // Native profile, default `--nonunique none`: NH>1 is classified
+        // as AlignmentNotUnique before strand resolution, never as
+        // NoFeature (matches executed featureCounts 2.1.1).
         cfg.htseq_accounting = false;
         cfg.nonunique = NonUnique::None;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![build()]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::AlignmentNotUnique);
+        assert_eq!(stats.alignment_not_unique, 1);
+        assert_eq!(stats.no_feature, 0);
+
+        // Native profile, `--nonunique all`: late policy, plain
+        // __no_feature with NU untouched.
+        cfg.nonunique = NonUnique::All;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![build()]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+        assert_eq!(stats.no_feature, 1);
+        assert_eq!(stats.alignment_not_unique, 0);
+    }
+
+    /// Non-HTSeq profiles with `--nonunique none` classify every NH>1
+    /// unit as `AlignmentNotUnique` immediately after NH is determined —
+    /// even at a locus with NO overlapping feature (executed
+    /// featureCounts 2.1.1: `Unassigned_MultiMapping=1`,
+    /// `Unassigned_NoFeatures=0`). `stats.multimapping` stays 1 (no
+    /// double count). With `--nonunique all` the late policy applies and
+    /// the same unit stays a plain `__no_feature`.
+    #[test]
+    fn non_htseq_multimapper_without_features_is_not_unique() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+        let mut cfg = native();
+        cfg.filters.min_mapq = 10;
+        let build = || {
+            let mut rec = record("r", 0, Some(0), Some(500), "50M");
+            rec.nh = Some(2);
+            rec
+        };
+
+        cfg.nonunique = NonUnique::None;
+        let mut stats = Stats::default();
+        let a = assign(
+            &fragment("r", vec![build()]),
+            &index,
+            &header,
+            &cfg,
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::AlignmentNotUnique);
+        assert_eq!(stats.alignment_not_unique, 1);
+        assert_eq!(stats.multimapping, 1);
+        assert_eq!(stats.no_feature, 0);
+
+        cfg.nonunique = NonUnique::All;
         let mut stats = Stats::default();
         let a = assign(
             &fragment("r", vec![build()]),

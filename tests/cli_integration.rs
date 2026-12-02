@@ -1214,3 +1214,61 @@ fn count_multiple_bams_produce_ordered_columns() {
     assert_eq!(lines.get(1), Some(&"G1\t3\t0"), "{table}");
     assert_eq!(lines.get(2), Some(&"G2\t1\t1"), "{table}");
 }
+
+/// featureCounts 2.1.1 grounding (executed reference): an NH:i:2 read at a
+/// locus with NO overlapping feature is `Unassigned_MultiMapping=1` with
+/// `Unassigned_NoFeatures=0` under the default `-s 0` — real featureCounts
+/// detects NH>1 reads before feature assignment. Rejects the old
+/// misrouting where such a read was reported as `Unassigned_NoFeatures`.
+#[test]
+fn featurecounts_multimapper_without_features_is_multi_mapping() {
+    let tmp = TempDir::new("fc-multimapper-nofeature");
+    let gtf_path = tmp.path().join("genes.gtf");
+    fs::write(
+        &gtf_path,
+        "chr1\tprobe\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T\";\n",
+    )
+    .expect("write gtf");
+    let seq = "A".repeat(50);
+    let qual = "I".repeat(50);
+    let sam_path = tmp.path().join("multimapper.sam");
+    fs::write(
+        &sam_path,
+        format!(
+            concat!(
+                "@HD\tVN:1.6\n",
+                "@SQ\tSN:chr1\tLN:5000\n",
+                // NH=2 at an intergenic locus: no feature overlap at all.
+                "multi\t0\tchr1\t1500\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:2\n",
+                // NH=1 inside G1: the only counted unit.
+                "uniq\t0\tchr1\t110\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+            ),
+            seq = seq,
+            qual = qual,
+        ),
+    )
+    .expect("write sam");
+    let sam = path_text(&sam_path);
+    let gtf = path_text(&gtf_path);
+    let counts = tmp.path().join("counts.txt");
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-s",
+        "0",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&counts),
+        &sam,
+    ]);
+    assert_success(code, &stderr, "featurecounts -s 0");
+
+    let table = fs::read_to_string(&counts).expect("counts.txt");
+    assert!(table.contains("G1\tchr1\t101\t300\t+\t200\t1"), "{table}");
+    let summary = fs::read_to_string(tmp.path().join("counts.txt.summary")).expect("summary");
+    assert!(
+        summary.contains("Unassigned_MultiMapping\t1\n"),
+        "{summary}"
+    );
+    assert!(summary.contains("Unassigned_NoFeatures\t0\n"), "{summary}");
+}
