@@ -1305,7 +1305,14 @@ fn cmd_featurecounts(
         mode: config.mode,
         strandedness: config.strandedness,
         nonunique: config.nonunique,
-        order: InputOrder::Name,
+        // featureCounts 2.1.1 Users Guide: location-sorted paired-end
+        // input is automatically re-ordered so mates sit next to each
+        // other before counting; one read pair is ONE fragment. External
+        // QNAME-hash partitioning groups mates regardless of the input
+        // order (extra read/write pass over temporary intermediates).
+        // Single-end and `-p`-alone counting split every record anyway,
+        // so the grouping choice does not change their counts.
+        order: InputOrder::Unsorted,
         filters: config.filters.clone(),
         htseq_accounting: false,
         seed: globals.seed,

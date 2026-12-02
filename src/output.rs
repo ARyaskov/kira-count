@@ -463,7 +463,8 @@ pub fn write_pipeline_step_json(
 
 /// Writes a MatrixMarket coordinate file: features as rows, barcodes as
 /// columns, 1-based indices, nonzero entries only, deterministic
-/// row-major order.
+/// row-major order. The declared field type matches the emitted values:
+/// `real` when fractional weights are printed, `integer` otherwise.
 ///
 // shortcut: a single Counter fills column 1 only; per-barcode sc matrices
 // need per-barcode counters, upgrade when the sc pipeline lands.
@@ -486,7 +487,8 @@ pub fn write_mtx(
             }
         }
     }
-    writeln!(w, "%%MatrixMarket matrix coordinate integer general")?;
+    let field = if fractional { "real" } else { "integer" };
+    writeln!(w, "%%MatrixMarket matrix coordinate {field} general")?;
     writeln!(
         w,
         "{} {} {}",
@@ -922,11 +924,16 @@ mod tests {
         assert_eq!(
             out(|w| write_mtx(w, &ids, &barcodes, &counter, true)),
             concat!(
-                "%%MatrixMarket matrix coordinate integer general\n",
+                "%%MatrixMarket matrix coordinate real general\n",
                 "3 2 2\n",
                 "1 1 2\n",
                 "2 1 0.5\n"
             )
+        );
+        // Integral output keeps the `integer` field type.
+        assert!(
+            out(|w| write_mtx(w, &ids, &barcodes, &counter, false))
+                .starts_with("%%MatrixMarket matrix coordinate integer general\n")
         );
     }
 

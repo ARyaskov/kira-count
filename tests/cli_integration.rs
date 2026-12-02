@@ -1445,3 +1445,559 @@ fn featurecounts_primary_nh_precedes_secondary_exclusion() {
     );
     assert!(summary.contains("Unassigned_Secondary\t0\n"), "{summary}");
 }
+
+/// HTSeq 2.0.5 `--nonunique random` (docs + project COUNTING_SEMANTICS):
+/// a unit ambiguous between distinct features is counted as ambiguous
+/// (`__ambiguous`) AND ALSO counted uniformly at random to exactly ONE of
+/// the candidate features, deterministically for a fixed seed. Rejects
+/// the pre-fix behavior of silently dropping the unit (A=0, B=0).
+#[test]
+fn nonunique_random_scores_ambiguous_unit_to_one_feature() {
+    let tmp = TempDir::new("nonunique-random");
+    let gtf = tmp.path().join("amb.gtf");
+    fs::write(
+        &gtf,
+        concat!(
+            "chr1\tkira\texon\t1\t50\t.\t+\t.\tgene_id \"A\";\n",
+            "chr1\tkira\texon\t61\t110\t.\t+\t.\tgene_id \"B\";\n",
+        ),
+    )
+    .expect("write gtf");
+    // Read overlaps A (46..50) and B (61..70): two distinct features.
+    let sam = tmp.path().join("amb.sam");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\tSO:queryname\n",
+            "@SQ\tSN:chr1\tLN:1000\n",
+            "r1\t0\tchr1\t46\t60\t25M\t*\t0\t0\t",
+            "AAAAAAAAAAAAAAAAAAAAAAAAA\t",
+            "IIIIIIIIIIIIIIIIIIIIIIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write sam");
+    let gtf = path_text(&gtf);
+    let sam = path_text(&sam);
+
+    let expected_specials = "__no_feature\t0\n__ambiguous\t1\n__too_low_aQual\t0\n\
+                             __not_aligned\t0\n__alignment_not_unique\t0\n";
+    let run = || {
+        let (code, stdout, stderr) = run_cli(&[
+            "htseq",
+            "-s",
+            "no",
+            "-a",
+            "0",
+            "-r",
+            "name",
+            "--nonunique",
+            "random",
+            &sam,
+            &gtf,
+        ]);
+        assert_success(code, &stderr, "htseq --nonunique random");
+        stdout
+    };
+    let first = run();
+    // Deterministic for a fixed seed: a second run picks the same feature.
+    assert_eq!(first, run(), "random pick must be deterministic");
+    let count_of = |id: &str| -> u64 {
+        first
+            .lines()
+            .find(|line| line.starts_with(&format!("{id}\t")))
+            .unwrap_or_else(|| panic!("missing {id} row: {first}"))
+            .split('\t')
+            .nth(1)
+            .expect("count cell")
+            .parse()
+            .expect("integer count")
+    };
+    let a = count_of("A");
+    let b = count_of("B");
+    assert_eq!(a + b, 1, "exactly one feature must receive the unit");
+    assert!(first.contains(expected_specials), "{}", first);
+    assert!(first.ends_with("__alignment_not_unique\t0\n"), "{}", first);
+
+    // Native interface: same contract through `count` (--seed is global).
+    let (code, stdout, stderr) = run_cli(&[
+        "--seed",
+        "0",
+        "count",
+        "--annotation",
+        &gtf,
+        "--bam",
+        &sam,
+        "--order",
+        "name",
+        "--unit",
+        "alignment",
+        "--stranded",
+        "unstranded",
+        "--mode",
+        "union",
+        "--nonunique",
+        "random",
+    ]);
+    assert_success(code, &stderr, "count --nonunique random");
+    let count_of = |id: &str| -> u64 {
+        stdout
+            .lines()
+            .find(|line| line.starts_with(&format!("{id}\t")))
+            .unwrap_or_else(|| panic!("missing {id} row: {stdout}"))
+            .split('\t')
+            .nth(1)
+            .expect("count cell")
+            .parse()
+            .expect("integer count")
+    };
+    assert_eq!(count_of("A") + count_of("B"), 1, "{stdout}");
+    assert_eq!(
+        count_of("A"),
+        a,
+        "the native pick must match the htseq pick"
+    );
+}
+
+/// `count --order pos|unsorted` routes records through the external
+/// partition round-trip (src/pairing.rs encode/decode). MAPQ 0 is a valid
+/// SAM 1.6 score and must survive it: with `--min-mapq 10` the read stays
+/// filtered out for EVERY input order (`--order` changes only grouping,
+/// never per-record fields). MAPQ 255 is unavailable and passes the
+/// filter. Rejects the pre-fix conflation of MAPQ 0 with unavailable.
+#[test]
+fn mapq_zero_survives_partition_round_trip_across_orders() {
+    let tmp = TempDir::new("mapq-roundtrip");
+    let gtf = tmp.path().join("mapq0.gtf");
+    fs::write(
+        &gtf,
+        "chr1\tkira\texon\t101\t104\t.\t+\t.\tgene_id \"G1\";\n",
+    )
+    .expect("write gtf");
+    // The same record in name, coordinate and unknown order.
+    let line = "r1\t0\tchr1\t101\t0\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n";
+    let header = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n";
+    let mapq255_line = "r1\t0\tchr1\t101\t255\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n";
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    for (name, body) in [
+        ("mapq0_name.sam", line.to_string()),
+        ("mapq0_pos.sam", line.to_string()),
+        ("mapq0_unsorted.sam", line.to_string()),
+        ("mapq255_unsorted.sam", mapq255_line.to_string()),
+    ] {
+        let path = tmp.path().join(name);
+        fs::write(&path, format!("{header}{body}")).expect("write sam");
+        files.push((path, name.to_string()));
+    }
+    let gtf = path_text(&gtf);
+
+    for (_, name) in &files {
+        let order = name
+            .split('_')
+            .nth(1)
+            .and_then(|token| token.strip_suffix(".sam"))
+            .expect("order token in fixture name");
+        let sam = path_text(&tmp.path().join(name));
+        let (code, stdout, stderr) = run_cli(&[
+            "count",
+            "--annotation",
+            &gtf,
+            "--bam",
+            &sam,
+            "--order",
+            order,
+            "--min-mapq",
+            "10",
+            "--unit",
+            "alignment",
+            "--stranded",
+            "unstranded",
+            "--mode",
+            "union",
+        ]);
+        assert_success(code, &stderr, "count mapq order matrix");
+        if name.starts_with("mapq0") {
+            assert!(
+                stdout.contains("G1\t0\n"),
+                "MAPQ 0 must fail --min-mapq 10: {stdout}"
+            );
+        } else {
+            assert!(
+                stdout.contains("G1\t1\n"),
+                "MAPQ 255 is unavailable and passes: {stdout}"
+            );
+        }
+
+        // HTSeq sibling: `-r pos` uses the same partition path; MAPQ 0
+        // stays below `-a 10`, MAPQ 255 passes.
+        let (code, stdout, stderr) = run_cli(&["htseq", "-r", "pos", "-s", "no", &sam, &gtf]);
+        assert_success(code, &stderr, "htseq -r pos mapq");
+        if name.starts_with("mapq0") {
+            assert!(stdout.contains("G1\t0\n"), "{stdout}");
+            assert!(
+                stdout.contains("__too_low_aQual\t1\n"),
+                "MAPQ 0 must be too low aQual: {stdout}"
+            );
+        } else {
+            assert!(stdout.contains("G1\t1\n"), "{stdout}");
+        }
+    }
+
+    // Control: `--min-mapq 0` accepts MAPQ 0 again.
+    let sam = path_text(&tmp.path().join("mapq0_unsorted.sam"));
+    let (code, stdout, stderr) = run_cli(&[
+        "count",
+        "--annotation",
+        &gtf,
+        "--bam",
+        &sam,
+        "--order",
+        "unsorted",
+        "--min-mapq",
+        "0",
+        "--unit",
+        "alignment",
+        "--stranded",
+        "unstranded",
+        "--mode",
+        "union",
+    ]);
+    assert_success(code, &stderr, "count min-mapq 0");
+    assert!(stdout.contains("G1\t1\n"), "{stdout}");
+}
+
+/// featureCounts 2.1.1 Users Guide: with location-sorted paired-end
+/// input the tool re-orders reads so mates sit next to each other before
+/// counting — one read pair is ONE fragment (`-p --countReadPairs`).
+/// Rejects the pre-fix double count (G1=2, Assigned=2) for
+/// coordinate-sorted input while keeping name-sorted input and the
+/// single-end interface at G1=1.
+#[test]
+fn featurecounts_count_read_pairs_reorders_location_sorted_pairs() {
+    let tmp = TempDir::new("fc-pos-pairs");
+    let gtf = tmp.path().join("pair.gtf");
+    fs::write(
+        &gtf,
+        concat!(
+            "chr1\tsrc\texon\t101\t104\t.\t+\t.\tgene_id \"G1\";\n",
+            "chr1\tsrc\texon\t301\t304\t.\t+\t.\tgene_id \"G1\";\n",
+        ),
+    )
+    .expect("write gtf");
+    // Coordinate-sorted: mate2 of r1 sits after an unrelated record.
+    let pair_pos = tmp.path().join("pair_pos.sam");
+    fs::write(
+        &pair_pos,
+        concat!(
+            "@HD\tVN:1.6\tSO:coordinate\n",
+            "@SQ\tSN:chr1\tLN:1000\n",
+            "r1\t99\tchr1\t101\t30\t4M\t=\t301\t204\tAAAA\tIIII\tNH:i:1\n",
+            "other\t0\tchr1\t201\t30\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n",
+            "r1\t147\tchr1\t301\t30\t4M\t=\t101\t-204\tAAAA\tIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write pair_pos.sam");
+    // Name-sorted: mates adjacent.
+    let pair_name = tmp.path().join("pair_name.sam");
+    fs::write(
+        &pair_name,
+        concat!(
+            "@HD\tVN:1.6\tSO:queryname\n",
+            "@SQ\tSN:chr1\tLN:1000\n",
+            "r1\t99\tchr1\t101\t30\t4M\t=\t301\t204\tAAAA\tIIII\tNH:i:1\n",
+            "r1\t147\tchr1\t301\t30\t4M\t=\t101\t-204\tAAAA\tIIII\tNH:i:1\n",
+            "other\t0\tchr1\t201\t30\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write pair_name.sam");
+    // Single-end control.
+    let se = tmp.path().join("se.sam");
+    fs::write(
+        &se,
+        concat!(
+            "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n",
+            "s1\t0\tchr1\t101\t30\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write se.sam");
+    let gtf = path_text(&gtf);
+
+    for name in ["pair_pos.sam", "pair_name.sam"] {
+        let sam = path_text(&tmp.path().join(name));
+        let counts = tmp.path().join(format!("{name}.counts.txt"));
+        let (code, _, stderr) = run_cli(&[
+            "featurecounts",
+            "-a",
+            &gtf,
+            "-o",
+            &path_text(&counts),
+            "-s",
+            "0",
+            "-p",
+            "--countReadPairs",
+            &sam,
+        ]);
+        assert_success(code, &stderr, "featurecounts -p --countReadPairs");
+        let table = fs::read_to_string(&counts).expect("counts");
+        assert!(
+            table.contains("G1\tchr1;chr1\t101;301\t104;304\t+;+\t8\t1"),
+            "{table}"
+        );
+        let summary = fs::read_to_string(tmp.path().join(format!("{name}.counts.txt.summary")))
+            .expect("summary");
+        assert!(summary.contains("Assigned\t1\n"), "{summary}");
+        assert!(summary.contains("Unassigned_NoFeatures\t1\n"), "{summary}");
+    }
+
+    // Single-end control: one record, one count.
+    let se = path_text(&se);
+    let counts = tmp.path().join("se.counts.txt");
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&counts),
+        "-s",
+        "0",
+        &se,
+    ]);
+    assert_success(code, &stderr, "featurecounts single-end control");
+    let table = fs::read_to_string(&counts).expect("counts");
+    assert!(
+        table.contains("G1\tchr1;chr1\t101;301\t104;304\t+;+\t8\t1"),
+        "{table}"
+    );
+
+    // Native fragment counting on the coordinate-sorted input already
+    // groups mates correctly; it must stay at G1=1.
+    let (code, stdout, stderr) = run_cli(&[
+        "count",
+        "--annotation",
+        &gtf,
+        "--bam",
+        &path_text(&tmp.path().join("pair_pos.sam")),
+        "--order",
+        "pos",
+        "--unit",
+        "fragment",
+        "--stranded",
+        "unstranded",
+        "--mode",
+        "union",
+    ]);
+    assert_success(code, &stderr, "count fragment control");
+    assert!(stdout.contains("G1\t1\n"), "{stdout}");
+}
+
+/// R4 regression: a standard featureCounts 2.1.1 SAF header row
+/// (`GeneID Chr Start End Strand`) is accepted by every SAF consumer
+/// (`count`, `htseq`, `index`); a headerless SAF keeps working.
+#[test]
+fn saf_header_row_is_accepted() {
+    let tmp = TempDir::new("saf-header");
+    let header_saf = tmp.path().join("genes_hdr.saf");
+    fs::write(
+        &header_saf,
+        concat!(
+            "GeneID\tChr\tStart\tEnd\tStrand\n",
+            "G1\tchr1\t101\t300\t+\n",
+            "G1\tchr1\t501\t700\t+\n",
+            "G2\tchr1\t901\t1100\t-\n",
+            "G3\tchr1\t1201\t1400\t+\n",
+        ),
+    )
+    .expect("write header SAF");
+    let nohdr_saf = tmp.path().join("genes_nohdr.saf");
+    fs::write(
+        &nohdr_saf,
+        concat!(
+            "G1\tchr1\t101\t300\t+\n",
+            "G1\tchr1\t501\t700\t+\n",
+            "G2\tchr1\t901\t1100\t-\n",
+            "G3\tchr1\t1201\t1400\t+\n",
+        ),
+    )
+    .expect("write headerless SAF");
+    let seq = "A".repeat(50);
+    let qual = "I".repeat(50);
+    let sam = tmp.path().join("core.sam");
+    fs::write(
+        &sam,
+        format!(
+            concat!(
+                "@HD\tVN:1.6\tSO:queryname\n",
+                "@SQ\tSN:chr1\tLN:2000\n",
+                "a_inside\t0\tchr1\t101\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "b_spliced\t0\tchr1\t251\t60\t50M200N50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "c_ambig\t0\tchr1\t651\t60\t50M200N50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "d_left_edge\t0\tchr1\t51\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "e_right_edge\t0\tchr1\t301\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "f_at_start\t0\tchr1\t101\t60\t1M\t*\t0\t0\tA\tI\tNH:i:1\n",
+                "n_g3_inside\t0\tchr1\t1251\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+            ),
+            seq = seq,
+            qual = qual
+        ),
+    )
+    .expect("write core.sam");
+    let saf = path_text(&header_saf);
+    let nohdr = path_text(&nohdr_saf);
+    let sam_path = path_text(&sam);
+
+    // Header SAF through `count`.
+    let (code, stdout, stderr) = run_cli(&[
+        "count",
+        "--annotation",
+        &saf,
+        "--bam",
+        &sam_path,
+        "--order",
+        "name",
+        "--unit",
+        "alignment",
+        "--stranded",
+        "unstranded",
+        "--mode",
+        "union",
+    ]);
+    assert_success(code, &stderr, "count with header SAF");
+    assert!(stdout.contains("G1\t3\n"), "{stdout}");
+    assert!(stdout.contains("G2\t0\n"), "{stdout}");
+    assert!(stdout.contains("G3\t1\n"), "{stdout}");
+
+    // Header SAF through `htseq`.
+    let (code, stdout, stderr) = run_cli(&[
+        "htseq", "-s", "no", "-a", "0", "-r", "name", &sam_path, &saf,
+    ]);
+    assert_success(code, &stderr, "htseq with header SAF");
+    assert!(stdout.contains("G1\t3\n"), "{stdout}");
+    assert!(stdout.contains("G2\t0\n"), "{stdout}");
+    assert!(stdout.contains("G3\t1\n"), "{stdout}");
+
+    // Header SAF through `index`.
+    let kci = tmp.path().join("genes_hdr.kci");
+    let (code, _, stderr) = run_cli(&["index", "--annotation", &saf, "--output", &path_text(&kci)]);
+    assert_success(code, &stderr, "index with header SAF");
+    assert!(kci.exists(), "index must be written");
+
+    // Headerless SAF must keep the identical result.
+    let (code, stdout, stderr) = run_cli(&[
+        "count",
+        "--annotation",
+        &nohdr,
+        "--bam",
+        &sam_path,
+        "--order",
+        "name",
+        "--unit",
+        "alignment",
+        "--stranded",
+        "unstranded",
+        "--mode",
+        "union",
+    ]);
+    assert_success(code, &stderr, "count with headerless SAF");
+    assert!(stdout.contains("G1\t3\n"), "{stdout}");
+    assert!(stdout.contains("G2\t0\n"), "{stdout}");
+    assert!(stdout.contains("G3\t1\n"), "{stdout}");
+}
+
+/// R5 regression: the MatrixMarket field type must match the emitted
+/// values — `real` when fractional weights are printed, `integer` when
+/// only whole counts are.
+#[test]
+fn mtx_field_type_matches_value_type() {
+    let tmp = TempDir::new("mtx-field");
+    let gtf = tmp.path().join("amb.gtf");
+    fs::write(
+        &gtf,
+        concat!(
+            "chr1\tkira\texon\t1\t50\t.\t+\t.\tgene_id \"A\";\n",
+            "chr1\tkira\texon\t61\t110\t.\t+\t.\tgene_id \"B\";\n",
+        ),
+    )
+    .expect("write amb.gtf");
+    let sam = tmp.path().join("amb.sam");
+    let seq = "A".repeat(25);
+    let qual = "I".repeat(25);
+    fs::write(
+        &sam,
+        format!(
+            concat!(
+                "@HD\tVN:1.6\tSO:queryname\n",
+                "@SQ\tSN:chr1\tLN:1000\n",
+                "r1\t0\tchr1\t46\t60\t25M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+            ),
+            seq = seq,
+            qual = qual
+        ),
+    )
+    .expect("write amb.sam");
+    let gtf_path = path_text(&gtf);
+    let sam_path = path_text(&sam);
+    let base: Vec<&str> = vec![
+        "--annotation",
+        &gtf_path,
+        "--bam",
+        &sam_path,
+        "--order",
+        "name",
+        "--unit",
+        "alignment",
+        "--stranded",
+        "unstranded",
+        "--mode",
+        "union",
+    ];
+
+    // Fractional weights: field type must be `real`, values unchanged.
+    let fractional_mtx = tmp.path().join("amb.mtx");
+    let fractional_out = path_text(&fractional_mtx);
+    let mut args = base.clone();
+    args.extend([
+        "--nonunique",
+        "fraction",
+        "--out-format",
+        "mtx",
+        "--output",
+        &fractional_out,
+    ]);
+    let (code, _, stderr) = run_cli(&[&["count"], &args[..]].concat());
+    assert_success(code, &stderr, "fractional mtx");
+    let matrix = fs::read_to_string(&fractional_mtx).expect("read fractional mtx");
+    assert!(
+        matrix.starts_with("%%MatrixMarket matrix coordinate real general\n"),
+        "{matrix}"
+    );
+    assert!(matrix.contains("1 1 0.5\n"), "{matrix}");
+    assert!(matrix.contains("2 1 0.5\n"), "{matrix}");
+
+    // Integer weights: field type stays `integer`.
+    let integer_mtx = tmp.path().join("amb_int.mtx");
+    let integer_out = path_text(&integer_mtx);
+    let mut args = base.clone();
+    args.extend([
+        "--nonunique",
+        "none",
+        "--out-format",
+        "mtx",
+        "--output",
+        &integer_out,
+    ]);
+    let (code, _, stderr) = run_cli(&[&["count"], &args[..]].concat());
+    assert_success(code, &stderr, "integer mtx");
+    let matrix = fs::read_to_string(&integer_mtx).expect("read integer mtx");
+    assert!(
+        matrix.starts_with("%%MatrixMarket matrix coordinate integer general\n"),
+        "{matrix}"
+    );
+    assert!(matrix.contains("2 1 0\n"), "{matrix}");
+
+    // Sibling table outputs keep the fractional values they always had.
+    let mut args = base.clone();
+    args.extend(["--nonunique", "fraction", "--out-format", "tsv"]);
+    let (code, stdout, stderr) = run_cli(&[&["count"], &args[..]].concat());
+    assert_success(code, &stderr, "fractional tsv");
+    assert!(stdout.contains("A\t0.5\n"), "{stdout}");
+    assert!(stdout.contains("B\t0.5\n"), "{stdout}");
+}

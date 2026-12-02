@@ -27,7 +27,8 @@ them.
 * Compatibility profiles: `htseq` mirrors HTSeq-count 2.0.5 command-line defaults; the
   `featurecounts` subcommand mirrors featureCounts 2.1.1 defaults. The two reference tools
   have **different** defaults (e.g. strandedness), and this crate keeps the profiles separate.
-* Multimapping (`NH`) policy: don't count, count all hits, fractional 1/nh, or deterministic
+* Multimapping (`NH`) policy: don't count, count all hits, fractional 1/n per overlapping
+  feature (HTSeq `--nonunique fraction`; the NH tag does not divide), or deterministic
   seeded pick. A missing `NH` tag is never treated as a confirmed unique alignment.
 * Output: native TSV/CSV, HTSeq-style special counters (`__no_feature`, `__ambiguous`, ...),
   featureCounts-style tables plus `.summary`, MatrixMarket (MEX-style) matrices, plain and

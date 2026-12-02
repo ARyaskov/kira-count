@@ -220,8 +220,11 @@ pub fn decode_record(payload: &[u8]) -> Result<AlignmentRecord> {
     let ref_id = cursor.opt_u32("ref_id")?;
     let pos = cursor.opt_u64("pos")?;
     let mapq = match cursor.byte("mapq")? {
-        0 | 255 => None,
-        value => Some(value),
+        0 => None,
+        1 => Some(cursor.byte("mapq value")?),
+        b => {
+            return Err(Error::Corrupt(format!("invalid presence byte {b} at mapq")));
+        }
     };
     let cigar = match cursor.byte("cigar presence")? {
         0 => None,
@@ -310,7 +313,15 @@ fn push_opt_u64(out: &mut Vec<u8>, value: Option<u64>) {
 }
 
 fn push_opt_u8(out: &mut Vec<u8>, value: Option<u8>) {
-    out.push(value.unwrap_or(0));
+    // Presence marker like the other optional fields: MAPQ 0 is a valid
+    // SAM score and must not collapse into the `None` sentinel byte.
+    match value {
+        None => out.push(0),
+        Some(value) => {
+            out.push(1);
+            out.push(value);
+        }
+    }
 }
 
 fn push_string(out: &mut Vec<u8>, text: &str) -> Result<()> {
@@ -948,6 +959,34 @@ mod tests {
         let mut frame = Vec::new();
         encode_record(&sparse, &mut frame).expect("encode");
         assert_eq!(decode_record(&frame[4..]).expect("decode"), sparse);
+    }
+
+    /// MAPQ 0 is a valid SAM 1.6 score and must survive the external
+    /// partition round-trip; MAPQ 255 is parsed as unavailable (`None`)
+    /// and stays `None`.
+    #[test]
+    fn mapq_zero_round_trips_through_partition_encoding() {
+        let zero = AlignmentRecord {
+            qname: "z".to_string(),
+            mapq: Some(0),
+            ..AlignmentRecord::default()
+        };
+        let mut frame = Vec::new();
+        encode_record(&zero, &mut frame).expect("encode");
+        assert_eq!(decode_record(&frame[4..]).expect("decode").mapq, Some(0));
+
+        let unavailable = AlignmentRecord {
+            qname: "u".to_string(),
+            mapq: None,
+            ..AlignmentRecord::default()
+        };
+        let mut frame = Vec::new();
+        encode_record(&unavailable, &mut frame).expect("encode");
+        assert_eq!(
+            decode_record(&frame[4..]).expect("decode").mapq,
+            None,
+            "unavailable MAPQ stays unavailable"
+        );
     }
 
     #[test]

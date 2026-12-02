@@ -94,7 +94,8 @@ shortcut; use `pos`/`unsorted` when order is unknown).
 All weights are fixed-point integers: `1.0 == SCALE = 1_000_000_000` stored in `i128`.
 
 * A unit assigned to `n` distinct features with alignment multiplicity `nh` gets the
-  **multiplicative weight** `SCALE / (n · nh)`.
+  **multiplicative weight** `SCALE / n` under HTSeq `--nonunique fraction` (the `NH` tag
+  does not divide), and `SCALE / (n · nh)` under the featureCounts-style `--fraction` path.
 * The division is exact only when `n · nh` divides `SCALE`; otherwise the remainder is
   dropped (truncation), which biases totals downward by at most one count unit. There is no
   floating-point renormalization.

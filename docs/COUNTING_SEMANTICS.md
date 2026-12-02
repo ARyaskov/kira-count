@@ -59,8 +59,9 @@ special counter (HTSeq names):
    `--skip-secondary`, `--skip-supplementary`, `--skip-duplicate`, `--skip-qc-fail`. If all
    records of the unit are filtered, the unit is counted in `stats.filtered` and no special
    counter is bumped.
-3. **MAPQ** — records with `MAPQ < --min-mapq` are dropped; **missing MAPQ (255) counts as
-   0**. If all fail → `__too_low_aQual`.
+3. **MAPQ** — records with `MAPQ < --min-mapq` are dropped; **unavailable MAPQ (255) passes
+   the filter**, as in HTSeq 2.0.5 (see docs/COMPATIBILITY.md). If all fail →
+   `__too_low_aQual`.
 4. **Alignment multiplicity (NH)** — `NH > 1` marks the unit multimapping; the policy is
    applied later, at step 10 — except in non-HTSeq profiles with the default `--nonunique
    none`, where the unit is classified `__alignment_not_unique` immediately (real
@@ -112,8 +113,8 @@ Two independent notions, deliberately kept separate:
   unit goes to `__ambiguous` and no feature gets it. `-O/--assign-all` (featureCounts
   semantics) assigns it to every overlapping feature.
 * **Alignment multiplicity (NH)** — the aligner reports several alignments for one read.
-  Policy via `--nonunique`: `none` (default, HTSeq), `all`, `fraction` (1/nh per hit),
-  `random` (one deterministic seeded pick).
+  Policy via `--nonunique`: `none` (default, HTSeq), `all`, `fraction` (1/n per overlapping
+  feature; the NH tag does not divide), `random` (one deterministic seeded pick).
 
 **A missing `NH` tag is not "unique".** Records without `NH` are counted in
 `stats.missing_nh` and their multiplicity is treated as 1 for weighting, but the fact is
@@ -151,12 +152,14 @@ README Status).
 
 ## Fractional and multiplicative weights
 
-A unit assigned to `n` distinct features with effective multiplicity `nh` contributes the
-fixed-point weight `SCALE / (n · nh)` per feature (`SCALE = 1e9`, `i128` arithmetic; exact
-unless `n · nh` does not divide `SCALE`, in which case the remainder truncates — biasing
-downward by at most one count unit). `nh` comes from the `NH` tag; missing `NH` acts as 1.
-Full-weight contributions (`n · nh == 1`) bump the integer vector; everything else the exact
-fixed-point vector.
+A unit assigned to `n` distinct features contributes a fixed-point weight per feature
+(`SCALE = 1e9`, `i128` arithmetic; the division is exact unless the denominator does not
+divide `SCALE`, in which case the remainder truncates — biasing downward by at most one
+count unit). Under `--nonunique fraction` (HTSeq 2.0.5 semantics) the weight is `SCALE / n`
+per overlapping feature: the alignment multiplicity `NH` never divides. Under
+featureCounts-style `--fraction` splitting the weight is `SCALE / (n · nh)`, where `nh`
+comes from the `NH` tag; missing `NH` acts as 1. Full-weight contributions
+(`weight == SCALE`) bump the integer vector; everything else the exact fixed-point vector.
 
 ## Accounting invariants (and why sum(counts) ≠ assigned units)
 
@@ -168,9 +171,10 @@ fixed-point vector.
   units** when `-O` or fractional weighting is active, by design:
   * with `-O` one unit contributes to **several** features — feature-side counts exceed the
     number of units;
-  * with `--fraction` / `--nonunique fraction` one unit's total weight 1 is **split**
-    across features (`SCALE / (n·nh)` each) — feature-side counts sum to the unit count
-    only in exact arithmetic, and truncation can shave up to one count unit overall;
+  * with `--nonunique fraction` one unit's total weight 1 is **split** across features
+    (`SCALE / n` each); with featureCounts-style `--fraction` the weight is
+    `SCALE / (n·nh)` each — feature-side counts sum to the unit count only in exact
+    arithmetic, and truncation can shave up to one count unit overall;
   * with `--nonunique all` one unit contributes full weight to every alignment's hit.
   Conversely, units lost to `__ambiguous` / `__alignment_not_unique` reduce feature-side
   sums below the unit count even in plain `-O`-free runs.

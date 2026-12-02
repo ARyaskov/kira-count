@@ -408,8 +408,15 @@ fn parse_gff3(
     Ok(records)
 }
 
+/// Canonical featureCounts 2.1.1 SAF header columns. A LEADING row whose
+/// five fields match these names (case-insensitive) is a header, not data.
+/// shortcut: reordered or custom header column names are still rejected;
+/// upgrade when real inputs use non-canonical SAF headers.
+const SAF_HEADER: [&str; 5] = ["geneid", "chr", "start", "end", "strand"];
+
 fn parse_saf(lines: Box<dyn BufRead>, alias: Option<&AliasMap>) -> Result<Vec<FeatureRecord>> {
     let mut records = Vec::new();
+    let mut header_checked = false;
     for line in lines.lines() {
         let line = line?;
         let line = line.trim_end_matches(['\r', '\n']);
@@ -417,6 +424,16 @@ fn parse_saf(lines: Box<dyn BufRead>, alias: Option<&AliasMap>) -> Result<Vec<Fe
             continue;
         }
         let fields = tab_fields(line, 5, "SAF")?;
+        if !header_checked {
+            header_checked = true;
+            if fields
+                .iter()
+                .zip(SAF_HEADER)
+                .all(|(field, name)| field.eq_ignore_ascii_case(name))
+            {
+                continue;
+            }
+        }
         let context = format!("SAF record {}", records.len() + 1);
         let (start, end) = one_based_span(fields[2], fields[3], &context)?;
         let strand = parse_strand(fields[4], &context)?;

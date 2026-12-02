@@ -42,7 +42,10 @@
 //! 10. `NonUnique` policy. More than one distinct feature is `Ambiguous`
 //!     (HTSeq semantics), except that `--nonunique fraction`/`all` share
 //!     the unit between all overlapping features while still recording
-//!     `__ambiguous`; `assign_to_all` implements featureCounts `-O`.
+//!     `__ambiguous`, and `--nonunique random` scores exactly ONE
+//!     candidate deterministically (HTSeq 2.0.5: counted as ambiguous AND
+//!     ALSO counted uniformly at random to one of the features);
+//!     `assign_to_all` implements featureCounts `-O`.
 
 use std::collections::BTreeMap;
 
@@ -597,11 +600,16 @@ pub fn assign(
     }
     // HTSeq 2.0.5 `_update_feature_set_counts` counts a multi-feature
     // overlap in every overlapping feature (`fraction`: 1/len(fs) each)
-    // and still records `__ambiguous`; the bare-ambiguous early return
-    // only applies to the other policies.
+    // and still records `__ambiguous`; `--nonunique random` also keeps
+    // the unit scored (it picks one candidate below) and still records
+    // `__ambiguous`. The bare-ambiguous early return only applies to the
+    // other policies.
     let share_between_features = n_features > 1
         && !filters.assign_to_all
-        && matches!(cfg.nonunique, NonUnique::Fraction | NonUnique::All);
+        && matches!(
+            cfg.nonunique,
+            NonUnique::Fraction | NonUnique::All | NonUnique::Random
+        );
     if n_features > 1 && !filters.assign_to_all && !share_between_features {
         stats.ambiguous += 1;
         return Assignment {
@@ -624,7 +632,15 @@ pub fn assign(
     } else {
         SCALE
     };
-    let contributions = if multimapping && cfg.nonunique == NonUnique::Random {
+    // `--nonunique random` (HTSeq 2.0.5): the unit counts exactly once —
+    // scored deterministically to ONE candidate from (seed, QNAME) — for
+    // both NH>1 multimappers and multi-feature overlaps. With `-O`
+    // (assign_to_all) a unique-NH multi-feature overlap keeps the
+    // featureCounts all-features contract; only a multimapper still
+    // resolves to one hit.
+    let contributions = if cfg.nonunique == NonUnique::Random
+        && (multimapping || (n_features > 1 && !filters.assign_to_all))
+    {
         let picked = random_pick(&fragment.qname, cfg.seed, candidates.len());
         vec![(candidates[picked].0, SCALE)]
     } else {
@@ -1192,6 +1208,44 @@ mod tests {
         let second = assign(&fragment("r", vec![rec]), &index, &header, &cfg, &mut stats);
         assert_eq!(first.contributions, second.contributions);
         assert_eq!(first.contributions[0].1, SCALE);
+    }
+
+    /// `--nonunique random` scores a unit ambiguous between distinct
+    /// features (NH=1) to exactly ONE candidate at full weight while
+    /// still recording `__ambiguous` (HTSeq 2.0.5: counted as ambiguous
+    /// AND ALSO counted uniformly at random to one of the features).
+    /// Different QNAMEs must not all collapse onto the same candidate.
+    #[test]
+    fn random_scores_ambiguous_unit_to_one_feature() {
+        let records = vec![
+            feature("A", "chr0", Strand::Unknown, vec![iv(0, 50)]),
+            feature("B", "chr0", Strand::Unknown, vec![iv(60, 110)]),
+        ];
+        let index = FeatureIndex::build(&records).expect("index");
+        let header = header_for(&index);
+        let mut cfg = native();
+        cfg.nonunique = NonUnique::Random;
+        cfg.seed = 0;
+        let mut picks = BTreeSet::new();
+        for qname in ["r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8"] {
+            let mut stats = Stats::default();
+            let a = assign(
+                &fragment(qname, vec![record(qname, 0, Some(0), Some(45), "25M")]),
+                &index,
+                &header,
+                &cfg,
+                &mut stats,
+            );
+            assert_eq!(a.status, AssignmentStatus::Ambiguous, "qname {qname}");
+            assert_eq!(stats.ambiguous, 1, "qname {qname}");
+            assert_eq!(a.contributions.len(), 1, "random picks one candidate");
+            assert_eq!(a.contributions[0].1, SCALE);
+            picks.insert(a.contributions[0].0);
+        }
+        assert!(
+            picks.len() > 1,
+            "different QNAMEs must not all collapse to the same feature: {picks:?}"
+        );
     }
 
     #[test]
