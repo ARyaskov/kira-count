@@ -480,7 +480,13 @@ pub fn assign(
         };
         if let Some(chr_id) = index.chr_id(name) {
             match cigar.aligned_blocks(pos) {
-                Ok(blocks) => blocks_by_chr.entry(chr_id).or_default().extend(blocks),
+                // A CIGAR without reference-covering ops (only S/I/H/P)
+                // aligns zero reference bases; an empty entry would later
+                // index an empty merged block list.
+                Ok(blocks) if !blocks.is_empty() => {
+                    blocks_by_chr.entry(chr_id).or_default().extend(blocks)
+                }
+                Ok(_) => {}
                 Err(message) => stats
                     .warnings
                     .push(format!("read `{}`: {message}", fragment.qname)),
@@ -816,6 +822,26 @@ mod tests {
         assert!(a.contributions.is_empty());
         assert_eq!(stats.no_feature, 1);
         assert_eq!(stats.total_units, 1);
+    }
+
+    #[test]
+    fn cigar_without_reference_ops_gives_no_feature() {
+        let index = single_feature_index();
+        let header = header_for(&index);
+        let mut stats = Stats::default();
+        // `10S` consumes no reference bases (only S/I/H/P): the read must
+        // not panic and must not be assigned to any feature.
+        let a = assign(
+            &fragment("r", vec![record("r", 0, Some(0), Some(0), "10S")]),
+            &index,
+            &header,
+            &native(),
+            &mut stats,
+        );
+        assert_eq!(a.status, AssignmentStatus::NoFeature);
+        assert!(a.contributions.is_empty());
+        assert_eq!(stats.no_feature, 1);
+        assert_eq!(stats.assigned, 0);
     }
 
     #[test]
