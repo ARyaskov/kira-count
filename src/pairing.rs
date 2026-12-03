@@ -86,6 +86,10 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// One packed CIGAR op is a 4-bit BAM code plus a 28-bit length, mirroring
+/// BAM; this is the largest length a single word can carry.
+const MAX_CIGAR_OP_LEN: u32 = (1 << 28) - 1;
+
 /// Encodes one record as a length-prefixed frame appended to `out`
 /// (`u32` payload length, then the payload). All integers are
 /// little-endian.
@@ -103,11 +107,25 @@ pub fn encode_record(record: &AlignmentRecord, out: &mut Vec<u8>) -> Result<()> 
         None => payload.push(0),
         Some(cigar) => {
             payload.push(1);
-            let len = u32::try_from(cigar.0.len())
-                .map_err(|_| Error::Format("CIGAR op count exceeds u32".to_string()))?;
+            // Lengths above the 28-bit limit are split into consecutive
+            // chunks; identical neighboring ops merge back downstream, so
+            // this stays semantically lossless.
+            let total: u64 = cigar
+                .0
+                .iter()
+                .map(|&(_, op_len)| u64::from(op_len.div_ceil(MAX_CIGAR_OP_LEN)))
+                .sum();
+            let len = u32::try_from(total)
+                .map_err(|_| Error::Format("packed CIGAR op count exceeds u32".to_string()))?;
             payload.extend_from_slice(&len.to_le_bytes());
             for (op, op_len) in &cigar.0 {
-                let word = (*op_len << 4) | u32::from(bam_code(*op));
+                let mut remaining = *op_len;
+                while remaining > MAX_CIGAR_OP_LEN {
+                    let word = (MAX_CIGAR_OP_LEN << 4) | u32::from(bam_code(*op));
+                    payload.extend_from_slice(&word.to_le_bytes());
+                    remaining -= MAX_CIGAR_OP_LEN;
+                }
+                let word = (remaining << 4) | u32::from(bam_code(*op));
                 payload.extend_from_slice(&word.to_le_bytes());
             }
         }
@@ -959,6 +977,53 @@ mod tests {
         let mut frame = Vec::new();
         encode_record(&sparse, &mut frame).expect("encode");
         assert_eq!(decode_record(&frame[4..]).expect("decode"), sparse);
+    }
+
+    /// A CIGAR op longer than the packed 28-bit BAM word limit must survive
+    /// the partition encoding split (not silently truncate to 0), with the
+    /// decoded CIGAR semantically equal even though the op Vec differs.
+    #[test]
+    fn oversized_cigar_op_round_trips_semantically() {
+        let mut record = AlignmentRecord {
+            qname: "big".to_string(),
+            cigar: Some(Cigar::parse_sam("268435456M").expect("cigar")),
+            ..AlignmentRecord::default()
+        };
+        let mut frame = Vec::new();
+        encode_record(&record, &mut frame).expect("encode");
+        let decoded = decode_record(&frame[4..]).expect("decode");
+        let decoded_cigar = decoded.cigar.expect("decoded cigar");
+        let original = record.cigar.expect("original cigar").clone();
+        // Splitting is lossless: total length preserved, spans identical.
+        assert_eq!(
+            decoded_cigar.0.iter().map(|&(_, l)| l).sum::<u32>(),
+            1 << 28,
+            "decoded op lengths must sum to the original"
+        );
+        assert_eq!(
+            decoded_cigar.reference_span().expect("span"),
+            original.reference_span().expect("span")
+        );
+        assert_eq!(
+            decoded_cigar.query_span().expect("span"),
+            original.query_span().expect("span")
+        );
+        assert_eq!(
+            decoded_cigar.covered_bases().expect("covered"),
+            original.covered_bases().expect("covered")
+        );
+        assert_eq!(
+            decoded_cigar.aligned_blocks(100).expect("blocks"),
+            original.aligned_blocks(100).expect("blocks")
+        );
+        assert_eq!(decoded_cigar.aligned_blocks(0).expect("blocks").len(), 1);
+
+        // Exactly at the limit: no split, raw op Vec unchanged.
+        record.cigar = Some(Cigar::parse_sam("268435455M").expect("cigar"));
+        frame.clear();
+        encode_record(&record, &mut frame).expect("encode");
+        let decoded = decode_record(&frame[4..]).expect("decode");
+        assert_eq!(decoded.cigar, record.cigar);
     }
 
     /// MAPQ 0 is a valid SAM 1.6 score and must survive the external
