@@ -491,17 +491,21 @@ fn parse_bed(
             Some(text) => parse_strand(text, &context)?,
             None => Strand::Unknown,
         };
-        let blocks = match format {
-            AnnotationFormat::Bed12 => {
-                if fields.len() != 12 {
-                    return Err(Error::Format(format!(
-                        "{context}: BED12 expects 12 columns, found {}",
-                        fields.len()
-                    )));
-                }
-                parse_bed12_blocks(start, end, fields[9], fields[10], fields[11], &context)?
+        let blocks = if format == AnnotationFormat::Bed12 {
+            if fields.len() != 12 {
+                return Err(Error::Format(format!(
+                    "{context}: BED12 expects 12 columns, found {}",
+                    fields.len()
+                )));
             }
-            _ => vec![Interval::new(start, end)?],
+            parse_bed12_blocks(start, end, fields[9], fields[10], fields[11], &context)?
+        } else if fields.len() >= 12 {
+            // A 12-column record in a bed/bed6/bed3 stream still carries
+            // BED12 block structure; treating it as a full span would
+            // silently count intronic reads.
+            parse_bed12_blocks(start, end, fields[9], fields[10], fields[11], &context)?
+        } else {
+            vec![Interval::new(start, end)?]
         };
         records.push(FeatureRecord {
             group_id: group_id.to_string(),

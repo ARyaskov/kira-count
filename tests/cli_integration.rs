@@ -2001,3 +2001,200 @@ fn mtx_field_type_matches_value_type() {
     assert!(stdout.contains("A\t0.5\n"), "{stdout}");
     assert!(stdout.contains("B\t0.5\n"), "{stdout}");
 }
+
+/// Regression: reads must match annotation chromosomes BY NAME, never by
+/// @SQ header position. The feature index interns chromosome names in
+/// sorted order (`chr1, chr10, chr2`), so a natural @SQ order that
+/// diverges from the sorted order must not swap counts between
+/// chromosomes.
+#[test]
+fn count_matches_chromosomes_by_name_not_header_position() {
+    let tmp = TempDir::new("chr-names");
+    let gtf = tmp.path().join("chr.gtf");
+    fs::write(
+        &gtf,
+        concat!(
+            "chr1\tfixture\texon\t1\t100\t.\t+\t.\tgene_id \"G1\";\n",
+            "chr2\tfixture\texon\t1\t100\t.\t+\t.\tgene_id \"G2\";\n",
+            "chr10\tfixture\texon\t1\t100\t.\t+\t.\tgene_id \"G10\";\n",
+        ),
+    )
+    .expect("write chr.gtf");
+    let gtf = path_text(&gtf);
+    let seq = "A".repeat(25);
+    let qual = "I".repeat(25);
+    let sam_text = |order: [&str; 3]| {
+        format!(
+            concat!(
+                "@HD\tVN:1.6\n",
+                "@SQ\tSN:{0}\tLN:1000\n",
+                "@SQ\tSN:{1}\tLN:1000\n",
+                "@SQ\tSN:{2}\tLN:1000\n",
+                "r1\t0\tchr1\t1\t60\t25M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "r2a\t0\tchr2\t1\t60\t25M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "r2b\t0\tchr2\t30\t60\t25M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "r10a\t0\tchr10\t1\t60\t25M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "r10b\t0\tchr10\t30\t60\t25M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "r10c\t0\tchr10\t60\t60\t25M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+            ),
+            order[0],
+            order[1],
+            order[2],
+            seq = seq,
+            qual = qual
+        )
+    };
+    // Natural order diverges from the sorted index; the reordered control
+    // must give identical counts (header-order independence).
+    for (name, text) in [
+        ("natural", sam_text(["chr1", "chr2", "chr10"])),
+        ("control", sam_text(["chr1", "chr10", "chr2"])),
+    ] {
+        let sam = tmp.path().join(format!("chr-{name}.sam"));
+        fs::write(&sam, &text).expect("write sam");
+        let bam = tmp.path().join(format!("chr-{name}.bam"));
+        fs::write(&bam, sam_to_bam(&text)).expect("write bam");
+
+        let expected_count = "G1\t1\nG10\t3\nG2\t2\n";
+        let out = tmp.path().join(format!("count-{name}.tsv"));
+        let (code, _, stderr) = run_count_cli(&path_text(&sam), &gtf, &out);
+        assert_success(code, &stderr, "count on sam");
+        assert_eq!(
+            fs::read_to_string(&out).expect("count output"),
+            expected_count,
+            "sam {name}"
+        );
+        let out = tmp.path().join(format!("count-bam-{name}.tsv"));
+        let (code, _, stderr) = run_count_cli(&path_text(&bam), &gtf, &out);
+        assert_success(code, &stderr, "count on bam");
+        assert_eq!(
+            fs::read_to_string(&out).expect("count output"),
+            expected_count,
+            "bam {name}"
+        );
+
+        let (code, stdout, stderr) = run_cli(&["htseq", &path_text(&sam), &gtf]);
+        assert_success(code, &stderr, "htseq");
+        assert_eq!(
+            stdout,
+            concat!(
+                "G1\t1\n",
+                "G10\t3\n",
+                "G2\t2\n",
+                "__no_feature\t0\n",
+                "__ambiguous\t0\n",
+                "__too_low_aQual\t0\n",
+                "__not_aligned\t0\n",
+                "__alignment_not_unique\t0\n",
+            ),
+            "htseq {name}"
+        );
+
+        let counts = tmp.path().join(format!("fc-{name}.txt"));
+        let (code, _, stderr) = run_cli(&[
+            "featurecounts",
+            "-a",
+            &gtf,
+            "-o",
+            &path_text(&counts),
+            &path_text(&sam),
+        ]);
+        assert_success(code, &stderr, "featurecounts");
+        let table = fs::read_to_string(&counts).expect("featurecounts table");
+        assert!(table.contains("G1\tchr1\t1\t100\t+\t100\t1"), "{table}");
+        assert!(table.contains("G2\tchr2\t1\t100\t+\t100\t2"), "{table}");
+        assert!(table.contains("G10\tchr10\t1\t100\t+\t100\t3"), "{table}");
+    }
+}
+
+/// Regression: a 12-column BED record must use its block columns
+/// (blockCount/blockSizes/blockStarts) — not the full
+/// chromStart..chromEnd span — regardless of whether `--format bed` was
+/// selected explicitly or the format was auto-detected from the `.bed`
+/// extension. Six-column BED records keep full-span semantics.
+#[test]
+fn bed12_records_use_block_structure() {
+    let tmp = TempDir::new("bed12");
+    let bed12 = tmp.path().join("blocks.bed");
+    fs::write(
+        &bed12,
+        "chr1\t1000\t2100\tGX\t0\t+\t1000\t2100\t0\t2\t100,100\t0,1000\n",
+    )
+    .expect("write blocks.bed");
+    let bed6 = tmp.path().join("full.bed");
+    fs::write(&bed6, "chr1\t1000\t2100\tGX\t0\t+\n").expect("write full.bed");
+    let seq = "A".repeat(50);
+    let qual = "I".repeat(50);
+    let sam = tmp.path().join("blocks.sam");
+    fs::write(
+        &sam,
+        format!(
+            concat!(
+                "@HD\tVN:1.6\n",
+                "@SQ\tSN:chr1\tLN:3000\n",
+                // Block 1: [1000, 1100).
+                "b1\t0\tchr1\t1001\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                // Block 2: [2000, 2100).
+                "b2\t0\tchr1\t2001\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                // Intron: [1500, 1550) touches no block.
+                "in\t0\tchr1\t1501\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+            ),
+            seq = seq,
+            qual = qual
+        ),
+    )
+    .expect("write blocks.sam");
+    let sam = path_text(&sam);
+
+    // Auto-detected format: GX = 2, the intron read is no_feature.
+    let (code, stdout, stderr) = run_cli(&["htseq", &sam, &path_text(&bed12)]);
+    assert_success(code, &stderr, "htseq bed12 auto-detect");
+    assert_eq!(
+        stdout,
+        concat!(
+            "GX\t2\n",
+            "__no_feature\t1\n",
+            "__ambiguous\t0\n",
+            "__too_low_aQual\t0\n",
+            "__not_aligned\t0\n",
+            "__alignment_not_unique\t0\n",
+        )
+    );
+
+    // Explicit `--format bed` must behave identically.
+    let out = tmp.path().join("bed12-count.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--annotation",
+        &path_text(&bed12),
+        "--format",
+        "bed",
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "count bed12 with --format bed");
+    assert_eq!(fs::read_to_string(&out).expect("count output"), "GX\t2\n");
+
+    // Explicit `--format bed12` must be accepted with the same result.
+    let out = tmp.path().join("bed12-explicit-count.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--annotation",
+        &path_text(&bed12),
+        "--format",
+        "bed12",
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "count bed12 with --format bed12");
+    assert_eq!(fs::read_to_string(&out).expect("count output"), "GX\t2\n");
+
+    // A 6-column BED keeps full-span semantics: all three reads hit GX.
+    let (code, stdout, stderr) = run_cli(&["htseq", &sam, &path_text(&bed6)]);
+    assert_success(code, &stderr, "htseq bed6");
+    assert!(stdout.starts_with("GX\t3\n"), "{stdout}");
+}

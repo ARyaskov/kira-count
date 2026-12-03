@@ -471,11 +471,20 @@ pub fn assign(
         else {
             continue;
         };
-        match cigar.aligned_blocks(pos) {
-            Ok(blocks) => blocks_by_chr.entry(ref_id).or_default().extend(blocks),
-            Err(message) => stats
-                .warnings
-                .push(format!("read `{}`: {message}", fragment.qname)),
+        // The @SQ header order and the index's sorted chromosome interning
+        // are different id spaces: match the reference BY NAME. A
+        // chromosome present in the header but absent from the annotation
+        // contributes no features.
+        let Some(name) = header.ref_names.get(ref_id as usize) else {
+            continue;
+        };
+        if let Some(chr_id) = index.chr_id(name) {
+            match cigar.aligned_blocks(pos) {
+                Ok(blocks) => blocks_by_chr.entry(chr_id).or_default().extend(blocks),
+                Err(message) => stats
+                    .warnings
+                    .push(format!("read `{}`: {message}", fragment.qname)),
+            }
         }
     }
     if unknown_ref {

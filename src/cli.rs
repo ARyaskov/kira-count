@@ -92,7 +92,7 @@ enum Command {
         /// Grouping attribute
         #[arg(long, value_name = "ATTR", default_value = "gene_id")]
         group_by: String,
-        /// Annotation format (gtf, gff3, bed, saf); detected from the file name when omitted
+        /// Annotation format (gtf, gff3, bed, bed3, bed12, saf); detected from the file name when omitted
         #[arg(long, value_name = "FORMAT")]
         format: Option<String>,
         /// Genomic bin size in bases
@@ -269,7 +269,7 @@ struct CountArgs {
     /// Grouping attribute
     #[arg(long = "group-by", value_name = "ATTR", default_value = "gene_id")]
     group_by: String,
-    /// Annotation format (gtf, gff3, bed, saf); detected from the file name when omitted
+    /// Annotation format (gtf, gff3, bed, bed3, bed12, saf); detected from the file name when omitted
     #[arg(long, value_name = "FORMAT")]
     format: Option<String>,
     /// Chromosome-name alias table (`from<TAB>to` per line)
@@ -1506,9 +1506,11 @@ fn parse_annotation_format(name: &str) -> Result<AnnotationFormat> {
         "gtf" => Ok(AnnotationFormat::Gtf),
         "gff3" | "gff" => Ok(AnnotationFormat::Gff3),
         "bed" => Ok(AnnotationFormat::Bed6),
+        "bed3" => Ok(AnnotationFormat::Bed3),
+        "bed12" => Ok(AnnotationFormat::Bed12),
         "saf" => Ok(AnnotationFormat::Saf),
         other => Err(Error::Config(format!(
-            "unknown annotation format `{other}`: expected gtf, gff3, bed or saf"
+            "unknown annotation format `{other}`: expected gtf, gff3, bed, bed3, bed12 or saf"
         ))),
     }
 }
