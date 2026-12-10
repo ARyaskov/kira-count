@@ -11,7 +11,7 @@ use flate2::Compression;
 use crate::VERSION;
 use crate::aggregate::Counter;
 use crate::alignment::{Reader, ReaderKind, SamFlags};
-use crate::annotation::{self, AnnotationFormat, FeatureRecord};
+use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
 use crate::compatibility::{featurecounts_config, htseq_config, htseq_mode, htseq_stranded};
 use crate::counting::{CountingConfig, CountingUnit, Filters, NonUnique, Stats, Strandedness};
 use crate::error::{Error, Result};
@@ -80,6 +80,10 @@ enum Command {
         /// Genomic bin size in bases
         #[arg(long, value_name = "N", default_value_t = kci::DEFAULT_BIN_SIZE)]
         bin_size: u32,
+        /// Chromosome-name alias table (`from<TAB>to` per line); the
+        /// resolved names are baked into the index
+        #[arg(long, value_name = "PATH")]
+        alias_map: Option<PathBuf>,
     },
     /// Count alignment records against features.
     Count {
@@ -246,16 +250,16 @@ struct CountArgs {
     #[arg(long, value_name = "PATH")]
     index: Option<PathBuf>,
     /// Feature type filter
-    #[arg(long = "feature", value_name = "TYPE", default_value = "exon")]
-    feature_type: String,
+    #[arg(long = "feature", visible_alias = "feature-type", value_name = "TYPE")]
+    feature_type: Option<String>,
     /// Grouping attribute
-    #[arg(long = "group-by", value_name = "ATTR", default_value = "gene_id")]
-    group_by: String,
+    #[arg(long = "group-by", value_name = "ATTR")]
+    group_by: Option<String>,
     /// Annotation format (gtf, gff3, bed, bed3, bed12, saf); detected from the file name when omitted
     #[arg(long, value_name = "FORMAT")]
     format: Option<String>,
     /// Chromosome-name alias table (`from<TAB>to` per line)
-    #[arg(long = "alias-map", value_name = "PATH")]
+    #[arg(long = "alias-map", value_name = "PATH", conflicts_with = "index")]
     alias_map: Option<PathBuf>,
     /// Which records form one counting unit
     #[arg(long, value_enum, default_value_t = UnitArg::Fragment)]
@@ -400,6 +404,7 @@ pub fn entry() -> Result<()> {
             group_by,
             format,
             bin_size,
+            alias_map,
         } => cmd_index(
             &annotation,
             &output,
@@ -407,6 +412,7 @@ pub fn entry() -> Result<()> {
             &group_by,
             format.as_deref(),
             bin_size,
+            alias_map.as_deref(),
         ),
         Command::Count {
             args,
@@ -489,12 +495,17 @@ fn cmd_index(
     group_by: &str,
     format: Option<&str>,
     bin_size: u32,
+    alias_map: Option<&Path>,
 ) -> Result<()> {
     let resolved = match format {
         Some(name) => parse_annotation_format(name)?,
         None => AnnotationFormat::detect(annotation)?,
     };
-    let records = annotation::parse(annotation, resolved, feature_type, group_by, None)?;
+    // Aliases are resolved once at build time and baked into the stored
+    // chromosome names; `count --index` needs no alias table (and one is
+    // rejected there via the --alias-map/--index conflict).
+    let alias = alias_map.map(AliasMap::from_file).transpose()?;
+    let records = annotation::parse(annotation, resolved, feature_type, group_by, alias.as_ref())?;
     let params = BuildParams {
         feature_type: feature_type.to_string(),
         group_by: group_by.to_string(),
@@ -699,7 +710,9 @@ fn cmd_benchmark(records: u64, globals: &Globals) -> Result<()> {
         alias_map: None,
         annotation_format: None,
         feature_type: String::new(),
+        feature_type_explicit: false,
         group_by: String::new(),
+        group_by_explicit: false,
         alignment_format: None,
         unit: config.unit,
         mode: config.mode,
@@ -827,7 +840,9 @@ fn cmd_htseq(
         alias_map: None,
         annotation_format: None,
         feature_type: feature_type.to_string(),
+        feature_type_explicit: false,
         group_by: idattr.to_string(),
+        group_by_explicit: false,
         alignment_format,
         unit: config.unit,
         mode,
@@ -946,7 +961,9 @@ fn cmd_featurecounts(
         alias_map: None,
         annotation_format: None,
         feature_type: feature_type.to_string(),
+        feature_type_explicit: false,
         group_by: group_by.to_string(),
+        group_by_explicit: false,
         alignment_format: None,
         unit,
         mode: config.mode,
@@ -1044,8 +1061,14 @@ fn count_params(
         annotation_format: args.format.clone(),
         feature_type: feature_type
             .map(str::to_string)
-            .unwrap_or_else(|| args.feature_type.clone()),
-        group_by: args.group_by.clone(),
+            .or_else(|| args.feature_type.clone())
+            .unwrap_or_else(|| "exon".to_string()),
+        feature_type_explicit: feature_type.is_some() || args.feature_type.is_some(),
+        group_by: args
+            .group_by
+            .clone()
+            .unwrap_or_else(|| "gene_id".to_string()),
+        group_by_explicit: args.group_by.is_some(),
         alignment_format: None,
         unit: unit_from_arg(args.unit),
         mode: mode_from_arg(args.mode),

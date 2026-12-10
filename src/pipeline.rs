@@ -43,6 +43,11 @@ pub struct CountParams {
     pub feature_type: String,
     /// Grouping attribute.
     pub group_by: String,
+    /// Gates the KCI `count --index` cross-check so it fires only on
+    /// explicitly-provided flags, not clap defaults.
+    pub feature_type_explicit: bool,
+    /// See [`CountParams::feature_type_explicit`].
+    pub group_by_explicit: bool,
     /// Alignment format hint (`sam`/`bam`); auto-detected when `None`.
     pub alignment_format: Option<String>,
     /// Counting unit.
@@ -310,6 +315,38 @@ fn load_features(params: &CountParams) -> Result<(Vec<FeatureRecord>, FeatureInd
     if let Some(index_path) = &params.index {
         let bytes = fs::read(index_path)?;
         let kci_index = kci::load(&bytes)?;
+        // The stored build parameters are authoritative: the cached
+        // features were parsed with them, so a conflicting CLI flag would
+        // silently ask a question the index cannot answer.
+        if params.feature_type_explicit && kci_index.feature_type() != params.feature_type {
+            return Err(Error::Config(format!(
+                "--feature-type {} conflicts with the KCI index built with --feature-type {}; \
+                 rebuild the index or pass the matching --feature-type",
+                params.feature_type,
+                kci_index.feature_type(),
+            )));
+        }
+        if params.group_by_explicit && kci_index.group_by() != params.group_by {
+            return Err(Error::Config(format!(
+                "--group-by {} conflicts with the KCI index built with --group-by {}; \
+                 rebuild the index or pass the matching --group-by",
+                params.group_by,
+                kci_index.group_by(),
+            )));
+        }
+        if let Some(format) = &params.annotation_format {
+            // Canonicalize the CLI name (`bed3`, `GTF`, ...) the same way
+            // the annotation path would before comparing.
+            let canonical = annotation_format_name(parse_annotation_format(format)?);
+            if canonical != kci_index.format() {
+                return Err(Error::Config(format!(
+                    "--format {} conflicts with the KCI index built from format {}; \
+                     rebuild the index or pass the matching --format",
+                    canonical,
+                    kci_index.format(),
+                )));
+            }
+        }
         let fingerprint = format!("kci-{:016x}", kci_index.content_fingerprint());
         let index = kci_index.into_feature_index();
         return Ok((Vec::new(), index, fingerprint));

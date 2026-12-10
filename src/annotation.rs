@@ -151,7 +151,7 @@ pub fn parse(
         AnnotationFormat::Gff3 => parse_gff3(lines, feature_type, group_by, alias),
         AnnotationFormat::Saf => parse_saf(lines, alias),
         AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
-            parse_bed(lines, format, feature_type)
+            parse_bed(lines, format, feature_type, alias)
         }
     }
 }
@@ -456,6 +456,7 @@ fn parse_bed(
     lines: Box<dyn BufRead>,
     format: AnnotationFormat,
     feature_type: &str,
+    alias: Option<&AliasMap>,
 ) -> Result<Vec<FeatureRecord>> {
     let mut records = Vec::new();
     for line in lines.lines() {
@@ -509,7 +510,7 @@ fn parse_bed(
         };
         records.push(FeatureRecord {
             group_id: group_id.to_string(),
-            chr: fields[0].to_string(),
+            chr: apply_alias(alias, fields[0].to_string()),
             start,
             end,
             strand,

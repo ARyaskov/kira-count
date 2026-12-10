@@ -1185,6 +1185,24 @@ impl KciIndex {
     pub fn params_fingerprint(&self) -> u64 {
         self.params_fingerprint
     }
+
+    /// The stored build `group_by` attribute (authoritative for
+    /// `count --index --group-by` cross-checks).
+    pub fn group_by(&self) -> &str {
+        &self.content.param_group_by
+    }
+
+    /// The stored build `feature_type` filter (authoritative for
+    /// `count --index --feature-type` cross-checks).
+    pub fn feature_type(&self) -> &str {
+        &self.content.param_feature_type
+    }
+
+    /// The stored build annotation-format name (authoritative for
+    /// `count --index --format` cross-checks).
+    pub fn format(&self) -> &str {
+        &self.content.param_format
+    }
 }
 
 #[cfg(test)]

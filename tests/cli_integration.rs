@@ -2281,3 +2281,777 @@ fn bed12_records_use_block_structure() {
     assert_success(code, &stderr, "htseq bed6");
     assert!(stdout.starts_with("GX\t3\n"), "{stdout}");
 }
+
+/// The alias table applies to every annotation input, including BED
+/// (3/6/12 columns): README documents alias support for the whole
+/// annotation input surface. Regression: `parse_bed` ignored `--alias-map`,
+/// so a BED feature on a non-aliased chromosome silently counted 0.
+/// Controls: matching-name BED without alias, GTF, GFF3 and SAF with alias.
+#[test]
+fn bed_alias_map_applies_to_all_bed_layouts() {
+    let tmp = TempDir::new("bed-alias");
+    let sam = tmp.path().join("reads.sam");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\tSO:coordinate\n",
+            "@SQ\tSN:chr1\tLN:4000\n",
+            "r1\t0\tchr1\t101\t30\t10M\t*\t0\t0\tAAAAAAAAAA\tIIIIIIIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write reads.sam");
+    let alias = tmp.path().join("alias.tsv");
+    fs::write(&alias, "1\tchr1\n").expect("write alias.tsv");
+    let reads = path_text(&sam);
+    let alias = path_text(&alias);
+
+    let layouts: &[(&str, &str, &str)] = &[
+        (
+            "bed3",
+            "1\t100\t200\tG1\n",
+            "--format bed3 must apply the alias",
+        ),
+        (
+            "ann.bed",
+            "1\t100\t200\tG1\t0\t+\n",
+            "--format bed (BED6) must apply the alias",
+        ),
+        (
+            "ann.bed12",
+            "1\t100\t400\tG1\t0\t+\t100\t400\t0\t2\t50,100,\t0,150,\n",
+            "--format bed12 must apply the alias",
+        ),
+    ];
+    for (name, contents, context) in layouts {
+        let bed = tmp.path().join(name);
+        fs::write(&bed, contents).expect("write bed fixture");
+        let format = if name.ends_with(".bed12") {
+            "bed12"
+        } else if name.ends_with(".bed") {
+            "bed"
+        } else {
+            *name
+        };
+        let out = tmp.path().join(format!("{name}-count.tsv"));
+        let (code, _, stderr) = run_cli(&[
+            "count",
+            "--bam",
+            &reads,
+            "--annotation",
+            &path_text(&bed),
+            "--format",
+            format,
+            "--alias-map",
+            &alias,
+            "--output",
+            &path_text(&out),
+        ]);
+        assert_success(code, &stderr, context);
+        assert_eq!(
+            fs::read_to_string(&out).expect("count output"),
+            "G1\t1\n",
+            "{context}"
+        );
+    }
+
+    // Controls: matching names without alias, and the other formats, keep
+    // counting the read (no regression from the alias fix).
+    let direct = tmp.path().join("direct.bed");
+    fs::write(&direct, "chr1\t100\t200\tG1\t0\t+\n").expect("write direct.bed");
+    let out = tmp.path().join("direct-count.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &reads,
+        "--annotation",
+        &path_text(&direct),
+        "--format",
+        "bed",
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "BED without alias");
+    assert_eq!(fs::read_to_string(&out).expect("count output"), "G1\t1\n");
+
+    let gtf = tmp.path().join("ann.gtf");
+    fs::write(&gtf, "1\tsrc\texon\t101\t200\t.\t+\t.\tgene_id \"G1\";\n").expect("write gtf");
+    let out = tmp.path().join("gtf-count.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &reads,
+        "--annotation",
+        &path_text(&gtf),
+        "--alias-map",
+        &alias,
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "GTF with alias");
+    assert_eq!(fs::read_to_string(&out).expect("count output"), "G1\t1\n");
+
+    let gff3 = tmp.path().join("ann.gff3");
+    fs::write(&gff3, "1\tsrc\texon\t101\t200\t.\t+\t.\tID=e1;gene_id=G1\n").expect("write gff3");
+    let out = tmp.path().join("gff3-count.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &reads,
+        "--annotation",
+        &path_text(&gff3),
+        "--format",
+        "gff3",
+        "--alias-map",
+        &alias,
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "GFF3 with alias");
+    assert_eq!(fs::read_to_string(&out).expect("count output"), "G1\t1\n");
+
+    let saf = tmp.path().join("ann.saf");
+    fs::write(
+        &saf,
+        "GeneID\tChr\tStart\tEnd\tStrand\nG1\t1\t101\t200\t+\n",
+    )
+    .expect("write saf");
+    let out = tmp.path().join("saf-count.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &reads,
+        "--annotation",
+        &path_text(&saf),
+        "--format",
+        "saf",
+        "--alias-map",
+        &alias,
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "SAF with alias");
+    assert_eq!(fs::read_to_string(&out).expect("count output"), "G1\t1\n");
+}
+
+/// `index` accepts `--alias-map` and bakes the aliases into the KCI, so
+/// `count --index` counts aliased chromosomes without any runtime flag.
+/// `count --index --alias-map` is rejected explicitly (the index already
+/// carries resolved names) instead of being silently ignored, and the KCI
+/// round-trip equals counting via `--annotation`.
+#[test]
+fn index_alias_map_bakes_into_kci_and_conflicting_flags_rejected() {
+    let tmp = TempDir::new("index-alias");
+    let sam = tmp.path().join("reads.sam");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\tSO:coordinate\n",
+            "@SQ\tSN:chr1\tLN:4000\n",
+            "r1\t0\tchr1\t101\t30\t10M\t*\t0\t0\tAAAAAAAAAA\tIIIIIIIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write reads.sam");
+    let bed = tmp.path().join("ann.bed");
+    fs::write(&bed, "1\t100\t200\tG1\t0\t+\n").expect("write ann.bed");
+    let alias = tmp.path().join("alias.tsv");
+    fs::write(&alias, "1\tchr1\n").expect("write alias.tsv");
+    let sam = path_text(&sam);
+    let bed = path_text(&bed);
+    let alias = path_text(&alias);
+
+    // An index built WITHOUT the alias stores the raw `1` chromosome and
+    // counts 0 — proof that the baked alias is what changes the result.
+    let plain_kci = tmp.path().join("plain.kci");
+    let (code, _, stderr) = run_cli(&[
+        "index",
+        "--annotation",
+        &bed,
+        "--format",
+        "bed",
+        "--output",
+        &path_text(&plain_kci),
+    ]);
+    assert_success(code, &stderr, "index without alias");
+    let out = tmp.path().join("plain-count.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&plain_kci),
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "count --index without baked alias");
+    assert_eq!(
+        fs::read_to_string(&out).expect("count output"),
+        "G1\t0\n",
+        "an index built without the alias must not resolve `1` to chr1"
+    );
+
+    let aliased_kci = tmp.path().join("aliased.kci");
+    let (code, _, stderr) = run_cli(&[
+        "index",
+        "--annotation",
+        &bed,
+        "--format",
+        "bed",
+        "--alias-map",
+        &alias,
+        "--output",
+        &path_text(&aliased_kci),
+    ]);
+    assert_success(code, &stderr, "index with --alias-map");
+
+    let out_index = tmp.path().join("via-index.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&aliased_kci),
+        "--output",
+        &path_text(&out_index),
+    ]);
+    assert_success(code, &stderr, "count --index with baked alias");
+    assert_eq!(
+        fs::read_to_string(&out_index).expect("count output"),
+        "G1\t1\n",
+        "the alias must be baked into the KCI"
+    );
+
+    // KCI round-trip: count --index == count --annotation with the alias.
+    let out_annotation = tmp.path().join("via-annotation.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--annotation",
+        &bed,
+        "--format",
+        "bed",
+        "--alias-map",
+        &alias,
+        "--output",
+        &path_text(&out_annotation),
+    ]);
+    assert_success(code, &stderr, "count --annotation with alias");
+    assert_eq!(
+        fs::read(&out_index).expect("index output"),
+        fs::read(&out_annotation).expect("annotation output"),
+        "KCI round-trip must equal direct annotation counting"
+    );
+
+    // --alias-map with --index is rejected explicitly, not ignored.
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&aliased_kci),
+        "--alias-map",
+        &alias,
+        "--output",
+        &path_text(&out_index),
+    ]);
+    assert_ne!(code, 0, "count --index --alias-map must be rejected");
+    assert!(stderr.contains("alias"), "{stderr}");
+}
+
+/// The stored KCI `group_by` is authoritative: a conflicting `--group-by`
+/// on `count --index` fails explicitly instead of being silently ignored,
+/// a matching `--group-by` works, and the KCI round-trip equals direct
+/// annotation counting for both groupings.
+#[test]
+fn count_index_rejects_conflicting_group_by() {
+    let tmp = TempDir::new("index-group-by");
+    let sam = tmp.path().join("y.sam");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\n",
+            "@SQ\tSN:chr1\tLN:4000\n",
+            "r1\t0\tchr1\t101\t30\t10M\t*\t0\t0\tAAAAAAAAAA\tIIIIIIIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write y.sam");
+    let gtf = tmp.path().join("y.gtf");
+    fs::write(
+        &gtf,
+        concat!(
+            "chr1\tt\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+            "chr1\tt\texon\t301\t400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T2\";\n",
+        ),
+    )
+    .expect("write y.gtf");
+    let sam = path_text(&sam);
+    let gtf = path_text(&gtf);
+
+    // Conflict: index grouped by gene_id, --group-by transcript_id asked.
+    let gene_kci = tmp.path().join("gene.kci");
+    let (code, _, stderr) = run_cli(&[
+        "index",
+        "--annotation",
+        &gtf,
+        "--group-by",
+        "gene_id",
+        "--output",
+        &path_text(&gene_kci),
+    ]);
+    assert_success(code, &stderr, "index gene_id");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&gene_kci),
+        "--group-by",
+        "transcript_id",
+        "--output",
+        &path_text(&tmp.path().join("conflict.tsv")),
+    ]);
+    assert_ne!(
+        code, 0,
+        "a --group-by conflicting with the KCI build parameters must fail, not be ignored"
+    );
+    assert!(stderr.contains("--group-by"), "{stderr}");
+    assert!(stderr.contains("gene_id"), "{stderr}");
+
+    // Matching and default --group-by work.
+    let out = tmp.path().join("matching.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&gene_kci),
+        "--group-by",
+        "gene_id",
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "count --index with matching --group-by");
+    assert_eq!(fs::read_to_string(&out).expect("count output"), "G1\t1\n");
+
+    let out = tmp.path().join("default.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&gene_kci),
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "count --index with default --group-by");
+    assert_eq!(fs::read_to_string(&out).expect("count output"), "G1\t1\n");
+
+    // Round-trip for a non-default grouping: index grouped by
+    // transcript_id, counted with the matching --group-by, equals
+    // counting via --annotation with the same grouping.
+    let tx_kci = tmp.path().join("tx.kci");
+    let (code, _, stderr) = run_cli(&[
+        "index",
+        "--annotation",
+        &gtf,
+        "--group-by",
+        "transcript_id",
+        "--output",
+        &path_text(&tx_kci),
+    ]);
+    assert_success(code, &stderr, "index transcript_id");
+    let out_index = tmp.path().join("via-index.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&tx_kci),
+        "--group-by",
+        "transcript_id",
+        "--output",
+        &path_text(&out_index),
+    ]);
+    assert_success(code, &stderr, "count --index transcript_id");
+    assert_eq!(
+        fs::read_to_string(&out_index).expect("count output"),
+        "T1\t1\nT2\t0\n",
+        "the KCI round-trip must reproduce the transcript grouping"
+    );
+    let out_annotation = tmp.path().join("via-annotation.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--annotation",
+        &gtf,
+        "--group-by",
+        "transcript_id",
+        "--output",
+        &path_text(&out_annotation),
+    ]);
+    assert_success(code, &stderr, "count --annotation transcript_id");
+    assert_eq!(
+        fs::read(&out_index).expect("index output"),
+        fs::read(&out_annotation).expect("annotation output"),
+        "KCI round-trip must equal direct annotation counting"
+    );
+}
+
+/// A `count --index` run WITHOUT explicit `--feature`/`--group-by` must
+/// use the index's baked-in build parameters as-is: the clap defaults
+/// must not trigger a spurious conflict with a non-default KCI build.
+#[test]
+fn count_index_without_flags_uses_baked_in_group_by() {
+    let tmp = TempDir::new("index-no-flags");
+    let sam = tmp.path().join("y.sam");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\n",
+            "@SQ\tSN:chr1\tLN:4000\n",
+            "r1\t0\tchr1\t101\t30\t10M\t*\t0\t0\tAAAAAAAAAA\tIIIIIIIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write y.sam");
+    let gtf = tmp.path().join("y.gtf");
+    fs::write(
+        &gtf,
+        concat!(
+            "chr1\tt\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+            "chr1\tt\texon\t301\t400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T2\";\n",
+        ),
+    )
+    .expect("write y.gtf");
+    let sam = path_text(&sam);
+    let gtf = path_text(&gtf);
+
+    let tx_kci = tmp.path().join("tx.kci");
+    let (code, _, stderr) = run_cli(&[
+        "index",
+        "--annotation",
+        &gtf,
+        "--group-by",
+        "transcript_id",
+        "--output",
+        &path_text(&tx_kci),
+    ]);
+    assert_success(code, &stderr, "index transcript_id");
+
+    // No --group-by: the baked-in transcript grouping applies, no
+    // cross-check against the clap default "gene_id".
+    let out = tmp.path().join("no-flags.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&tx_kci),
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "count --index without --group-by");
+    assert_eq!(
+        fs::read_to_string(&out).expect("count output"),
+        "T1\t1\nT2\t0\n",
+        "count --index without flags must reproduce the transcript grouping"
+    );
+}
+
+/// The stored KCI build parameters are authoritative for the whole
+/// parse configuration: a conflicting `--feature-type` or `--format` on
+/// `count --index` fails explicitly (the cached features cannot serve a
+/// different type or format) instead of being silently ignored, matching
+/// values and the default path work, and the KCI round-trip stays equal
+/// to direct annotation counting. Same defect class as `--group-by`.
+#[test]
+fn count_index_rejects_conflicting_feature_type_and_format() {
+    let tmp = TempDir::new("index-feature-type");
+    let sam = tmp.path().join("y.sam");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\n",
+            "@SQ\tSN:chr1\tLN:4000\n",
+            "r1\t0\tchr1\t101\t30\t10M\t*\t0\t0\tAAAAAAAAAA\tIIIIIIIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write y.sam");
+    let gtf = tmp.path().join("y.gtf");
+    fs::write(
+        &gtf,
+        concat!(
+            "chr1\tt\texon\t101\t200\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+            "chr1\tt\tCDS\t110\t190\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";\n",
+            "chr1\tt\texon\t901\t1000\t.\t+\t.\tgene_id \"G2\"; transcript_id \"T2\";\n",
+        ),
+    )
+    .expect("write y.gtf");
+    let sam = path_text(&sam);
+    let gtf = path_text(&gtf);
+
+    // Index built with the defaults: feature_type exon, format gtf.
+    let kci = tmp.path().join("y.kci");
+    let (code, _, stderr) = run_cli(&["index", "--annotation", &gtf, "--output", &path_text(&kci)]);
+    assert_success(code, &stderr, "index with defaults");
+
+    // Conflicting --feature-type: the index holds exon features only, a
+    // silent exon count would answer a question nobody asked.
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&kci),
+        "--feature-type",
+        "CDS",
+        "--output",
+        &path_text(&tmp.path().join("conflict-type.tsv")),
+    ]);
+    assert_ne!(
+        code, 0,
+        "a --feature-type conflicting with the KCI build parameters must fail, not be ignored"
+    );
+    assert!(stderr.contains("--feature-type"), "{stderr}");
+    assert!(stderr.contains("exon"), "{stderr}");
+
+    // Conflicting --format: same class.
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&kci),
+        "--format",
+        "bed",
+        "--output",
+        &path_text(&tmp.path().join("conflict-format.tsv")),
+    ]);
+    assert_ne!(
+        code, 0,
+        "a --format conflicting with the KCI build parameters must fail, not be ignored"
+    );
+    assert!(stderr.contains("--format"), "{stderr}");
+    assert!(stderr.contains("gtf"), "{stderr}");
+
+    // Matching values work and reproduce the annotation run byte-for-byte.
+    let out_type = tmp.path().join("matching-type.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&kci),
+        "--feature",
+        "exon",
+        "--output",
+        &path_text(&out_type),
+    ]);
+    assert_success(code, &stderr, "count --index with matching --feature-type");
+    let out_format = tmp.path().join("matching-format.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&kci),
+        "--format",
+        "gtf",
+        "--output",
+        &path_text(&out_format),
+    ]);
+    assert_success(code, &stderr, "count --index with matching --format");
+    let out_default = tmp.path().join("default.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--index",
+        &path_text(&kci),
+        "--output",
+        &path_text(&out_default),
+    ]);
+    assert_success(code, &stderr, "count --index with default flags");
+    let out_annotation = tmp.path().join("via-annotation.tsv");
+    let (code, _, stderr) = run_count_cli(&sam, &gtf, &out_annotation);
+    assert_success(code, &stderr, "count --annotation");
+    let expected = fs::read(&out_annotation).expect("annotation output");
+    for name in ["matching-type", "matching-format", "default"] {
+        assert_eq!(
+            fs::read(tmp.path().join(format!("{name}.tsv"))).expect("count output"),
+            expected,
+            "{name} must equal the annotation run"
+        );
+    }
+}
+
+/// One fragment must count once, whatever the record order: two proper
+/// pairs inside one exon interleaved by position (coordinate-sorted
+/// layout) count 2 under the default `htseq` profile, under explicit
+/// `-r name`, under `-r pos`, under the native `count` default order and
+/// under `featurecounts -p --countReadPairs`. Regression: the default
+/// name-order streaming split each pair's QNAME group into two fragments
+/// and silently counted 4. Name-sorted input keeps counting 2, and
+/// single-end counting is unchanged.
+#[test]
+fn htseq_default_counts_coordinate_sorted_pairs_once() {
+    let tmp = TempDir::new("pairs-order");
+    let gtf = tmp.path().join("g.gtf");
+    fs::write(
+        &gtf,
+        "chr1\tsrc\texon\t100\t300\t.\t+\t.\tgene_id \"G1\";\n",
+    )
+    .expect("write g.gtf");
+    let seq = "A".repeat(10);
+    let qual = "I".repeat(10);
+    let pair_line = |qname: &str, flag: u16, pos: u64, mate: u64, tlen: i32| {
+        format!("{qname}\t{flag}\tchr1\t{pos}\t30\t10M\t=\t{mate}\t{tlen}\t{seq}\t{qual}\tNH:i:1\n")
+    };
+    let mut pos_sorted = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:4000\n");
+    pos_sorted.push_str(&pair_line("pairA", 99, 110, 150, 51));
+    pos_sorted.push_str(&pair_line("pairB", 99, 120, 160, 51));
+    pos_sorted.push_str(&pair_line("pairA", 147, 150, 110, -51));
+    pos_sorted.push_str(&pair_line("pairB", 147, 160, 120, -51));
+    let pos_sam = tmp.path().join("pos.sam");
+    fs::write(&pos_sam, &pos_sorted).expect("write pos.sam");
+
+    let mut name_sorted = String::from("@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:4000\n");
+    name_sorted.push_str(&pair_line("pairA", 99, 110, 150, 51));
+    name_sorted.push_str(&pair_line("pairA", 147, 150, 110, -51));
+    name_sorted.push_str(&pair_line("pairB", 99, 120, 160, 51));
+    name_sorted.push_str(&pair_line("pairB", 147, 160, 120, -51));
+    let name_sam = tmp.path().join("name.sam");
+    fs::write(&name_sam, &name_sorted).expect("write name.sam");
+
+    let single = tmp.path().join("single.sam");
+    fs::write(
+        &single,
+        concat!(
+            "@HD\tVN:1.6\n",
+            "@SQ\tSN:chr1\tLN:4000\n",
+            "r1\t0\tchr1\t101\t30\t10M\t*\t0\t0\tAAAAAAAAAA\tIIIIIIIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write single.sam");
+
+    let gtf = path_text(&gtf);
+    let pos_sam = path_text(&pos_sam);
+    let name_sam = path_text(&name_sam);
+    let single = path_text(&single);
+
+    // Default htseq (order name) on coordinate-sorted pairs: 2 fragments.
+    let (code, stdout, stderr) = run_cli(&["htseq", "-f", "sam", "-s", "no", &pos_sam, &gtf]);
+    assert_success(code, &stderr, "htseq default on pos-sorted pairs");
+    assert_eq!(stdout.lines().next(), Some("G1\t2"), "{stdout}");
+    assert!(
+        stderr.contains("name-sorted") || stderr.contains("grouping"),
+        "the fallback to complete QNAME grouping must be reported: {stderr}"
+    );
+
+    // Explicit -r name and -r pos agree.
+    for order in ["name", "pos"] {
+        let (code, stdout, stderr) = run_cli(&[
+            "htseq", "-f", "sam", "-s", "no", "-r", order, &pos_sam, &gtf,
+        ]);
+        assert_success(code, &stderr, "htseq -r on pos-sorted pairs");
+        assert_eq!(
+            stdout.lines().next(),
+            Some("G1\t2"),
+            "{stdout} (-r {order})"
+        );
+    }
+
+    // Name-sorted input under -r name still counts 2 (no regression).
+    let (code, stdout, stderr) = run_cli(&[
+        "htseq", "-f", "sam", "-s", "no", "-r", "name", &name_sam, &gtf,
+    ]);
+    assert_success(code, &stderr, "htseq -r name on name-sorted pairs");
+    assert_eq!(stdout.lines().next(), Some("G1\t2"), "{stdout}");
+
+    // Native count default order and --order pos agree: one fragment per
+    // pair, not one per record.
+    let out = tmp.path().join("native-default.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &pos_sam,
+        "--annotation",
+        &gtf,
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "count default order on pos-sorted pairs");
+    assert_eq!(
+        fs::read_to_string(&out).expect("count output"),
+        "G1\t2\n",
+        "the native default order must not split QNAME groups"
+    );
+    let out = tmp.path().join("native-pos.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &pos_sam,
+        "--annotation",
+        &gtf,
+        "--order",
+        "pos",
+        "--output",
+        &path_text(&out),
+    ]);
+    assert_success(code, &stderr, "count --order pos on pos-sorted pairs");
+    assert_eq!(fs::read_to_string(&out).expect("count output"), "G1\t2\n");
+
+    // featureCounts pairs profile agrees (2 fragments, Assigned 2).
+    let counts = tmp.path().join("fc.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "featurecounts",
+        "-T",
+        "1",
+        "-p",
+        "--countReadPairs",
+        "-a",
+        &gtf,
+        "-o",
+        &path_text(&counts),
+        &pos_sam,
+    ]);
+    assert_success(code, &stderr, "featurecounts pairs");
+    let table = fs::read_to_string(&counts).expect("featurecounts table");
+    assert!(table.contains("G1\tchr1\t100\t300\t+\t201\t2"), "{table}");
+    let summary = fs::read_to_string(tmp.path().join("fc.tsv.summary")).expect("summary");
+    assert!(summary.contains("Assigned\t2"), "{summary}");
+
+    // Single-end counting is unchanged: default and pos agree.
+    let out_default = tmp.path().join("single-default.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &single,
+        "--annotation",
+        &gtf,
+        "--output",
+        &path_text(&out_default),
+    ]);
+    assert_success(code, &stderr, "count single-end default order");
+    assert_eq!(
+        fs::read_to_string(&out_default).expect("count output"),
+        "G1\t1\n"
+    );
+    let out_pos = tmp.path().join("single-pos.tsv");
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &single,
+        "--annotation",
+        &gtf,
+        "--order",
+        "pos",
+        "--output",
+        &path_text(&out_pos),
+    ]);
+    assert_success(code, &stderr, "count single-end --order pos");
+    assert_eq!(
+        fs::read_to_string(&out_pos).expect("count output"),
+        "G1\t1\n"
+    );
+}

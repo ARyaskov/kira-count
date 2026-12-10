@@ -18,7 +18,8 @@ them.
   only refID, POS, FLAG, MAPQ, CIGAR, mate fields, TLEN and the `NH`/`CB`/`UB` tags and long CIGARs in `CG` are
   decoded; SEQ/QUAL bytes are never materialized.
 * Annotation input: GTF, GFF3, BED (3/6/12 columns), Subread SAF; gzip-decompressed
-  transparently; chromosome-name alias tables supported.
+  transparently; chromosome-name alias tables apply to every annotation format, including
+  BED, and to `index` (`--alias-map` is baked into the KCI).
 * Counting units: alignment, read (all records with a QNAME), or fragment (paired records;
   the default).
 * Overlap resolution: `union`, `intersection-strict`, `intersection-nonempty` (HTSeq-count
@@ -57,8 +58,11 @@ kira-count inspect --index genes.kci
 ```
 
 `index` filters by `--feature-type` (default `exon`) and groups by `--group-by`
-(default `gene_id`). The index is a caching optimization for repeated runs; `.kci` files
-are validated with magic, version, CRC32 and FNV-1a fingerprints on load.
+(default `gene_id`). `--alias-map` resolves chromosome names at build time and stores
+the resolved names in the index. `count --index` rejects `--alias-map` and checks any
+explicit `--group-by`, `--feature-type` (alias for `--feature`) or `--format` against the
+stored build parameters. The loader checks the file magic, version, CRC32 and
+FNV-1a fingerprints before using the index.
 
 ### Count alignments
 

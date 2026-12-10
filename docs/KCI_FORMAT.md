@@ -29,6 +29,14 @@ annotation. Files carry the extension `.kci`.
   Only the group identifier (typically `gene_id`), the strand and the
   exon blocks of each feature survive; the original GTF/GFF attribute map
   and parent links do not.
+- **Aliases are resolved at build time.** `index --alias-map` maps
+  chromosome names while parsing and the resolved names are what the
+  `chromosomes` section stores. `count --index` therefore needs no alias
+  table; passing `--alias-map` together with `--index` is rejected
+  explicitly, and `--group-by`, `--feature-type` and, when passed,
+  `--format` are cross-checked against the stored build parameters
+  (tag 3): a conflicting value is an explicit configuration error,
+  never silently ignored.
 
 ## Header (40 bytes)
 
