@@ -1,0 +1,395 @@
+//! Library entry point for loading features and counting alignment inputs.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
+
+use crate::aggregate::Counter;
+use crate::alignment::{Header, Reader, SamFlags};
+use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
+use crate::counting::{
+    CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats, Strandedness, assign,
+};
+use crate::error::{Error, Result};
+use crate::index::FeatureIndex;
+use crate::interval::OverlapMode;
+use crate::kci;
+use crate::pairing::{self, InputOrder};
+
+/// One alignment input for [`run_count`].
+#[derive(Debug, Clone)]
+pub struct CountInput {
+    /// Path, or `-` for stdin.
+    pub path: String,
+    /// Column/sample label used by multi-input outputs.
+    pub name: String,
+}
+
+/// Everything [`run_count`] needs.
+#[derive(Debug, Clone)]
+pub struct CountParams {
+    /// Alignment inputs, in output-column order.
+    pub inputs: Vec<CountInput>,
+    /// Annotation file (alternative to `index`).
+    pub annotation: Option<PathBuf>,
+    /// Prebuilt KCI index (alternative to `annotation`).
+    pub index: Option<PathBuf>,
+    /// Chromosome-name alias table.
+    pub alias_map: Option<PathBuf>,
+    /// Annotation format name; detected from the file name when `None`.
+    pub annotation_format: Option<String>,
+    /// Feature type filter.
+    pub feature_type: String,
+    /// Grouping attribute.
+    pub group_by: String,
+    /// Alignment format hint (`sam`/`bam`); auto-detected when `None`.
+    pub alignment_format: Option<String>,
+    /// Counting unit.
+    pub unit: CountingUnit,
+    /// Overlap resolution mode.
+    pub mode: OverlapMode,
+    /// Strand protocol.
+    pub strandedness: Strandedness,
+    /// Multimapping policy.
+    pub nonunique: NonUnique,
+    /// Assumed input order.
+    pub order: InputOrder,
+    /// Record and overlap filters.
+    pub filters: Filters,
+    /// HTSeq-profile multimapper accounting and single-end independent
+    /// scoring (see [`CountingConfig::htseq_accounting`]).
+    pub htseq_accounting: bool,
+    /// Seed for `NonUnique::Random`.
+    pub seed: u64,
+    /// Worker threads (at least 1).
+    pub threads: usize,
+    /// Operational budget for each pairing partition or the name validation set.
+    pub memory_limit: u64,
+    /// Directory for external-memory temporary files.
+    pub tmp_dir: Option<PathBuf>,
+    /// Suppress progress output.
+    pub quiet: bool,
+    /// Print resolved settings.
+    pub verbose: bool,
+}
+
+/// Result of a counting run: one counter per input, in input order.
+pub struct CountRun {
+    /// Interned feature identifiers (counter row order).
+    pub feature_ids: Vec<String>,
+    /// Annotation records as parsed (empty when loaded from a KCI index).
+    pub records: Vec<FeatureRecord>,
+    /// Shared feature index used for the assignments.
+    pub index: Arc<FeatureIndex>,
+    /// One counter per input, in input order.
+    pub counters: Vec<Counter>,
+    /// Content fingerprint of the annotation source.
+    pub fingerprint: String,
+}
+
+/// Runs the counting pipeline: loads features, then counts every input
+/// with bounded parallelism and returns one counter per input.
+///
+/// Parallel model: the MAIN thread is the producer — it reads the
+/// alignment stream through a [`pairing::FragmentSource`] and ships
+/// fragments into a bounded channel; `threads` worker threads each own a
+/// [`Counter`] and assign fragments against the immutably shared feature
+/// index, header and configuration. Counters merge in a fixed
+/// worker-index order; weights are exact fixed-point integers, so results
+/// are identical across thread counts.
+pub fn run_count(params: &CountParams) -> Result<CountRun> {
+    if params.threads == 0 {
+        return Err(Error::Config("--threads must be at least 1".to_string()));
+    }
+    if params.inputs.is_empty() {
+        return Err(Error::Config("no alignment input given".to_string()));
+    }
+    if fraction_out_of_range(params.filters.min_read_overlap_fraction)
+        || fraction_out_of_range(params.filters.min_feature_overlap_fraction)
+    {
+        return Err(Error::Config(
+            "overlap fractions must be within 0.0..=1.0".to_string(),
+        ));
+    }
+    let (records, index, fingerprint) = load_features(params)?;
+    let index = Arc::new(index);
+    let config = CountingConfig {
+        unit: params.unit,
+        mode: params.mode,
+        strandedness: params.strandedness,
+        nonunique: params.nonunique,
+        filters: params.filters.clone(),
+        seed: params.seed,
+        htseq_accounting: params.htseq_accounting,
+    };
+    if params.verbose {
+        progress(params, format!("resolved counting config: {config:?}"));
+    }
+    let mut counters = Vec::with_capacity(params.inputs.len());
+    for (nth, input) in params.inputs.iter().enumerate() {
+        progress(
+            params,
+            format!(
+                "counting input {}/{}: {}",
+                nth + 1,
+                params.inputs.len(),
+                input.path
+            ),
+        );
+        let reader = Reader::open(
+            Some(Path::new(&input.path)),
+            params.alignment_format.as_deref(),
+            true,
+        )?;
+        let counter = match count_reader(reader, params, &index, &config, params.order) {
+            Ok(counter) => counter,
+            // Reopen when the name validator finds a repeat or exhausts
+            // its budget. Stdin cannot be replayed for external grouping.
+            Err(Error::InputOrder(reason)) if input.path != "-" => {
+                progress(
+                    params,
+                    format!("pairing: {reason}; recounting with complete external QNAME grouping"),
+                );
+                let reader = Reader::open(
+                    Some(Path::new(&input.path)),
+                    params.alignment_format.as_deref(),
+                    true,
+                )?;
+                count_reader(reader, params, &index, &config, InputOrder::Unsorted)?
+            }
+            Err(Error::InputOrder(reason)) => {
+                return Err(Error::Config(format!(
+                    "{reason}; the input cannot be re-read (stdin): \
+                     use --order unsorted (or -r pos with htseq)"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        counters.push(counter);
+    }
+    Ok(CountRun {
+        feature_ids: index.feature_ids.clone(),
+        records,
+        index,
+        counters,
+        fingerprint,
+    })
+}
+
+/// Counts one alignment stream with bounded producer/consumer parallelism.
+/// `order` is the grouping strategy for this stream; the retry after an
+/// [`Error::InputOrder`] failure passes a fallback order here.
+pub(crate) fn count_reader(
+    mut reader: Reader,
+    params: &CountParams,
+    index: &FeatureIndex,
+    config: &CountingConfig,
+    order: InputOrder,
+) -> Result<Counter> {
+    let header = reader.header.clone();
+    if config.unit == CountingUnit::Alignment {
+        let mut scratch = Vec::new();
+        let units = std::iter::from_fn(|| {
+            reader.next_record(&mut scratch).transpose().map(|result| {
+                result.map(|record| Fragment {
+                    qname: record.qname.clone(),
+                    records: vec![record],
+                })
+            })
+        });
+        return count_units(units, &header, index, config, params.threads);
+    }
+
+    let max_buffer = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
+    let mut source = pairing::fragment_source(reader, order, max_buffer, params.tmp_dir.clone())?;
+    for note in source.notes() {
+        progress(params, format!("pairing: {note}"));
+    }
+    let fragments = std::iter::from_fn(|| source.next_fragment().transpose());
+    let mut merged = count_units(fragments, &header, index, config, params.threads)?;
+    let (read, emitted) = source.record_counts();
+    if read != emitted {
+        merged.stats.warnings.push(format!(
+            "pairing read {read} records but placed {emitted} into fragments"
+        ));
+    }
+    Ok(merged)
+}
+
+fn count_units(
+    fragments: impl Iterator<Item = Result<Fragment>>,
+    header: &Header,
+    index: &FeatureIndex,
+    config: &CountingConfig,
+    threads: usize,
+) -> Result<Counter> {
+    let n_features = index.n_features();
+    let (tx, rx) = sync_channel::<Fragment>(1024);
+    let mut producer_error: Option<Error> = None;
+    let worker_counters = std::thread::scope(|scope| {
+        let rx = Arc::new(Mutex::new(rx));
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let rx = Arc::clone(&rx);
+                scope.spawn(move || {
+                    let mut counter = Counter::new(n_features);
+                    let mut stats = Stats::default();
+                    loop {
+                        let received = rx.lock().expect("receiver mutex").recv();
+                        match received {
+                            Ok(fragment) => {
+                                let assignment =
+                                    assign(&fragment, index, header, config, &mut stats);
+                                counter.add(&assignment);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    counter.stats = stats;
+                    counter
+                })
+            })
+            .collect();
+        drop(rx);
+        'produce: for fragment in fragments {
+            let fragment = match fragment {
+                Ok(group) => group,
+                Err(error) => {
+                    producer_error = Some(error);
+                    break;
+                }
+            };
+            if config.htseq_accounting && config.unit != CountingUnit::Alignment {
+                // Single-end records become one unit each; every paired
+                // record (flag 0x1) of the QNAME group stays together.
+                let mut paired = Vec::new();
+                for record in fragment.records {
+                    if SamFlags(record.flag).paired() {
+                        paired.push(record);
+                        continue;
+                    }
+                    let unit = Fragment {
+                        qname: fragment.qname.clone(),
+                        records: vec![record],
+                    };
+                    if tx.send(unit).is_err() {
+                        break 'produce;
+                    }
+                }
+                if !paired.is_empty()
+                    && tx
+                        .send(Fragment {
+                            qname: fragment.qname,
+                            records: paired,
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            } else if tx.send(fragment).is_err() {
+                break;
+            }
+        }
+        drop(tx);
+        // Collect in spawn order: the merge order is fixed regardless of
+        // which worker consumed which fragment.
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("counting worker"))
+            .collect::<Vec<Counter>>()
+    });
+    if let Some(error) = producer_error {
+        return Err(error);
+    }
+    Ok(Counter::merge_thread_counters(worker_counters))
+}
+
+/// Loads annotation features from `--annotation` or `--index`.
+fn load_features(params: &CountParams) -> Result<(Vec<FeatureRecord>, FeatureIndex, String)> {
+    if let Some(index_path) = &params.index {
+        let bytes = fs::read(index_path)?;
+        let kci_index = kci::load(&bytes)?;
+        let fingerprint = format!("kci-{:016x}", kci_index.content_fingerprint());
+        let index = kci_index.into_feature_index();
+        return Ok((Vec::new(), index, fingerprint));
+    }
+    let Some(annotation_path) = &params.annotation else {
+        return Err(Error::Config(
+            "either --annotation or --index is required".to_string(),
+        ));
+    };
+    let alias = params
+        .alias_map
+        .as_deref()
+        .map(AliasMap::from_file)
+        .transpose()?;
+    let format = match &params.annotation_format {
+        Some(name) => parse_annotation_format(name)?,
+        None => AnnotationFormat::detect(annotation_path)?,
+    };
+    let records = annotation::parse(
+        annotation_path,
+        format,
+        &params.feature_type,
+        &params.group_by,
+        alias.as_ref(),
+    )?;
+    let index = FeatureIndex::build(&records)?;
+    Ok((records, index, file_fingerprint(annotation_path)?))
+}
+
+/// Whether a fractional threshold is unusable (NaN or outside 0..=1).
+fn fraction_out_of_range(fraction: f64) -> bool {
+    fraction.is_nan() || !(0.0..=1.0).contains(&fraction)
+}
+
+pub(crate) fn annotation_format_name(format: AnnotationFormat) -> &'static str {
+    match format {
+        AnnotationFormat::Gtf => "gtf",
+        AnnotationFormat::Gff3 => "gff3",
+        AnnotationFormat::Bed3 => "bed3",
+        AnnotationFormat::Bed6 => "bed",
+        AnnotationFormat::Bed12 => "bed12",
+        AnnotationFormat::Saf => "saf",
+    }
+}
+
+pub(crate) fn parse_annotation_format(name: &str) -> Result<AnnotationFormat> {
+    match name.to_ascii_lowercase().as_str() {
+        "gtf" => Ok(AnnotationFormat::Gtf),
+        "gff3" | "gff" => Ok(AnnotationFormat::Gff3),
+        "bed" => Ok(AnnotationFormat::Bed6),
+        "bed3" => Ok(AnnotationFormat::Bed3),
+        "bed12" => Ok(AnnotationFormat::Bed12),
+        "saf" => Ok(AnnotationFormat::Saf),
+        other => Err(Error::Config(format!(
+            "unknown annotation format `{other}`: expected gtf, gff3, bed, bed3, bed12 or saf"
+        ))),
+    }
+}
+
+/// FNV-1a 64 over the file bytes, read in chunks.
+fn file_fingerprint(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut file = fs::File::open(path)?;
+    let mut buffer = [0u8; 65_536];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        for &byte in &buffer[..read] {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+fn progress(params: &CountParams, message: String) {
+    if !params.quiet {
+        eprintln!("kira-count: {message}");
+    }
+}

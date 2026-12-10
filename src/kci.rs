@@ -68,12 +68,12 @@
 //! the [`BuildParams`] fields, which are stored inside the `feature_meta`
 //! and `bins` sections.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::annotation::FeatureRecord;
 use crate::error::{Error, Result};
-use crate::index::FeatureIndex;
+use crate::index::{FeatureIndex, IndexData};
 use crate::interval::{Interval, Strand, merge_segments};
 
 /// Magic bytes at offset 0 of every `.kci` file.
@@ -288,23 +288,11 @@ impl<'a> Reader<'a> {
 /// plus the query accelerators (prefix max-end, bins).
 #[derive(Debug, Clone, Default)]
 struct Content {
-    chromosomes: Vec<String>,
-    feature_ids: Vec<String>,
+    index: IndexData,
     // BuildParams strings stored in feature_meta.
     param_feature_type: String,
     param_group_by: String,
     param_format: String,
-    /// One strand per feature id.
-    strands: Vec<Strand>,
-    /// Flat interval entries, grouped per chromosome, sorted by
-    /// (start, end, fid) within a chromosome, duplicates removed.
-    starts: Vec<u64>,
-    ends: Vec<u64>,
-    fids: Vec<u32>,
-    /// Per chromosome: (first entry index, entry count) into the flat list.
-    chr_index: Vec<(u64, u64)>,
-    /// Per chromosome: prefix maximum end, one value per entry.
-    prefix_max_end: Vec<Vec<u64>>,
     /// Merged segments per feature id, across chromosomes.
     feature_sets: Vec<Vec<Interval>>,
     bin_size: u32,
@@ -338,35 +326,37 @@ const ALL_TAGS: [u32; 7] = [
 
 /// Encodes one section payload from `content`.
 fn encode_payload(tag: u32, content: &Content) -> Result<Vec<u8>> {
+    let index = &content.index;
+    let entries = &index.entries;
     let mut out = Vec::new();
     match tag {
         SEC_CHROMOSOMES => {
-            push_u32(&mut out, content.chromosomes.len() as u32);
-            for name in &content.chromosomes {
+            push_u32(&mut out, index.chromosomes.len() as u32);
+            for name in &index.chromosomes {
                 push_string(&mut out, name)?;
             }
         }
         SEC_FEATURE_IDS => {
-            push_u32(&mut out, content.feature_ids.len() as u32);
-            for id in &content.feature_ids {
+            push_u32(&mut out, index.feature_ids.len() as u32);
+            for id in &index.feature_ids {
                 push_string(&mut out, id)?;
             }
         }
         SEC_FEATURE_META => {
-            push_u32(&mut out, content.strands.len() as u32);
+            push_u32(&mut out, index.strands.len() as u32);
             push_string(&mut out, &content.param_feature_type)?;
             push_string(&mut out, &content.param_group_by)?;
             push_string(&mut out, &content.param_format)?;
-            for strand in &content.strands {
+            for strand in &index.strands {
                 out.push(strand_code(*strand));
             }
         }
         SEC_INTERVALS => {
-            push_u64(&mut out, content.starts.len() as u64);
-            for i in 0..content.starts.len() {
-                push_u64(&mut out, content.starts[i]);
-                push_u64(&mut out, content.ends[i]);
-                push_u32(&mut out, content.fids[i]);
+            push_u64(&mut out, entries.starts.len() as u64);
+            for i in 0..entries.starts.len() {
+                push_u64(&mut out, entries.starts[i]);
+                push_u64(&mut out, entries.ends[i]);
+                push_u32(&mut out, entries.fids[i]);
             }
         }
         SEC_FEATURE_SETS => {
@@ -380,11 +370,11 @@ fn encode_payload(tag: u32, content: &Content) -> Result<Vec<u8>> {
             }
         }
         SEC_CHR_INDEX => {
-            push_u32(&mut out, content.chr_index.len() as u32);
-            for (ci, &(first, count)) in content.chr_index.iter().enumerate() {
+            push_u32(&mut out, entries.chr_index.len() as u32);
+            for (ci, &(first, count)) in entries.chr_index.iter().enumerate() {
                 push_u64(&mut out, first);
                 push_u64(&mut out, count);
-                for &max_end in &content.prefix_max_end[ci] {
+                for &max_end in &entries.prefix_max_end[ci] {
                     push_u64(&mut out, max_end);
                 }
             }
@@ -428,9 +418,9 @@ fn decode_into(tag: u32, payload: &[u8], content: &mut Content) -> std::result::
                 values.push(reader.string()?);
             }
             if tag == SEC_CHROMOSOMES {
-                content.chromosomes = values;
+                content.index.chromosomes = values;
             } else {
-                content.feature_ids = values;
+                content.index.feature_ids = values;
             }
         }
         SEC_FEATURE_META => {
@@ -449,7 +439,7 @@ fn decode_into(tag: u32, payload: &[u8], content: &mut Content) -> std::result::
                 };
                 strands.push(strand);
             }
-            content.strands = strands;
+            content.index.strands = strands;
         }
         SEC_INTERVALS => {
             let total = reader.bounded_count64(INTERVAL_STRIDE)?;
@@ -461,9 +451,9 @@ fn decode_into(tag: u32, payload: &[u8], content: &mut Content) -> std::result::
                 ends.push(reader.u64()?);
                 fids.push(reader.u32()?);
             }
-            content.starts = starts;
-            content.ends = ends;
-            content.fids = fids;
+            content.index.entries.starts = starts;
+            content.index.entries.ends = ends;
+            content.index.entries.fids = fids;
         }
         SEC_FEATURE_SETS => {
             let features = reader.bounded_count(8)?;
@@ -494,8 +484,8 @@ fn decode_into(tag: u32, payload: &[u8], content: &mut Content) -> std::result::
                 chr_index.push((first, entries));
                 prefix.push(max_ends);
             }
-            content.chr_index = chr_index;
-            content.prefix_max_end = prefix;
+            content.index.entries.chr_index = chr_index;
+            content.index.entries.prefix_max_end = prefix;
         }
         SEC_BINS => {
             content.bin_size = reader.u32()?;
@@ -518,92 +508,106 @@ fn decode_into(tag: u32, payload: &[u8], content: &mut Content) -> std::result::
 
 /// Structural cross-checks over the fully decoded content.
 fn validate_content(content: &Content) -> std::result::Result<(), String> {
-    if content.strands.len() != content.feature_ids.len() {
+    let index = &content.index;
+    let entries = &index.entries;
+    if !index
+        .chromosomes
+        .windows(2)
+        .all(|names| names[0] < names[1])
+        || !index.feature_ids.windows(2).all(|ids| ids[0] < ids[1])
+    {
+        return Err("chromosome and feature dictionaries must be sorted and unique".to_string());
+    }
+    if index.strands.len() != index.feature_ids.len() {
         return Err(format!(
             "feature_meta declares {} strands for {} feature ids",
-            content.strands.len(),
-            content.feature_ids.len()
+            index.strands.len(),
+            index.feature_ids.len()
         ));
     }
-    if content.feature_sets.len() != content.feature_ids.len() {
+    if content.feature_sets.len() != index.feature_ids.len() {
         return Err(format!(
             "feature_sets covers {} features for {} feature ids",
             content.feature_sets.len(),
-            content.feature_ids.len()
+            index.feature_ids.len()
         ));
     }
-    if content.starts.len() != content.ends.len() || content.starts.len() != content.fids.len() {
+    if entries.starts.len() != entries.ends.len() || entries.starts.len() != entries.fids.len() {
         return Err("intervals entry arrays have mismatched lengths".to_string());
     }
-    if content.chr_index.len() != content.chromosomes.len()
-        || content.prefix_max_end.len() != content.chromosomes.len()
-        || content.bins.len() != content.chromosomes.len()
+    if entries.chr_index.len() != index.chromosomes.len()
+        || entries.prefix_max_end.len() != index.chromosomes.len()
+        || content.bins.len() != index.chromosomes.len()
     {
         return Err("chromosome-indexed sections disagree on chromosome count".to_string());
     }
     if content.bin_size == 0 {
         return Err("bins section declares bin size 0".to_string());
     }
-    for ci in 0..content.chromosomes.len() {
-        let (first, count) = content.chr_index[ci];
-        let end = first.checked_add(count).ok_or_else(|| {
-            format!(
-                "chromosome {}: entry range overflows",
-                content.chromosomes[ci]
-            )
-        })?;
-        if end > content.starts.len() as u64 {
+    for (ci, chr) in index.chromosomes.iter().enumerate() {
+        let (first, count) = entries.chr_index[ci];
+        let end = first
+            .checked_add(count)
+            .ok_or_else(|| format!("chromosome {}: entry range overflows", chr))?;
+        if end > entries.starts.len() as u64 {
             return Err(format!(
                 "chromosome {}: entry range [{first}, {end}) exceeds {} entries",
-                content.chromosomes[ci],
-                content.starts.len()
+                chr,
+                entries.starts.len()
             ));
         }
         let (first, end) = (first as usize, end as usize);
-        let max_ends = &content.prefix_max_end[ci];
+        let max_ends = &entries.prefix_max_end[ci];
         if max_ends.len() != end - first {
             return Err(format!(
                 "chromosome {}: prefix max-end table has {} values for {} entries",
-                content.chromosomes[ci],
+                chr,
                 max_ends.len(),
                 end - first
             ));
         }
-        let mut previous = 0u64;
+        let mut previous_max_end = 0u64;
+        let mut previous_entry = None;
         for k in first..end {
-            let fid = content.fids[k] as usize;
-            if fid >= content.feature_ids.len() {
+            let (start, end, fid) = (entries.starts[k], entries.ends[k], entries.fids[k]);
+            if previous_entry.is_some_and(|previous| previous >= (start, end, fid)) {
                 return Err(format!(
-                    "chromosome {}: entry {k} references feature id {fid} out of range",
-                    content.chromosomes[ci]
+                    "chromosome {chr}: interval entries must be sorted and unique at entry {k}"
                 ));
             }
-            if content.starts[k] >= content.ends[k] {
+            previous_entry = Some((start, end, fid));
+            if fid as usize >= index.feature_ids.len() {
+                return Err(format!(
+                    "chromosome {}: entry {k} references feature id {fid} out of range",
+                    chr
+                ));
+            }
+            if start >= end {
                 return Err(format!(
                     "chromosome {}: entry {k} has invalid interval [{}, {})",
-                    content.chromosomes[ci], content.starts[k], content.ends[k]
+                    chr, start, end
                 ));
             }
             let max_end = max_ends[k - first];
-            if max_end < previous {
+            if max_end < previous_max_end {
                 return Err(format!(
                     "chromosome {}: prefix max-end decreases at entry {k}",
-                    content.chromosomes[ci]
+                    chr
                 ));
             }
-            if max_end < content.ends[k] {
+            if max_end < end {
                 return Err(format!(
                     "chromosome {}: prefix max-end {} is below entry end {} at entry {k}",
-                    content.chromosomes[ci], max_end, content.ends[k]
+                    chr, max_end, end
                 ));
             }
-            previous = max_end;
+            previous_max_end = max_end;
         }
         let chr_bins = &content.bins[ci];
         if chr_bins.len() > end - first {
             return Err(format!(
                 "chromosome {}: {} bins exceed {} entries",
-                content.chromosomes[ci],
+                chr,
                 chr_bins.len(),
                 end - first
             ));
@@ -613,13 +617,13 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
             if entry > count {
                 return Err(format!(
                     "chromosome {}: bin {b} first-entry index {entry} exceeds {} entries",
-                    content.chromosomes[ci], count
+                    chr, count
                 ));
             }
             if entry < previous_bin {
                 return Err(format!(
                     "chromosome {}: bin offsets are not nondecreasing at bin {b}",
-                    content.chromosomes[ci]
+                    chr
                 ));
             }
             previous_bin = entry;
@@ -628,102 +632,21 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Derives the normalized content from annotation records, mirroring the
-/// deterministic interning rules of `FeatureIndex::build` (sorted interning,
-/// per-chromosome sorted deduplicated entries, merged segments).
+/// Packages normalized index data with the extra sections stored by KCI v1.
 fn derive_content(records: &[FeatureRecord], params: &BuildParams) -> Result<Content> {
-    for record in records {
-        for block in &record.blocks {
-            if block.start >= block.end {
-                return Err(Error::InvalidCoordinate(format!(
-                    "feature `{}` has invalid block [{}, {})",
-                    record.group_id, block.start, block.end
-                )));
-            }
-        }
-    }
-    let chr_set: BTreeSet<&str> = records.iter().map(|r| r.chr.as_str()).collect();
-    let feature_set: BTreeSet<&str> = records.iter().map(|r| r.group_id.as_str()).collect();
-    let chromosomes: Vec<String> = chr_set.into_iter().map(str::to_string).collect();
-    let feature_ids: Vec<String> = feature_set.into_iter().map(str::to_string).collect();
-
-    let chr_id = |name: &str| -> Option<u32> {
-        chromosomes
-            .binary_search_by(|c| c.as_str().cmp(name))
-            .ok()
-            .map(|i| i as u32)
-    };
-    let fid = |group: &str| -> Option<u32> {
-        feature_ids
-            .binary_search_by(|f| f.as_str().cmp(group))
-            .ok()
-            .map(|i| i as u32)
-    };
-
-    // Per-chromosome block entries; identical intervals of the same feature
-    // are removed by the sort+dedup below.
-    let mut per_chr: Vec<Vec<(u64, u64, u32)>> = vec![Vec::new(); chromosomes.len()];
-    for record in records {
-        let (Some(c), Some(f)) = (chr_id(&record.chr), fid(&record.group_id)) else {
-            continue;
-        };
-        for block in &record.blocks {
-            per_chr[c as usize].push((block.start, block.end, f));
-        }
-    }
-    for list in &mut per_chr {
-        list.sort_unstable();
-        list.dedup();
-    }
-
-    // Per-feature strands; conflicting records degrade to Unknown exactly as
-    // in FeatureIndex::build. Runs before the interning vectors are moved
-    // into `content`, while the lookup closures are still alive.
-    let mut strands: Vec<Option<Strand>> = vec![None; feature_ids.len()];
-    for record in records {
-        let Some(f) = fid(&record.group_id) else {
-            continue;
-        };
-        match (strands[f as usize], record.strand) {
-            (None, s) => strands[f as usize] = Some(s),
-            (Some(existing), s) if existing != s => strands[f as usize] = Some(Strand::Unknown),
-            _ => {}
-        }
-    }
-
-    // Flatten into parallel arrays with per-chromosome ranges and prefix
-    // maximum ends.
     let mut content = Content {
-        chromosomes,
-        feature_ids,
-        strands: strands
-            .into_iter()
-            .map(|s| s.unwrap_or(Strand::Unknown))
-            .collect(),
+        index: IndexData::from_records(records)?,
         ..Default::default()
     };
-    let mut prefix_max_end = Vec::with_capacity(per_chr.len());
-    for list in per_chr {
-        let first = content.starts.len() as u64;
-        let mut max_ends = Vec::with_capacity(list.len());
-        for (start, end, f) in list {
-            let running = max_ends.last().copied().unwrap_or(0).max(end);
-            content.starts.push(start);
-            content.ends.push(end);
-            content.fids.push(f);
-            max_ends.push(running);
-        }
-        content.chr_index.push((first, max_ends.len() as u64));
-        prefix_max_end.push(max_ends);
-    }
-    content.prefix_max_end = prefix_max_end;
 
-    // Merged per-feature segments across chromosomes.
-    content.feature_sets = vec![Vec::new(); content.feature_ids.len()];
-    for i in 0..content.starts.len() {
-        content.feature_sets[content.fids[i] as usize].push(Interval {
-            start: content.starts[i],
-            end: content.ends[i],
+    let entries = &content.index.entries;
+    // KCI v1 stores per-feature unions across chromosomes. The query index
+    // computes its chromosome-scoped unions from the raw blocks.
+    content.feature_sets = vec![Vec::new(); content.index.feature_ids.len()];
+    for i in 0..entries.starts.len() {
+        content.feature_sets[entries.fids[i] as usize].push(Interval {
+            start: entries.starts[i],
+            end: entries.ends[i],
         });
     }
     for segments in &mut content.feature_sets {
@@ -734,17 +657,16 @@ fn derive_content(records: &[FeatureRecord], params: &BuildParams) -> Result<Con
     // range) of the first entry starting in or after the bin. At most one
     // bin per entry is stored; readers clamp beyond the last stored bin.
     content.bin_size = params.bin_size;
-    for c in 0..content.chr_index.len() {
-        let (first, count) = content.chr_index[c];
-        let entries = &content.starts[first as usize..(first + count) as usize];
-        let bin_count = match entries.last() {
+    for &(first, count) in &entries.chr_index {
+        let starts = &entries.starts[first as usize..(first + count) as usize];
+        let bin_count = match starts.last() {
             None => 0,
             Some(last_start) => (last_start / u64::from(params.bin_size) + 1).min(count),
         };
         let mut chr_bins = Vec::with_capacity(bin_count as usize);
         for b in 0..bin_count {
             let begin = b * u64::from(params.bin_size);
-            chr_bins.push(entries.partition_point(|start| *start < begin) as u64);
+            chr_bins.push(starts.partition_point(|start| *start < begin) as u64);
         }
         content.bins.push(chr_bins);
     }
@@ -1135,8 +1057,8 @@ pub fn validate(bytes: &[u8]) -> Result<KciValidationReport> {
     }
     match decode_content(bytes, &sections) {
         Ok(content) => {
-            report.n_features = content.feature_ids.len();
-            report.n_chromosomes = content.chromosomes.len();
+            report.n_features = content.index.feature_ids.len();
+            report.n_chromosomes = content.index.chromosomes.len();
             if content_fingerprint_from(bytes, &sections) != header.content_fingerprint {
                 report.fingerprints_match = false;
                 report
@@ -1219,55 +1141,14 @@ pub fn inspect(bytes: &[u8]) -> Result<String> {
 }
 
 impl KciIndex {
-    /// Rebuilds a queryable [`FeatureIndex`] from the loaded content.
-    ///
-    /// The flat per-chromosome entries are regrouped into synthetic
-    /// [`FeatureRecord`]s (one per feature per chromosome) and re-derived
-    /// through `FeatureIndex::build`, so interning, segment merging and
-    /// query behavior follow the exact same code path as a directly built
-    /// index.
+    /// Creates a queryable index from the validated normalized contents.
     pub fn to_feature_index(&self) -> Result<FeatureIndex> {
-        let content = &self.content;
-        let mut grouped: BTreeMap<(u32, u32), Vec<Interval>> = BTreeMap::new();
-        for (ci, &(first, count)) in content.chr_index.iter().enumerate() {
-            for k in first..first + count {
-                let i = k as usize;
-                grouped
-                    .entry((content.fids[i], ci as u32))
-                    .or_default()
-                    .push(Interval {
-                        start: content.starts[i],
-                        end: content.ends[i],
-                    });
-            }
-        }
-        let mut records = Vec::new();
-        // Features with no interval entries stay interned (they can come
-        // from records with empty block lists), so fill the gaps.
-        let mut next_unseen = 0usize;
-        for ((fid, ci), blocks) in &grouped {
-            while next_unseen < *fid as usize {
-                records.push(featureless_record(next_unseen, content));
-                next_unseen += 1;
-            }
-            next_unseen = (*fid as usize) + 1;
-            records.push(FeatureRecord {
-                group_id: content.feature_ids[*fid as usize].clone(),
-                chr: content.chromosomes[*ci as usize].clone(),
-                start: blocks.iter().map(|b| b.start).min().unwrap_or(0),
-                end: blocks.iter().map(|b| b.end).max().unwrap_or(0),
-                strand: content.strands[*fid as usize],
-                feature_type: content.param_feature_type.clone(),
-                attrs: BTreeMap::new(),
-                blocks: blocks.clone(),
-                parents: Vec::new(),
-            });
-        }
-        while next_unseen < content.feature_ids.len() {
-            records.push(featureless_record(next_unseen, content));
-            next_unseen += 1;
-        }
-        FeatureIndex::build(&records)
+        Ok(FeatureIndex::from_normalized(self.content.index.clone()))
+    }
+
+    /// Transfers the validated arrays and dictionaries to the query index.
+    pub(crate) fn into_feature_index(self) -> FeatureIndex {
+        FeatureIndex::from_normalized(self.content.index)
     }
 
     /// One-line header summary (version, sections, fingerprints, counts).
@@ -1287,12 +1168,12 @@ impl KciIndex {
 
     /// Number of interned features.
     pub fn n_features(&self) -> usize {
-        self.content.feature_ids.len()
+        self.content.index.feature_ids.len()
     }
 
     /// Number of interned chromosomes.
     pub fn n_chromosomes(&self) -> usize {
-        self.content.chromosomes.len()
+        self.content.index.chromosomes.len()
     }
 
     /// The verified content fingerprint.
@@ -1303,22 +1184,6 @@ impl KciIndex {
     /// The verified build-parameters fingerprint.
     pub fn params_fingerprint(&self) -> u64 {
         self.params_fingerprint
-    }
-}
-
-/// Synthetic record for an interned feature without interval entries; keeps
-/// the feature id interned through `FeatureIndex::build`.
-fn featureless_record(fid: usize, content: &Content) -> FeatureRecord {
-    FeatureRecord {
-        group_id: content.feature_ids[fid].clone(),
-        chr: content.chromosomes.first().cloned().unwrap_or_default(),
-        start: 0,
-        end: 0,
-        strand: content.strands[fid],
-        feature_type: content.param_feature_type.clone(),
-        attrs: BTreeMap::new(),
-        blocks: Vec::new(),
-        parents: Vec::new(),
     }
 }
 
@@ -1581,6 +1446,60 @@ mod tests {
     }
 
     #[test]
+    fn normalized_index_keeps_empty_chromosomes_and_scopes_feature_segments() {
+        let mut empty = record("G0", "chr0", vec![iv(5, 10)], Strand::Forward);
+        empty.blocks.clear();
+        let records = [
+            record("G1", "chr2", vec![iv(0, 15)], Strand::Reverse),
+            record("G1", "chr1", vec![iv(5, 10), iv(20, 25)], Strand::Forward),
+            empty,
+        ];
+        let bytes = build(&records, &params()).expect("build");
+        let kci = load(&bytes).expect("load");
+        let borrowed = kci.to_feature_index().expect("borrowed conversion");
+        for index in [
+            FeatureIndex::build(&records).expect("direct build"),
+            borrowed,
+            kci.into_feature_index(),
+        ] {
+            assert_eq!(index.chromosomes, ["chr0", "chr1", "chr2"]);
+            assert_eq!(index.feature_ids, ["G0", "G1"]);
+            assert_eq!(index.feature_strands, [Strand::Forward, Strand::Unknown]);
+            assert!(index.segments(0, 0).is_empty());
+            assert_eq!(index.segments(1, 1), &[iv(5, 10), iv(20, 25)]);
+            assert_eq!(index.segments(2, 1), &[iv(0, 15)]);
+            assert_eq!(index.feature_length(1), 25);
+            assert!(index.query(0, &iv(0, 30)).is_empty());
+            assert!(index.query(1, &iv(10, 20)).is_empty());
+            assert_eq!(index.query(2, &iv(10, 13)), vec![1]);
+        }
+    }
+
+    #[test]
+    fn rejects_unsorted_normalized_index_entries() {
+        let mut bytes = valid_bytes();
+        let header = read_header(&bytes).expect("header");
+        let sections = read_directory(&bytes, &header).expect("directory");
+        let interval_section = &sections[&SEC_INTERVALS];
+        let first_start = interval_section.offset as usize + 8;
+        let second_start = first_start + INTERVAL_STRIDE as usize;
+        // The second entry now starts before the first, but still ends
+        // after it and keeps the original prefix max-end valid.
+        bytes[second_start..second_start + 8].copy_from_slice(&3u64.to_le_bytes());
+        let crc = crc32fast::hash(section_payload(&bytes, interval_section).expect("intervals"));
+        let crc_offset = 40 + 3 * 32 + 24;
+        bytes[crc_offset..crc_offset + 4].copy_from_slice(&crc.to_le_bytes());
+        let fingerprint = content_fingerprint_from(&bytes, &sections);
+        bytes[20..28].copy_from_slice(&fingerprint.to_le_bytes());
+        let error = load(&bytes).expect_err("unsorted intervals");
+        assert!(
+            error
+                .to_string()
+                .contains("interval entries must be sorted")
+        );
+    }
+
+    #[test]
     fn validate_reports_issues_for_tampered_file() {
         let mut bytes = valid_bytes();
         bytes[274] ^= 0xFF; // flip a chromosomes-payload byte
@@ -1656,8 +1575,10 @@ mod tests {
         assert_eq!(kci.n_features(), 3);
         assert_eq!(kci.n_chromosomes(), 2);
         let rebuilt = kci.to_feature_index().expect("to_feature_index");
+        // G2 lives only on chr2 (interned at 1): its segments must be the
+        // chr2 record's blocks.
         assert_eq!(
-            rebuilt.segments(rebuilt.chr_id("chr2").expect("chr2") as u32),
+            rebuilt.segments(rebuilt.chr_id("chr2").expect("chr2") as u32, 1),
             vec![iv(0, 10)]
         );
     }

@@ -49,7 +49,7 @@ kind exists.
 | `-s yes` / `no` / `reverse` | mapped to forward / unstranded / reverse | CLI | `-s yes` (forward) is the profile default — *different* from featureCounts |
 | `-a 10` (min alignment quality) | `min_mapq = 10` in the `htseq` profile | EXACT semantic | 255 (unavailable) passes the quality filter, matching HTSeq 2.0.5 |
 | `-t exon`, `-i gene_id` | `--feature-type exon`, `--group-by gene_id` defaults | CLI | |
-| `-r pos` / `name` | `--order pos` / `name`; unsorted input partitions via `--tmp-dir` | PARTIAL | `-r name` streams one fragment at a time assuming name-sorted input; a QNAME reappearing after others becomes a second fragment (`shortcut:` in `src/pairing.rs`) |
+| `-r pos` / `name` | Same flags and `name` default as HTSeq 2.0.5 | PARTIAL | `-r name` validates contiguous QNAME groups within the memory budget and retries an improperly grouped file with external collation. Stdin requires `-r pos` if the groups are noncontiguous or the validator cannot fit them. |
 | alignment files first, annotation LAST positional | same positional convention | CLI | |
 | `--nonunique none/all/fraction` | `none` / `all` / `fraction`, same meaning | EXACT semantic | plus an extra deterministic seeded pick mode not in HTSeq |
 | HTSeq default: don't count multimappers | `NonUnique::None` is the `htseq` profile default | EXACT semantic | a missing `NH` tag is never treated as a confirmed unique alignment |
@@ -77,7 +77,7 @@ kind exists.
 | multi-threading | `--threads` exists | PARTIAL | featureCounts' exact thread-ordering behavior is not reproduced, only identical-output determinism |
 | `-F SAF/GTF/GFF/BED` annotation formats | GTF, GFF3, BED (3/6/12), SAF supported; format detected from file name | PARTIAL | featureCounts' full format zoo (e.g. `xt` tables) is not implemented |
 | index-based random access / annotation caching (`-A`) | replaced by the KCI precompiled index (`kira-count index`) | PARTIAL | different file format, same purpose |
-| `--extraAttributes`, long-CIGAR (CG) records | UNSUPPORTED | | CG tag decoding is deferred |
+| `--extraAttributes` | UNSUPPORTED | | |
 
 ## GenSum / RustQC / summarizeOverlaps / STAR GeneCounts
 

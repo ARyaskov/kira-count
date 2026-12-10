@@ -85,9 +85,9 @@ QNAME exactly like any other record; TLEN is never substituted for mate alignmen
 
 **Cost.** Two sequential I/O passes (`O(N)` records written + read), `O(1)` partition
 routing per record, `O(P log P)` sort per partition for ordered emission. For
-`--order name` the partition pass is skipped entirely: groups stream one at a time, assuming
-consecutive QNAMEs (a reappearing QNAME is emitted as a second fragment — a documented
-shortcut; use `pos`/`unsorted` when order is unknown).
+`--order name` groups stream one at a time while an exact set checks whether a name has
+appeared before. If that set exceeds its budget or detects a reopened group, a file input
+is retried with external grouping. Alignment-unit counting streams without grouping.
 
 ## 4. Fixed-point fractional accumulation (i128, SCALE = 1e9)
 

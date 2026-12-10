@@ -535,11 +535,11 @@ pub fn assign(
                         .iter()
                         .all(|r| orientation_ok(r, feature_strand, cfg.strandedness))
             })
-            .map(|fid| (fid, index.segments(fid)))
+            .map(|fid| (fid, index.segments(*chr_id, fid)))
             .collect();
         let hits = resolve_mode(cfg.mode, &merged, &eligible);
         for fid in hits {
-            let overlap = overlap_length(&merged, index.segments(fid));
+            let overlap = overlap_length(&merged, index.segments(*chr_id, fid));
             *candidate_overlaps.entry(fid).or_insert(0) += overlap;
         }
     }
@@ -578,7 +578,7 @@ pub fn assign(
                 }
             }
             if filters.min_feature_overlap_fraction > 0.0 {
-                let feature_len: u64 = index.segments(*fid).iter().map(|s| s.len()).sum();
+                let feature_len: u64 = index.feature_length(*fid);
                 let fraction = *overlap as f64 / feature_len.max(1) as f64;
                 if fraction + 1e-9 < filters.min_feature_overlap_fraction {
                     return false;

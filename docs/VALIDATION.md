@@ -96,7 +96,6 @@ The following were **NOT executed or verified** in this repository:
 - **`expr.bin`** and **HDF5/H5AD** output. Not implemented.
 - **BAI/CSI indexed region queries.** Alignment input is always read
   end-to-end, never by region.
-- **Compressed-gap (CG) long-CIGAR tag.** Not decoded.
 - **Single-pass multi-feature counting** (`--count gene,exon`). One
   feature family per pass; multi-family requests fail with an explicit
   "deferred" error (tested).

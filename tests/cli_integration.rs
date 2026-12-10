@@ -1168,6 +1168,89 @@ fn run_multi_family_fails_explicitly() {
     assert!(stderr.contains("deferred"), "{stderr}");
 }
 
+#[test]
+fn run_preserves_previous_outputs_when_a_destination_is_blocked() {
+    let tmp = TempDir::new("run-output-transaction");
+    let sam = path_text(&fixture("reads.sam"));
+    let gtf = path_text(&fixture("genes.gtf"));
+    let out_dir = tmp.path().join("out");
+    let mut args = vec!["run", "--bam", &sam, "--annotation", &gtf, "--out-dir"];
+    let out = path_text(&out_dir);
+    args.push(&out);
+    let (code, _, stderr) = run_cli(&args);
+    assert_success(code, &stderr, "initial run");
+
+    let counts = out_dir.join("counts.tsv");
+    let summary = out_dir.join("summary.json");
+    let step = out_dir.join("pipeline_step.json");
+    let old_counts = fs::read(&counts).expect("prior counts");
+    let old_summary = fs::read(&summary).expect("prior summary");
+    let old_step = fs::read(&step).expect("prior completion marker");
+    let unrelated = out_dir.join("notes.txt");
+    fs::write(&unrelated, "keep").expect("unrelated file");
+    fs::remove_file(&summary).expect("remove prior summary");
+    fs::create_dir(&summary).expect("block summary destination");
+
+    args.extend(["--min-mapq", "254"]);
+    let (code, _, stderr) = run_cli(&args);
+    assert_ne!(code, 0, "{stderr}");
+    assert!(stderr.contains("summary.json"), "{stderr}");
+    assert_eq!(fs::read(&counts).expect("old counts"), old_counts);
+    assert_eq!(fs::read(&step).expect("old marker"), old_step);
+
+    fs::remove_dir(&summary).expect("unblock summary destination");
+    fs::write(&summary, old_summary).expect("restore prior summary");
+    let (code, _, stderr) = run_cli(&args);
+    assert_success(code, &stderr, "retry the run");
+    let text = fs::read_to_string(counts).expect("replaced counts");
+    assert!(text.lines().any(|row| row == "G1\t0"), "{text}");
+    let summary = fs::read_to_string(summary).expect("replaced summary");
+    assert!(summary.contains("\"assigned\":0"), "{summary}");
+    let step = fs::read_to_string(step).expect("new completion marker");
+    assert!(step.contains("\"status\":\"ok\""), "{step}");
+    assert_eq!(fs::read_to_string(unrelated).expect("notes"), "keep");
+}
+
+#[test]
+fn count_groups_repeated_qnames_without_declared_mates() {
+    let tmp = TempDir::new("repeated-unpaired-qname");
+    let sam = tmp.path().join("reads.sam");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\n",
+            "@SQ\tSN:chr1\tLN:4000\n",
+            "same\t0\tchr1\t101\t30\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n",
+            "other\t0\tchr1\t1001\t30\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n",
+            "same\t0\tchr1\t107\t30\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n",
+        ),
+    )
+    .expect("write noncontiguous QNAMEs");
+    let sam = path_text(&sam);
+    let bed = path_text(&fixture("genes.bed"));
+    let args = ["count", "--bam", &sam, "--annotation", &bed];
+
+    let (code, unknown, stderr) = run_cli(&args);
+    assert_success(code, &stderr, "default unknown order");
+    assert!(unknown.lines().any(|row| row == "G1\t1"), "{unknown}");
+    assert!(unknown.lines().any(|row| row == "G2\t1"), "{unknown}");
+
+    let (code, regrouped, stderr) = run_cli(&[args.as_slice(), &["--order", "name"]].concat());
+    assert_success(code, &stderr, "name-order fallback");
+    assert_eq!(regrouped, unknown);
+    assert!(stderr.contains("recounting"), "{stderr}");
+
+    let (code, separate, stderr) = run_cli(
+        &[
+            args.as_slice(),
+            &["--unit", "alignment", "--memory-limit", "0"],
+        ]
+        .concat(),
+    );
+    assert_success(code, &stderr, "alignment units require no grouping budget");
+    assert!(separate.lines().any(|row| row == "G1\t2"), "{separate}");
+}
+
 /// The benchmark runs on synthetic data and reports throughput with the
 /// SYNTHETIC label.
 #[test]

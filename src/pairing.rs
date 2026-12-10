@@ -23,12 +23,13 @@
 //! later merge pass) was rejected because merging spilled groups needs the
 //! same partitioning step anyway.
 //!
-//! shortcut: `InputOrder::Name` streams one fragment at a time and assumes
-//! a name-sorted input; a QNAME that reappears after other QNAMEs is
-//! emitted as a second fragment. Use `InputOrder::Unsorted` (or `Pos`)
-//! whenever the input order is unknown.
+//! For [`InputOrder::Name`], one group is buffered and the names of
+//! visited groups are retained within an operational budget. A name
+//! that reappears, or exhaustion of that budget, returns
+//! [`Error::InputOrder`]. Callers with replayable input can discard
+//! the partial result and retry with external grouping.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -364,14 +365,14 @@ fn push_opt_string(out: &mut Vec<u8>, value: &Option<String>) -> Result<()> {
 /// Temporary partition files, removed on drop (RAII cleanup).
 #[derive(Debug)]
 struct TempSpill {
-    paths: Vec<PathBuf>,
+    paths: Vec<(usize, PathBuf)>,
     /// Directory created by this source (removed on drop when set).
     created_dir: Option<PathBuf>,
 }
 
 impl Drop for TempSpill {
     fn drop(&mut self) {
-        for path in &self.paths {
+        for (_, path) in &self.paths {
             let _ = fs::remove_file(path);
         }
         if let Some(dir) = &self.created_dir {
@@ -383,7 +384,8 @@ impl Drop for TempSpill {
 /// Fragment source over one alignment reader.
 ///
 /// For [`InputOrder::Name`] records stream through with one fragment
-/// buffered. For [`InputOrder::Pos`] and [`InputOrder::Unsorted`] the
+/// buffered and a set of visited group names. For [`InputOrder::Pos`]
+/// and [`InputOrder::Unsorted`] the
 /// constructor performs the partition write pass and every
 /// `next_fragment()` call reads temporary partitions back (the required
 /// extra pass, reported in `notes()`).
@@ -396,6 +398,8 @@ pub struct FragmentSource {
     notes: Vec<String>,
     /// Streaming group for name-ordered input.
     current: Option<Fragment>,
+    visited_names: HashSet<Box<str>>,
+    visited_name_bytes: usize,
     spill: Option<TempSpill>,
     partition_index: usize,
     groups: VecDeque<Fragment>,
@@ -406,6 +410,8 @@ pub struct FragmentSource {
 /// Builds a fragment source. For `Pos`/`Unsorted` this runs the full
 /// partition pass over the reader immediately; an over-limit partition is
 /// an error, never a silent truncation.
+/// For `Name`, `max_buffer` caps the accounted bytes for tracking group
+/// names; hash table slack and allocator overhead are outside that budget.
 pub fn fragment_source(
     reader: Reader,
     order: InputOrder,
@@ -419,6 +425,8 @@ pub fn fragment_source(
         scratch: Vec::new(),
         notes: Vec::new(),
         current: None,
+        visited_names: HashSet::new(),
+        visited_name_bytes: 0,
         spill: None,
         partition_index: 0,
         groups: VecDeque::new(),
@@ -440,9 +448,33 @@ pub fn fragment_source(
 }
 
 impl FragmentSource {
+    fn remember_group_name(&mut self, name: &str) -> Result<()> {
+        if self.visited_names.contains(name) {
+            return Err(Error::InputOrder(format!(
+                "QNAME `{name}` appears in more than one group"
+            )));
+        }
+        // Account for the string payload, its fat pointer and one hash
+        // control byte per occupied slot.
+        let bytes = name.len().saturating_add(size_of::<Box<str>>() + 1);
+        if bytes > self.max_buffer - self.visited_name_bytes {
+            return Err(Error::InputOrder(format!(
+                "validating QNAME groups exceeded the {}-byte --memory-limit",
+                self.max_buffer
+            )));
+        }
+        self.visited_names.try_reserve(1).map_err(|err| {
+            Error::InputOrder(format!("could not reserve memory for QNAME groups: {err}"))
+        })?;
+        self.visited_names.insert(Box::from(name));
+        self.visited_name_bytes += bytes;
+        Ok(())
+    }
+
     /// Name-ordered streaming grouping: consecutive records with equal
     /// QNAME form one fragment; the fragment is emitted when the QNAME
-    /// changes or the input ends.
+    /// changes or the input ends. Repeat detection is independent of
+    /// mate coordinates and allows any ordering of contiguous groups.
     fn next_name_fragment(&mut self) -> Result<Option<Fragment>> {
         loop {
             let record = match self.reader.next_record(&mut self.scratch)? {
@@ -467,6 +499,7 @@ impl FragmentSource {
                     .records
                     .push(record);
             } else {
+                self.remember_group_name(&record.qname)?;
                 let next = Fragment {
                     qname: record.qname.clone(),
                     records: vec![record],
@@ -488,7 +521,7 @@ impl FragmentSource {
             }
             let path = match &self.spill {
                 Some(spill) if self.partition_index < spill.paths.len() => {
-                    spill.paths[self.partition_index].clone()
+                    spill.paths[self.partition_index].1.clone()
                 }
                 _ => return Ok(None),
             };
@@ -558,14 +591,13 @@ impl FragmentSource {
             }
             None => {
                 let dir = std::env::temp_dir().join(format!("kira-pairing-{pid}-{tag}"));
-                fs::create_dir_all(&dir)?;
+                fs::create_dir(&dir)?;
                 spill.created_dir = Some(dir.clone());
                 dir
             }
         };
 
         let mut writers: Vec<Option<BufWriter<File>>> = (0..PARTITIONS).map(|_| None).collect();
-        let mut partition_paths: Vec<Option<PathBuf>> = (0..PARTITIONS).map(|_| None).collect();
         let mut partition_bytes = vec![0u64; PARTITIONS];
         let mut frame = Vec::new();
 
@@ -586,8 +618,9 @@ impl FragmentSource {
             let writer_slot = &mut writers[partition];
             if writer_slot.is_none() {
                 let path = dir.join(format!("kira-part-{pid}-{tag}-{partition}.bin"));
-                partition_paths[partition].replace(path.clone());
-                writer_slot.replace(BufWriter::new(File::create(&path)?));
+                let file = File::create_new(&path)?;
+                spill.paths.push((partition, path));
+                writer_slot.replace(BufWriter::new(file));
             }
             let writer = writer_slot.as_mut().expect("partition writer just created");
             writer.write_all(&frame)?;
@@ -601,7 +634,9 @@ impl FragmentSource {
         drop(writers);
         // Partition-index order: fragment emission must not depend on
         // which partition happened to receive a record first.
-        spill.paths = partition_paths.into_iter().flatten().collect();
+        spill
+            .paths
+            .sort_unstable_by_key(|(partition, _)| *partition);
         let used = spill.paths.len();
         self.spill = Some(spill);
         self.notes.push(format!(
@@ -676,6 +711,69 @@ mod tests {
         let (read, emitted) = source.record_counts();
         assert_eq!(read, emitted, "no record may be silently discarded");
         fragments
+    }
+
+    #[test]
+    fn name_order_rejects_reopened_single_end_group() {
+        let lines = [
+            line("r1", 0, "chr1", 1, "4M", "*", 0, 0),
+            line("r2", 0, "chr1", 21, "4M", "*", 0, 0),
+            line("r1", 0x100, "chr1", 41, "4M", "*", 0, 0),
+        ];
+        let mut source =
+            fragment_source(reader(&lines), InputOrder::Name, 1 << 20, None).expect("source");
+        assert_eq!(
+            source.next_fragment().expect("first group").unwrap().qname,
+            "r1"
+        );
+        assert!(matches!(
+            source.next_fragment(),
+            Err(Error::InputOrder(message)) if message.contains("r1")
+        ));
+        let mut external = fragment_source(reader(&lines), InputOrder::Unsorted, 1 << 20, None)
+            .expect("external source");
+        let fragments = drain(&mut external);
+        assert_eq!(fragments.len(), 2);
+        let first = fragments
+            .iter()
+            .find(|fragment| fragment.qname == "r1")
+            .unwrap();
+        assert_eq!(first.records.len(), 2);
+    }
+
+    #[test]
+    fn name_order_keeps_first_base_mates_and_accepts_orphans() {
+        let lines = [
+            line("z", 0x1 | 0x80, "chr1", 101, "4M", "=", 1, -100),
+            line("z", 0x1 | 0x40, "chr1", 1, "4M", "=", 101, 100),
+            line("a", 0x1 | 0x40, "chr1", 301, "4M", "=", 501, 200),
+        ];
+        let mut source =
+            fragment_source(reader(&lines), InputOrder::Name, 1 << 20, None).expect("source");
+        let fragments = drain(&mut source);
+        assert_eq!(fragments.len(), 2);
+        assert_eq!(fragments[0].qname, "z");
+        assert_eq!(fragments[0].records.len(), 2);
+        assert_eq!(fragments[0].records[0].mate_pos, Some(0));
+        assert_eq!(fragments[0].records[1].pos, Some(0));
+        assert_eq!(fragments[1].qname, "a");
+        assert_eq!(fragments[1].records.len(), 1);
+    }
+
+    #[test]
+    fn name_order_reports_exhausted_validation_budget() {
+        let lines = [
+            line("a", 0, "chr1", 1, "4M", "*", 0, 0),
+            line("b", 0, "chr1", 21, "4M", "*", 0, 0),
+        ];
+        let budget = size_of::<Box<str>>() + 2;
+        let mut source =
+            fragment_source(reader(&lines), InputOrder::Name, budget, None).expect("source");
+        assert!(matches!(
+            source.next_fragment(),
+            Err(Error::InputOrder(message)) if message.contains("--memory-limit")
+        ));
+        assert_eq!(source.visited_names.len(), 1);
     }
 
     #[test]
@@ -872,13 +970,21 @@ mod tests {
         for i in 0..200 {
             lines.push(line("heavy", 0, "chr1", 101 + i, "4M", "*", 0, 0));
         }
-        let err = fragment_source(reader(&lines), InputOrder::Pos, 1024, None)
+        let dir =
+            std::env::temp_dir().join(format!("kira-pairing-test-{}-overflow", std::process::id()));
+        fs::create_dir(&dir).expect("mkdir");
+        let sentinel = dir.join("existing.txt");
+        fs::write(&sentinel, b"keep").expect("existing file");
+        let err = fragment_source(reader(&lines), InputOrder::Pos, 1024, Some(dir.clone()))
             .expect_err("oversize partition must fail");
         let message = err.to_string();
         assert!(matches!(err, Error::Config(_)), "{err:?}");
         assert!(message.contains("--memory-limit"), "{message}");
         assert!(message.contains("--tmp-dir"), "{message}");
         assert!(message.contains("heavy"), "{message}");
+        assert_eq!(fs::read(&sentinel).expect("read existing file"), b"keep");
+        fs::remove_file(sentinel).expect("remove test file");
+        fs::remove_dir(dir).expect("no temporary partition files may remain");
     }
 
     #[test]

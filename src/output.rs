@@ -6,8 +6,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -654,9 +655,159 @@ where
     Ok(())
 }
 
+pub(crate) const RUN_OUTPUTS: [&str; 3] = ["counts.tsv", "summary.json", "pipeline_step.json"];
+static NEXT_RUN_STAGE: AtomicU64 = AtomicU64::new(0);
+
+/// Prepares one run's outputs before invalidating the previous completion marker.
+pub(crate) fn publish_run(
+    out_dir: &Path,
+    meta: &SummaryMeta,
+    counts: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    fs::create_dir_all(out_dir)?;
+    // Keep the lock file in place so concurrent publishers all lock the same file.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(out_dir.join(".kira-count.lock"))?;
+    lock.lock()?;
+
+    let mut stage = RunStage::create(out_dir)?;
+    stage.render(RUN_OUTPUTS[0], counts)?;
+    stage.render(RUN_OUTPUTS[1], |w| write_summary_json(w, meta))?;
+    stage.render(RUN_OUTPUTS[2], |w| {
+        write_pipeline_step_json(w, "count", &meta.tool_version, "ok", &meta.output_paths)
+    })?;
+    stage.publish(out_dir)
+}
+
+struct RunStage {
+    path: PathBuf,
+    keep_for_recovery: bool,
+}
+
+impl RunStage {
+    fn create(out_dir: &Path) -> Result<Self> {
+        loop {
+            let id = NEXT_RUN_STAGE.fetch_add(1, Ordering::Relaxed);
+            let path = out_dir.join(format!(".kira-run-{}-{id}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        keep_for_recovery: false,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn render(&self, name: &str, produce: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+        let mut writer = BufWriter::new(fs::File::create(self.path.join(name))?);
+        produce(&mut writer)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    fn publish(&mut self, out_dir: &Path) -> Result<()> {
+        for name in RUN_OUTPUTS {
+            match fs::symlink_metadata(out_dir.join(name)) {
+                Ok(metadata) if metadata.is_file() || metadata.is_symlink() => {}
+                Ok(_) => {
+                    return Err(Error::Config(format!(
+                        "run output path `{}` is not a file",
+                        out_dir.join(name).display()
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
+        let backup = self.path.join("previous");
+        fs::create_dir(&backup)?;
+        let mut backed_up = Vec::new();
+        let mut published = Vec::new();
+        let result = (|| -> io::Result<()> {
+            // Remove the old success marker first. Restore or publish it last.
+            for name in RUN_OUTPUTS.into_iter().rev() {
+                match fs::rename(out_dir.join(name), backup.join(name)) {
+                    Ok(()) => backed_up.push(name),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            for name in RUN_OUTPUTS {
+                fs::rename(self.path.join(name), out_dir.join(name))?;
+                published.push(name);
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let rollback = || -> io::Result<()> {
+                for name in published.into_iter().rev() {
+                    fs::rename(out_dir.join(name), self.path.join(name))?;
+                }
+                for name in backed_up.into_iter().rev() {
+                    fs::rename(backup.join(name), out_dir.join(name))?;
+                }
+                Ok(())
+            };
+            if let Err(rollback_error) = rollback() {
+                self.keep_for_recovery = true;
+                return Err(io::Error::other(format!(
+                    "could not publish run: {error}; could not restore prior outputs: \
+                     {rollback_error}; recovery files are in `{}`",
+                    self.path.display()
+                ))
+                .into());
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RunStage {
+    fn drop(&mut self) {
+        if !self.keep_for_recovery {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_publication_restores_the_previous_set_after_a_rename_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "kira-run-rollback-{}-{}",
+            std::process::id(),
+            NEXT_RUN_STAGE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).expect("create output directory");
+        let mut stage = RunStage::create(&dir).expect("create transaction directory");
+        for name in RUN_OUTPUTS {
+            fs::write(dir.join(name), name).expect("write previous file");
+        }
+        // Only the first rename of the new generation can succeed.
+        fs::write(stage.path.join(RUN_OUTPUTS[0]), "new counts").expect("stage counts");
+        assert!(stage.publish(&dir).is_err());
+        for name in RUN_OUTPUTS {
+            assert_eq!(
+                fs::read_to_string(dir.join(name)).expect("restored file"),
+                name
+            );
+        }
+        drop(stage);
+        fs::remove_dir_all(dir).expect("clean test directory");
+    }
     use crate::counting::{Assignment, AssignmentStatus};
     use std::path::PathBuf;
 

@@ -26,6 +26,11 @@ pub enum Error {
     /// Invalid user configuration or option combination.
     #[error("configuration error: {0}")]
     Config(String),
+    /// The declared input order is contradicted by the records themselves
+    /// (detected while grouping fragments); callers may retry with a
+    /// complete grouping strategy.
+    #[error("input-order error: {0}")]
+    InputOrder(String),
 }
 
 /// Result alias used throughout the crate.

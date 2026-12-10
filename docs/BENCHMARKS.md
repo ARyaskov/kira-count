@@ -62,7 +62,7 @@ for any real dataset is written here, because none was fetched.**
 | 1 | `PLANNED-1` | small single-lane RNA-seq FASTQ→BAM fixture for CI-scale differential runs vs HTSeq-count 2.0.5 and featureCounts 2.1.1 |
 | 2 | `PLANNED-2` | mid-size ENCODE-style paired-end BAM for thread scaling and cold/warm cache runs |
 | 3 | `PLANNED-3` | large multi-lane WGS/RNA-seq BAM for external-memory (`--order pos/unsorted` partitioned) pairing measurements |
-| 4 | `PLANNED-4` | splice-heavy (long-read-style CIGAR) alignment set to exercise `N`-block splitting and the deferred CG tag |
+| 4 | `PLANNED-4` | splice-heavy (long-read-style CIGAR) alignment set to exercise `N`-block splitting and `CG` decoding |
 | 5 | `PLANNED-5` | annotation suites (GENCODE-style GTF, RefSeq GFF, BED12, SAF exports of the same annotation) for cross-format equivalence |
 
 Checksums, mirrors and exact parameters will be recorded in this table

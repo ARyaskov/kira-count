@@ -32,7 +32,7 @@ and `README.md` as explicitly not executed or not implemented.
 10. **`expr.bin` and HDF5/H5AD output: not implemented.**
 11. **BAI/CSI indexed queries: unsupported.** Alignment input is always
     read end-to-end; no region queries.
-12. **CG long-CIGAR tag: not decoded.**
+12. **Long BAM CIGARs require the standard `CG:B,I` encoding.** Malformed placeholders, lengths, and operation lists are rejected.
 13. **Single-pass multi-feature counting: unsupported.** `run --count
     gene,exon` fails with an explicit "deferred" error (one family per
     pass; tested behavior).
@@ -62,17 +62,12 @@ and `README.md` as explicitly not executed or not implemented.
     counting parallelize, but the noodles-bgzf stream itself has one
     decompression path; a dense BAM's decode stage is a serial front
     end.
-23. **`--memory-limit` caps pairing partitions only.** It sizes the
-    external-memory partition buffer for `--order pos/unsorted`
-    fragmenting (and error messages point to it); there is no global
-    allocator accounting, no hard allocation cap, and mmap-backed pages
-    (optional `mmap` feature) are not strictly controlled by it. Treat
-    it as an operational budget, as the CLI help states — not a hard
-    guarantee.
-24. **`--order name` streaming trusts name-sorted input.** A QNAME that
-    reappears after other QNAMEs is emitted as a second fragment rather
-    than merged (`shortcut:` in `src/pairing.rs`). Use
-    `--order unsorted`/`pos` when the sort order is unknown.
+23. **`--memory-limit` is a pairing budget.** It caps each external-memory partition
+    for `--order pos/unsorted`, or the nominal size of the QNAME validation set for
+    `--order name`. Decoded records, the index, and worker counters are outside this budget.
+24. **`--order name` requires contiguous QNAME groups.** If a name recurs or validation
+    exhausts its budget, a file input can be reopened for external grouping. Stdin cannot
+    be replayed; use `--order unsorted` to collate such a stream.
 25. **GTF attribute escaping is minimal.** Backslash escapes inside
     quoted values are kept as-is (`shortcut:` in `src/annotation.rs`);
     escaped quotes or tabs inside attribute values would be misparsed.
@@ -120,7 +115,6 @@ The actual `shortcut:` comments in `src/`, verbatim locations:
 
 | Location | Limit | Upgrade trigger |
 |---|---|---|
-| `src/pairing.rs:26` | `InputOrder::Name` streams one fragment at a time and assumes a name-sorted input; a QNAME reappearing after other QNAMEs is emitted as a second fragment | when name-ordered streaming must tolerate unsorted input, use `InputOrder::Unsorted`/`Pos` (already supported) or add a bounded reorder buffer |
 | `src/annotation.rs:220` | GTF attribute values keep backslash escapes as-is | when escaped quotes or tabs appear in real inputs |
 | `src/output.rs:459` | a single Counter fills column 1 only; per-barcode sc matrices need per-barcode counters | when the single-cell pipeline lands |
 

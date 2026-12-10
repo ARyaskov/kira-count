@@ -8,9 +8,12 @@ consume them.
 
 ## Output files of `kira-count run`
 
-`run --out-dir DIR` publishes three files, all written atomically
-(temp file + rename), so a crashed step never leaves a complete-looking
-artifact:
+`run --out-dir DIR` stages the three output files before replacing any prior results.
+Writers targeting the same directory serialize on `.kira-count.lock`. The old
+`pipeline_step.json` is removed before replacement and the new one is installed last.
+On a replacement error the tool attempts to restore the old files, then reports the error.
+After an interrupted process, rerun the command if the completion marker is absent.
+Consumers should wait for a successful process exit before opening the outputs.
 
 | File | Content |
 |---|---|

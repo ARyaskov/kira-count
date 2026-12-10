@@ -1,26 +1,8 @@
-//! Command-line interface and the reusable counting pipeline.
-//!
-//! Operational notes:
-//! * All diagnostics and progress go to STDERR; STDOUT carries only
-//!   machine-readable tables and reports.
-//! * `--memory-limit` is a documented OPERATIONAL budget, not a hard
-//!   allocator bound: it caps each external-memory pairing partition (see
-//!   [`crate::pairing`]) and nothing else. There is no allocator
-//!   accounting, so general heap use, memory-mapped index pages and
-//!   reader buffers are NOT included in the bound.
-//! * Parallelism covers fragment assignment only. Background BGZF
-//!   decompression is SINGLE-THREADED, so compressed BAM input is bounded
-//!   by single-stream inflate throughput.
-//!
-//! Counting is deterministic across thread counts: workers share the
-//! feature index immutably, weights are exact fixed-point integers, and
-//! worker counters are merged in a fixed worker-index order.
+//! Command-line argument parsing, command dispatch and output formatting.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -28,22 +10,23 @@ use flate2::Compression;
 
 use crate::VERSION;
 use crate::aggregate::Counter;
-use crate::alignment::{Header, Reader, ReaderKind, SamFlags};
-use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
+use crate::alignment::{Reader, ReaderKind, SamFlags};
+use crate::annotation::{self, AnnotationFormat, FeatureRecord};
 use crate::compatibility::{featurecounts_config, htseq_config, htseq_mode, htseq_stranded};
-use crate::counting::{
-    CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats, Strandedness, assign,
-};
+use crate::counting::{CountingConfig, CountingUnit, Filters, NonUnique, Stats, Strandedness};
 use crate::error::{Error, Result};
 use crate::index::FeatureIndex;
 use crate::interval::{Interval, OverlapMode};
 use crate::kci::{self, BuildParams};
 use crate::output::{
-    SummaryMeta, TableFormat, atomic_write, build_featurecounts_rows, write_featurecounts,
-    write_featurecounts_summary, write_htseq, write_htseq_multi, write_mtx, write_native,
-    write_native_multi, write_pipeline_step_json, write_summary_json,
+    RUN_OUTPUTS, SummaryMeta, TableFormat, atomic_write, build_featurecounts_rows, publish_run,
+    write_featurecounts, write_featurecounts_summary, write_htseq, write_htseq_multi, write_mtx,
+    write_native, write_native_multi,
 };
-use crate::pairing::{self, InputOrder};
+use crate::pairing::InputOrder;
+use crate::pipeline::{annotation_format_name, count_reader, parse_annotation_format};
+
+pub use crate::pipeline::{CountInput, CountParams, CountRun, run_count};
 
 // ---------------------------------------------------------------------------
 // Command-line definition
@@ -62,8 +45,7 @@ struct Cli {
     /// Counting worker threads (at least 1)
     #[arg(long, global = true, value_name = "N")]
     threads: Option<usize>,
-    /// Operational memory budget, e.g. 2G (bounds pairing partitions;
-    /// no allocator accounting, see crate docs)
+    /// Grouping budget, e.g. 2G (per spill partition or name validation set)
     #[arg(long, global = true, value_name = "SIZE", default_value = "2G")]
     memory_limit: String,
     /// Directory for external-memory temporary files
@@ -287,8 +269,8 @@ struct CountArgs {
     /// Multimapping policy
     #[arg(long, value_enum, default_value_t = NonUniqueArg::None)]
     nonunique: NonUniqueArg,
-    /// Assumed sort order of the alignment input
-    #[arg(long, value_enum, default_value_t = OrderArg::Name)]
+    /// Grouping order of the alignment input
+    #[arg(long, value_enum, default_value_t = OrderArg::Unsorted)]
     order: OrderArg,
     /// Minimum MAPQ (unavailable MAPQ 255 passes)
     #[arg(long = "min-mapq", value_name = "Q", default_value_t = 0)]
@@ -393,315 +375,6 @@ struct Globals {
     seed: u64,
     quiet: bool,
     verbose: bool,
-}
-
-// ---------------------------------------------------------------------------
-// Reusable counting pipeline
-// ---------------------------------------------------------------------------
-
-/// One alignment input for [`run_count`].
-#[derive(Debug, Clone)]
-pub struct CountInput {
-    /// Path, or `-` for stdin.
-    pub path: String,
-    /// Column/sample label used by multi-input outputs.
-    pub name: String,
-}
-
-/// Everything [`run_count`] needs.
-#[derive(Debug, Clone)]
-pub struct CountParams {
-    /// Alignment inputs, in output-column order.
-    pub inputs: Vec<CountInput>,
-    /// Annotation file (alternative to `index`).
-    pub annotation: Option<PathBuf>,
-    /// Prebuilt KCI index (alternative to `annotation`).
-    pub index: Option<PathBuf>,
-    /// Chromosome-name alias table.
-    pub alias_map: Option<PathBuf>,
-    /// Annotation format name; detected from the file name when `None`.
-    pub annotation_format: Option<String>,
-    /// Feature type filter.
-    pub feature_type: String,
-    /// Grouping attribute.
-    pub group_by: String,
-    /// Alignment format hint (`sam`/`bam`); auto-detected when `None`.
-    pub alignment_format: Option<String>,
-    /// Counting unit.
-    pub unit: CountingUnit,
-    /// Overlap resolution mode.
-    pub mode: OverlapMode,
-    /// Strand protocol.
-    pub strandedness: Strandedness,
-    /// Multimapping policy.
-    pub nonunique: NonUnique,
-    /// Assumed input order.
-    pub order: InputOrder,
-    /// Record and overlap filters.
-    pub filters: Filters,
-    /// HTSeq-profile multimapper accounting and single-end independent
-    /// scoring (see [`CountingConfig::htseq_accounting`]).
-    pub htseq_accounting: bool,
-    /// Seed for `NonUnique::Random`.
-    pub seed: u64,
-    /// Worker threads (at least 1).
-    pub threads: usize,
-    /// Operational memory budget (pairing partitions, see module docs).
-    pub memory_limit: u64,
-    /// Directory for external-memory temporary files.
-    pub tmp_dir: Option<PathBuf>,
-    /// Suppress progress output.
-    pub quiet: bool,
-    /// Print resolved settings.
-    pub verbose: bool,
-}
-
-/// Result of a counting run: one counter per input, in input order.
-pub struct CountRun {
-    /// Interned feature identifiers (counter row order).
-    pub feature_ids: Vec<String>,
-    /// Annotation records as parsed (empty when loaded from a KCI index).
-    pub records: Vec<FeatureRecord>,
-    /// Shared feature index used for the assignments.
-    pub index: Arc<FeatureIndex>,
-    /// One counter per input, in input order.
-    pub counters: Vec<Counter>,
-    /// Content fingerprint of the annotation source.
-    pub fingerprint: String,
-}
-
-/// Runs the counting pipeline: loads features, then counts every input
-/// with bounded parallelism and returns one counter per input.
-///
-/// Parallel model: the MAIN thread is the producer — it reads the
-/// alignment stream through a [`pairing::FragmentSource`] and ships
-/// fragments into a bounded channel; `threads` worker threads each own a
-/// [`Counter`] and assign fragments against the immutably shared feature
-/// index, header and configuration. Counters merge in a fixed
-/// worker-index order; weights are exact fixed-point integers, so results
-/// are identical across thread counts.
-pub fn run_count(params: &CountParams) -> Result<CountRun> {
-    if params.threads == 0 {
-        return Err(Error::Config("--threads must be at least 1".to_string()));
-    }
-    if params.inputs.is_empty() {
-        return Err(Error::Config("no alignment input given".to_string()));
-    }
-    if fraction_out_of_range(params.filters.min_read_overlap_fraction)
-        || fraction_out_of_range(params.filters.min_feature_overlap_fraction)
-    {
-        return Err(Error::Config(
-            "overlap fractions must be within 0.0..=1.0".to_string(),
-        ));
-    }
-    let (records, index, fingerprint) = load_features(params)?;
-    let n_features = index.n_features();
-    let index = Arc::new(index);
-    let config = Arc::new(CountingConfig {
-        unit: params.unit,
-        mode: params.mode,
-        strandedness: params.strandedness,
-        nonunique: params.nonunique,
-        filters: params.filters.clone(),
-        seed: params.seed,
-        htseq_accounting: params.htseq_accounting,
-    });
-    if params.verbose {
-        progress(params, format!("resolved counting config: {config:?}"));
-    }
-    let mut counters = Vec::with_capacity(params.inputs.len());
-    for (nth, input) in params.inputs.iter().enumerate() {
-        progress(
-            params,
-            format!(
-                "counting input {}/{}: {}",
-                nth + 1,
-                params.inputs.len(),
-                input.path
-            ),
-        );
-        let reader = Reader::open(
-            Some(Path::new(&input.path)),
-            params.alignment_format.as_deref(),
-            true,
-        )?;
-        let header = reader.header.clone();
-        counters.push(count_reader(
-            reader, header, params, &index, &config, n_features,
-        )?);
-    }
-    Ok(CountRun {
-        feature_ids: index.feature_ids.clone(),
-        records,
-        index,
-        counters,
-        fingerprint,
-    })
-}
-
-/// Counts one alignment stream with bounded producer/consumer parallelism.
-fn count_reader(
-    reader: Reader,
-    header: Header,
-    params: &CountParams,
-    index: &Arc<FeatureIndex>,
-    config: &Arc<CountingConfig>,
-    n_features: usize,
-) -> Result<Counter> {
-    // The budget caps EACH pairing partition (64 of them), see module docs.
-    let max_buffer = params.memory_limit as usize;
-    let mut source =
-        pairing::fragment_source(reader, params.order, max_buffer, params.tmp_dir.clone())?;
-    for note in source.notes() {
-        progress(params, format!("pairing: {note}"));
-    }
-    let header = Arc::new(header);
-    let (tx, rx) = sync_channel::<Fragment>(1024);
-    // Alignment-unit counting splits every QNAME group into single-record
-    // units; Read/Fragment units count the whole QNAME group as one. The
-    // HTSeq profile scores each single-end record independently (HTSeq
-    // does not QNAME-merge NH>1 siblings) while keeping paired records
-    // grouped as one fragment unit.
-    let split_units = params.unit == CountingUnit::Alignment;
-    let htseq_single_end_independent = config.htseq_accounting;
-    let mut producer_error: Option<Error> = None;
-    let worker_counters = std::thread::scope(|scope| {
-        let rx = Arc::new(Mutex::new(rx));
-        let handles: Vec<_> = (0..params.threads)
-            .map(|_| {
-                let rx = Arc::clone(&rx);
-                let index = Arc::clone(index);
-                let header = Arc::clone(&header);
-                let config = Arc::clone(config);
-                scope.spawn(move || {
-                    let mut counter = Counter::new(n_features);
-                    let mut stats = Stats::default();
-                    loop {
-                        let received = rx.lock().expect("receiver mutex").recv();
-                        match received {
-                            Ok(fragment) => {
-                                let assignment =
-                                    assign(&fragment, &index, &header, &config, &mut stats);
-                                counter.add(&assignment);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    counter.stats = stats;
-                    counter
-                })
-            })
-            .collect();
-        loop {
-            let fragment = match source.next_fragment() {
-                Ok(Some(group)) => group,
-                Ok(None) => break,
-                Err(error) => {
-                    producer_error = Some(error);
-                    break;
-                }
-            };
-            if split_units {
-                let mut sent = true;
-                for record in fragment.records {
-                    let unit = Fragment {
-                        qname: fragment.qname.clone(),
-                        records: vec![record],
-                    };
-                    if tx.send(unit).is_err() {
-                        sent = false;
-                        break;
-                    }
-                }
-                if !sent {
-                    break;
-                }
-            } else if htseq_single_end_independent {
-                // Single-end records become one unit each; every paired
-                // record (flag 0x1) of the QNAME group stays together.
-                let mut paired = Vec::new();
-                let mut sent = true;
-                for record in fragment.records {
-                    if SamFlags(record.flag).paired() {
-                        paired.push(record);
-                        continue;
-                    }
-                    let unit = Fragment {
-                        qname: fragment.qname.clone(),
-                        records: vec![record],
-                    };
-                    if tx.send(unit).is_err() {
-                        sent = false;
-                        break;
-                    }
-                }
-                if sent && !paired.is_empty() {
-                    let unit = Fragment {
-                        qname: fragment.qname.clone(),
-                        records: paired,
-                    };
-                    sent = tx.send(unit).is_ok();
-                }
-                if !sent {
-                    break;
-                }
-            } else if tx.send(fragment).is_err() {
-                break;
-            }
-        }
-        drop(tx);
-        // Collect in spawn order: the merge order is fixed regardless of
-        // which worker consumed which fragment.
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("counting worker"))
-            .collect::<Vec<Counter>>()
-    });
-    if let Some(error) = producer_error {
-        return Err(error);
-    }
-    let mut merged = Counter::merge_thread_counters(worker_counters);
-    let (read, emitted) = source.record_counts();
-    if read != emitted {
-        merged.stats.warnings.push(format!(
-            "pairing read {read} records but placed {emitted} into fragments"
-        ));
-    }
-    Ok(merged)
-}
-
-/// Loads annotation features from `--annotation` or `--index`.
-fn load_features(params: &CountParams) -> Result<(Vec<FeatureRecord>, FeatureIndex, String)> {
-    if let Some(index_path) = &params.index {
-        let bytes = fs::read(index_path)?;
-        let kci_index = kci::load(&bytes)?;
-        let index = kci_index.to_feature_index()?;
-        let fingerprint = format!("kci-{:016x}", kci_index.content_fingerprint());
-        return Ok((Vec::new(), index, fingerprint));
-    }
-    let Some(annotation_path) = &params.annotation else {
-        return Err(Error::Config(
-            "either --annotation or --index is required".to_string(),
-        ));
-    };
-    let alias = params
-        .alias_map
-        .as_deref()
-        .map(AliasMap::from_file)
-        .transpose()?;
-    let format = match &params.annotation_format {
-        Some(name) => parse_annotation_format(name)?,
-        None => AnnotationFormat::detect(annotation_path)?,
-    };
-    let records = annotation::parse(
-        annotation_path,
-        format,
-        &params.feature_type,
-        &params.group_by,
-        alias.as_ref(),
-    )?;
-    let index = FeatureIndex::build(&records)?;
-    Ok((records, index, file_fingerprint(annotation_path)?))
 }
 
 // ---------------------------------------------------------------------------
@@ -900,22 +573,9 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     let started = Instant::now();
     let run = run_count(&params)?;
     let runtime = started.elapsed();
-    fs::create_dir_all(out_dir)?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let fractional = output_fractional(&params.filters, params.nonunique);
-
-    let counts_path = out_dir.join("counts.tsv");
-    atomic_write(&counts_path, |buffer| {
-        emit_native(
-            buffer,
-            OutFormatArg::Tsv,
-            &run.feature_ids,
-            &samples,
-            &counters,
-            fractional,
-        )
-    })?;
 
     let stats = merged_stats(&run.counters);
     let meta = SummaryMeta {
@@ -930,33 +590,22 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         unassigned: stats.total_units.saturating_sub(stats.assigned),
         ambiguous: stats.ambiguous,
         multimapping: stats.multimapping,
-        output_paths: vec![
-            "counts.tsv".to_string(),
-            "summary.json".to_string(),
-            "pipeline_step.json".to_string(),
-        ],
+        output_paths: RUN_OUTPUTS.map(String::from).into(),
         runtime_ms: u64::try_from(runtime.as_millis()).unwrap_or(u64::MAX),
         // No allocator accounting exists, so peak memory is never invented.
         peak_memory_bytes: None,
         warnings: stats.warnings,
     };
-    let summary_path = out_dir.join("summary.json");
-    atomic_write(&summary_path, |buffer| write_summary_json(buffer, &meta))?;
-    let step_path = out_dir.join("pipeline_step.json");
-    atomic_write(&step_path, |buffer| {
-        write_pipeline_step_json(
+    publish_run(out_dir, &meta, |buffer| {
+        emit_native(
             buffer,
-            "count",
-            VERSION,
-            "ok",
-            &[
-                "counts.tsv".to_string(),
-                "summary.json".to_string(),
-                "pipeline_step.json".to_string(),
-            ],
+            OutFormatArg::Tsv,
+            &run.feature_ids,
+            &samples,
+            &counters,
+            fractional,
         )
-    })?;
-    Ok(())
+    })
 }
 
 fn cmd_inspect(index: &Path) -> Result<()> {
@@ -1038,12 +687,11 @@ fn cmd_benchmark(records: u64, globals: &Globals) -> Result<()> {
     // Synthetic single-end reads over synthetic genes; no external dataset.
     let sam = synthetic_sam(records);
     let annotation = synthetic_annotation();
-    let index = Arc::new(FeatureIndex::build(&annotation)?);
-    let n_features = index.n_features();
-    let config = Arc::new(CountingConfig {
+    let index = FeatureIndex::build(&annotation)?;
+    let config = CountingConfig {
         unit: CountingUnit::Fragment,
         ..CountingConfig::default()
-    });
+    };
     let params = CountParams {
         inputs: Vec::new(),
         annotation: None,
@@ -1068,9 +716,8 @@ fn cmd_benchmark(records: u64, globals: &Globals) -> Result<()> {
         verbose: globals.verbose,
     };
     let reader = Reader::from_stream(ReaderKind::Sam, Box::new(std::io::Cursor::new(sam)))?;
-    let header = reader.header.clone();
     let started = Instant::now();
-    let counter = count_reader(reader, header, &params, &index, &config, n_features)?;
+    let counter = count_reader(reader, &params, &index, &config, params.order)?;
     let elapsed = started.elapsed();
     let per_second = if elapsed.as_secs_f64() > 0.0 {
         records as f64 / elapsed.as_secs_f64()
@@ -1310,8 +957,7 @@ fn cmd_featurecounts(
         // other before counting; one read pair is ONE fragment. External
         // QNAME-hash partitioning groups mates regardless of the input
         // order (extra read/write pass over temporary intermediates).
-        // Single-end and `-p`-alone counting split every record anyway,
-        // so the grouping choice does not change their counts.
+        // Single-end and `-p`-alone alignment units bypass grouping.
         order: InputOrder::Unsorted,
         filters: config.filters.clone(),
         htseq_accounting: false,
@@ -1425,11 +1071,6 @@ fn effective_threads(threads: Option<usize>) -> usize {
     })
 }
 
-/// Whether a fractional threshold is unusable (NaN or outside 0..=1).
-fn fraction_out_of_range(fraction: f64) -> bool {
-    fraction.is_nan() || !(0.0..=1.0).contains(&fraction)
-}
-
 fn unit_from_arg(unit: UnitArg) -> CountingUnit {
     match unit {
         UnitArg::Alignment => CountingUnit::Alignment,
@@ -1490,31 +1131,6 @@ fn unit_name(unit: CountingUnit) -> &'static str {
     }
 }
 
-fn annotation_format_name(format: AnnotationFormat) -> &'static str {
-    match format {
-        AnnotationFormat::Gtf => "gtf",
-        AnnotationFormat::Gff3 => "gff3",
-        AnnotationFormat::Bed3 => "bed3",
-        AnnotationFormat::Bed6 => "bed",
-        AnnotationFormat::Bed12 => "bed12",
-        AnnotationFormat::Saf => "saf",
-    }
-}
-
-fn parse_annotation_format(name: &str) -> Result<AnnotationFormat> {
-    match name.to_ascii_lowercase().as_str() {
-        "gtf" => Ok(AnnotationFormat::Gtf),
-        "gff3" | "gff" => Ok(AnnotationFormat::Gff3),
-        "bed" => Ok(AnnotationFormat::Bed6),
-        "bed3" => Ok(AnnotationFormat::Bed3),
-        "bed12" => Ok(AnnotationFormat::Bed12),
-        "saf" => Ok(AnnotationFormat::Saf),
-        other => Err(Error::Config(format!(
-            "unknown annotation format `{other}`: expected gtf, gff3, bed, bed3, bed12 or saf"
-        ))),
-    }
-}
-
 /// Parses `--memory-limit` values such as `2G`, `2GB`, `512M`, `1T`,
 /// `65536K` or a plain byte count.
 fn parse_memory_limit(text: &str) -> Result<u64> {
@@ -1544,25 +1160,6 @@ fn parse_memory_limit(text: &str) -> Result<u64> {
             "--memory-limit `{text}` overflows a u64 byte count"
         ))
     })
-}
-
-/// FNV-1a 64 over the file bytes, read in chunks.
-fn file_fingerprint(path: &Path) -> Result<String> {
-    use std::io::Read as _;
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut file = fs::File::open(path)?;
-    let mut buffer = [0u8; 65_536];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        for &byte in &buffer[..read] {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    Ok(format!("{hash:016x}"))
 }
 
 /// Sums the per-input stats; warnings are sorted and deduplicated so the
@@ -1639,12 +1236,6 @@ fn emit_native(
             Ok(())
         }
         _ => body(w),
-    }
-}
-
-fn progress(params: &CountParams, message: String) {
-    if !params.quiet {
-        eprintln!("kira-count: {message}");
     }
 }
 

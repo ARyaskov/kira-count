@@ -3,24 +3,33 @@
 //! Features are interned deterministically (sorted by group id, then by
 //! chromosome) into compact `u32` ids. Per chromosome, block entries are
 //! kept sorted by `(start, end, feature_id)` with a prefix maximum of
-//! `end`, enabling pruned binary-search queries. Identical block lists of
-//! the same feature on the same chromosome are deduplicated; different
-//! block lists (isoforms) coalesce into one merged segment list.
+//! `end`, enabling pruned binary-search queries. Identical intervals of
+//! the same feature on the same chromosome are deduplicated, and its
+//! intervals coalesce into one merged segment list per chromosome.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::annotation::FeatureRecord;
-use crate::error::Result;
-use crate::interval::{Interval, Strand};
+use crate::error::{Error, Result};
+use crate::interval::{Interval, Strand, merge_segments};
 
-/// Sorted block entries for one chromosome with prefix maximum end.
+/// Sorted block entries grouped by chromosome, with query accelerators.
 #[derive(Debug, Clone, Default)]
-struct ChrEntries {
-    starts: Vec<u64>,
-    ends: Vec<u64>,
-    fids: Vec<u32>,
-    /// prefix_max_end[i] = max end over entries 0..=i (nondecreasing).
-    prefix_max_end: Vec<u64>,
+pub(crate) struct IndexEntries {
+    pub(crate) starts: Vec<u64>,
+    pub(crate) ends: Vec<u64>,
+    pub(crate) fids: Vec<u32>,
+    pub(crate) chr_index: Vec<(u64, u64)>,
+    pub(crate) prefix_max_end: Vec<Vec<u64>>,
+}
+
+/// Interned dictionaries and normalized blocks shared by annotation and KCI.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct IndexData {
+    pub(crate) chromosomes: Vec<String>,
+    pub(crate) feature_ids: Vec<String>,
+    pub(crate) strands: Vec<Strand>,
+    pub(crate) entries: IndexEntries,
 }
 
 /// Queryable index over parsed feature records.
@@ -31,139 +40,136 @@ pub struct FeatureIndex {
     /// Interned feature (group) identifiers, sorted; position is the
     /// feature id.
     pub feature_ids: Vec<String>,
-    /// Merged segments per feature id, aggregated across chromosomes.
-    pub feature_segments: Vec<Vec<Interval>>,
+    /// Merged segments per (chromosome id, feature id). Blocks of one
+    /// feature coalesce only within the same reference sequence; a
+    /// cross-chromosome merge would fabricate a span covering reads that
+    /// touch neither exon.
+    pub feature_segments: BTreeMap<(u32, u32), Vec<Interval>>,
     /// Strand per feature id; conflicting records for one feature degrade
     /// to `Unknown` (stranded counting then treats the feature as
     /// unstranded).
     pub feature_strands: Vec<Strand>,
     /// Per-chromosome block entries, private query state.
-    entries: Vec<ChrEntries>,
+    entries: IndexEntries,
 }
 
-impl FeatureIndex {
-    /// Builds the index from parsed records. Returns an error only when a
-    /// record carries invalid coordinates; duplicates are normalized away.
-    pub fn build(records: &[FeatureRecord]) -> Result<Self> {
-        // Deterministic interning: sorted unique chromosome names and group
-        // ids.
+impl IndexData {
+    pub(crate) fn from_records(records: &[FeatureRecord]) -> Result<Self> {
         let chr_set: BTreeSet<&str> = records.iter().map(|r| r.chr.as_str()).collect();
         let feature_set: BTreeSet<&str> = records.iter().map(|r| r.group_id.as_str()).collect();
         let chromosomes: Vec<String> = chr_set.into_iter().map(str::to_string).collect();
         let feature_ids: Vec<String> = feature_set.into_iter().map(str::to_string).collect();
-
-        let chr_id = |name: &str| -> Option<u32> {
-            chromosomes
-                .binary_search_by(|c| c.as_str().cmp(name))
-                .ok()
-                .map(|i| i as u32)
-        };
-        let fid = |group: &str| -> Option<u32> {
-            feature_ids
-                .binary_search_by(|f| f.as_str().cmp(group))
-                .ok()
-                .map(|i| i as u32)
-        };
-
-        // Deduplicate identical (chromosome, sorted block list) pairs per
-        // feature, then coalesce all blocks of a feature into one segment
-        // list.
-        let mut unique: BTreeSet<(u32, u32, Vec<Interval>)> = BTreeSet::new();
-        let mut segments: Vec<Vec<Interval>> = vec![Vec::new(); feature_ids.len()];
+        let mut per_chr: Vec<Vec<(u64, u64, u32)>> = vec![Vec::new(); chromosomes.len()];
+        let mut strands: Vec<Option<Strand>> = vec![None; feature_ids.len()];
         for record in records {
+            let chr = chromosomes
+                .binary_search(&record.chr)
+                .expect("chromosome interned from records");
+            let fid = feature_ids
+                .binary_search(&record.group_id)
+                .expect("feature id interned from records");
             for block in &record.blocks {
                 if block.start >= block.end {
-                    return Err(crate::error::Error::InvalidCoordinate(format!(
+                    return Err(Error::InvalidCoordinate(format!(
                         "feature `{}` has invalid block [{}, {})",
                         record.group_id, block.start, block.end
                     )));
                 }
+                per_chr[chr].push((block.start, block.end, fid as u32));
             }
-            let (Some(chr), Some(fid)) = (chr_id(&record.chr), fid(&record.group_id)) else {
-                continue;
-            };
-            let mut blocks = record.blocks.clone();
-            blocks.sort_unstable();
-            unique.insert((chr, fid, blocks));
-        }
-        // Group by feature: (fid, chr, blocks).
-        for (_, fid, blocks) in &unique {
-            let entry = &mut segments[*fid as usize];
-            entry.extend(blocks.iter().copied());
-        }
-        for list in &mut segments {
-            crate::interval::merge_segments(list);
-        }
-
-        // Feature strands: conflicting records for one feature degrade the
-        // feature to `Unknown`.
-        let mut feature_strands: Vec<Option<Strand>> = vec![None; feature_ids.len()];
-        for record in records {
-            let Some(fid) = fid(&record.group_id) else {
-                continue;
-            };
-            let slot = &mut feature_strands[fid as usize];
+            let slot = &mut strands[fid];
             match (*slot, record.strand) {
                 (None, s) => *slot = Some(s),
                 (Some(existing), s) if existing != s => *slot = Some(Strand::Unknown),
                 _ => {}
             }
         }
-        let feature_strands: Vec<Strand> = feature_strands
-            .into_iter()
-            .map(|s| s.unwrap_or(Strand::Unknown))
-            .collect();
 
-        // Per-chromosome entries sorted by (start, end, fid) with prefix
-        // maximum end.
-        let mut entries: Vec<Vec<(u64, u64, u32)>> = vec![Vec::new(); chromosomes.len()];
-        for (chr, fid, blocks) in &unique {
-            for block in blocks {
-                entries[*chr as usize].push((block.start, block.end, *fid));
+        let mut entries = IndexEntries::default();
+        for mut blocks in per_chr {
+            blocks.sort_unstable();
+            blocks.dedup();
+            entries
+                .chr_index
+                .push((entries.starts.len() as u64, blocks.len() as u64));
+            let mut prefix = Vec::with_capacity(blocks.len());
+            let mut max_end = 0;
+            for (start, end, fid) in blocks {
+                entries.starts.push(start);
+                entries.ends.push(end);
+                entries.fids.push(fid);
+                max_end = max_end.max(end);
+                prefix.push(max_end);
             }
+            entries.prefix_max_end.push(prefix);
         }
-        let entries: Vec<ChrEntries> = entries
-            .into_iter()
-            .map(|mut list| {
-                list.sort_unstable();
-                let mut chr_entries = ChrEntries::default();
-                for (start, end, fid) in list {
-                    let max_end = chr_entries
-                        .prefix_max_end
-                        .last()
-                        .copied()
-                        .unwrap_or(0)
-                        .max(end);
-                    chr_entries.starts.push(start);
-                    chr_entries.ends.push(end);
-                    chr_entries.fids.push(fid);
-                    chr_entries.prefix_max_end.push(max_end);
-                }
-                chr_entries
-            })
-            .collect();
-
         Ok(Self {
             chromosomes,
             feature_ids,
-            feature_segments: segments,
-            feature_strands,
+            strands: strands
+                .into_iter()
+                .map(|strand| strand.unwrap_or(Strand::Unknown))
+                .collect(),
             entries,
         })
+    }
+}
+
+impl FeatureIndex {
+    /// Builds the index from parsed records. Returns an error only when a
+    /// record carries invalid coordinates; duplicates are normalized away.
+    pub fn build(records: &[FeatureRecord]) -> Result<Self> {
+        Ok(Self::from_normalized(IndexData::from_records(records)?))
+    }
+
+    /// Builds the per-feature unions from normalized, validated blocks.
+    pub(crate) fn from_normalized(data: IndexData) -> Self {
+        let IndexData {
+            chromosomes,
+            feature_ids,
+            strands: feature_strands,
+            entries,
+        } = data;
+        let mut feature_segments: BTreeMap<(u32, u32), Vec<Interval>> = BTreeMap::new();
+        for (chr, &(first, count)) in entries.chr_index.iter().enumerate() {
+            for index in first as usize..(first + count) as usize {
+                feature_segments
+                    .entry((chr as u32, entries.fids[index]))
+                    .or_default()
+                    .push(Interval {
+                        start: entries.starts[index],
+                        end: entries.ends[index],
+                    });
+            }
+        }
+        for segments in feature_segments.values_mut() {
+            merge_segments(segments);
+        }
+        Self {
+            chromosomes,
+            feature_ids,
+            feature_segments,
+            feature_strands,
+            entries,
+        }
     }
 
     /// Features whose blocks on chromosome `chr_id` overlap `span`, sorted
     /// and deduplicated.
     pub fn query(&self, chr_id: u32, span: &Interval) -> Vec<u32> {
-        let Some(entries) = self.entries.get(chr_id as usize) else {
+        let entries = &self.entries;
+        let Some(&(first, count)) = entries.chr_index.get(chr_id as usize) else {
             return Vec::new();
         };
+        let first = first as usize;
+        let count = count as usize;
         // Entries sorted by start: candidates with start >= span.end can be
         // dropped from the tail; the nondecreasing prefix-maximum end drops
         // everything before the first entry chain that can still reach into
         // the span.
-        let high = entries.starts.partition_point(|&s| s < span.end);
-        let low = entries.prefix_max_end.partition_point(|&m| m <= span.start);
+        let high = first + entries.starts[first..first + count].partition_point(|&s| s < span.end);
+        let low =
+            first + entries.prefix_max_end[chr_id as usize].partition_point(|&m| m <= span.start);
         let mut fids = Vec::new();
         if low < high {
             for i in low..high {
@@ -177,12 +183,22 @@ impl FeatureIndex {
         fids
     }
 
-    /// Merged reference segments of a feature, across chromosomes.
-    pub fn segments(&self, fid: u32) -> &[Interval] {
+    /// Merged segments of a feature on one chromosome.
+    pub fn segments(&self, chr_id: u32, fid: u32) -> &[Interval] {
         self.feature_segments
-            .get(fid as usize)
+            .get(&(chr_id, fid))
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Total merged segment length of a feature across all chromosomes;
+    /// each chromosome contributes its own coalesced segments.
+    pub fn feature_length(&self, fid: u32) -> u64 {
+        self.feature_segments
+            .iter()
+            .filter(|((_, f), _)| *f == fid)
+            .flat_map(|(_, list)| list.iter().map(Interval::len))
+            .sum()
     }
 
     /// Number of interned features.
@@ -277,8 +293,8 @@ mod tests {
         assert_eq!(index.chr_id("chr2"), Some(1));
         assert_eq!(index.chr_id("chrX"), None);
 
-        assert_eq!(index.segments(0), &[iv(5, 15), iv(20, 30)]);
-        assert_eq!(index.segments(1), &[iv(0, 10)]);
+        assert_eq!(index.segments(0, 0), &[iv(5, 15), iv(20, 30)]);
+        assert_eq!(index.segments(1, 1), &[iv(0, 10)]);
 
         assert_eq!(index.query(0, &iv(0, 5)), Vec::<u32>::new());
         assert_eq!(index.query(0, &iv(10, 12)), vec![0]);
@@ -297,7 +313,7 @@ mod tests {
             record("G1", "chr1", vec![iv(10, 20)]),
         ];
         let index = FeatureIndex::build(&records).expect("build");
-        assert_eq!(index.segments(0), vec![iv(10, 20)]);
+        assert_eq!(index.segments(0, 0), vec![iv(10, 20)]);
         assert_eq!(index.query(0, &iv(10, 20)), vec![0]);
     }
 
@@ -308,9 +324,26 @@ mod tests {
             record("G1", "chr1", vec![iv(0, 10), iv(40, 50)]),
         ];
         let index = FeatureIndex::build(&records).expect("build");
-        assert_eq!(index.segments(0), vec![iv(0, 10), iv(20, 30), iv(40, 50)]);
+        assert_eq!(
+            index.segments(0, 0),
+            vec![iv(0, 10), iv(20, 30), iv(40, 50)]
+        );
         // Both records' blocks still answer queries on their own chr.
         assert_eq!(index.query(0, &iv(40, 50)), vec![0]);
+    }
+
+    #[test]
+    fn cross_chromosome_blocks_stay_scoped() {
+        // Adjacent-ish exons on different chromosomes must not merge into
+        // one cross-chromosome segment.
+        let records = vec![
+            record("G1", "chr1", vec![iv(100, 110)]),
+            record("G1", "chr2", vec![iv(110, 120)]),
+        ];
+        let index = FeatureIndex::build(&records).expect("build");
+        assert_eq!(index.segments(0, 0), vec![iv(100, 110)]);
+        assert_eq!(index.segments(1, 0), vec![iv(110, 120)]);
+        assert_eq!(index.feature_length(0), 20);
     }
 
     #[test]

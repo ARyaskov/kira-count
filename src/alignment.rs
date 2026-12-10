@@ -3,10 +3,10 @@
 //!
 //! Positions are 0-based (`None` when unmapped). BAM decoding is lazy: the
 //! raw record block is read into the caller's scratch buffer and only
-//! refID, POS, flag, MAPQ, CIGAR, mate fields, TLEN and the NH/CB/UB tags
-//! are decoded; SEQ/QUAL bytes are skipped by offset arithmetic and never
-//! materialized. Records spanning BGZF block boundaries are handled by the
-//! BGZF reader.
+//! refID, POS, flag, MAPQ, CIGAR (including the CG overflow tag), mate
+//! fields, TLEN and the NH/CB/UB tags are decoded. SEQ/QUAL bytes are
+//! skipped by offset arithmetic and never materialized. Records spanning
+//! BGZF block boundaries are handled by the BGZF reader.
 //!
 //! Backend: `noodles-bgzf` 0.53.0 decompression plus `noodles-bam` 0.99.0
 //! magic verification and SAM-header parsing, with manual little-endian
@@ -668,22 +668,7 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
     let qname = String::from_utf8_lossy(&name_bytes[..l_read_name - 1]).into_owned();
 
     // One `u32` per CIGAR op: `(length << 4) | op_code`.
-    let cigar_words = take(
-        &mut off,
-        n_cigar.checked_mul(4).expect("fits usize"),
-        "CIGAR",
-    )?;
-    let mut entries = Vec::with_capacity(n_cigar);
-    // `take` above guarantees the slice length is a multiple of 4.
-    for word in cigar_words.as_chunks::<4>().0 {
-        let raw = u32::from_le_bytes(*word);
-        entries.push((raw >> 4, (raw & 0xF) as u8));
-    }
-    let cigar = if n_cigar == 0 {
-        None
-    } else {
-        Some(Cigar::from_bam(&entries)?)
-    };
+    let cigar_words = take(&mut off, n_cigar * 4, "CIGAR")?;
 
     // Skip sequence (4-bit packed) and quality scores without decoding.
     let _seq = take(&mut off, l_seq.div_ceil(2), "sequence")?;
@@ -699,7 +684,7 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
         } else {
             Some(mapq_raw)
         },
-        cigar,
+        cigar: None,
         mate_ref_id,
         mate_pos,
         tlen,
@@ -708,6 +693,7 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
         ub: None,
     };
 
+    let mut long_cigar_words = None;
     while off < data.len() {
         let tag = (le_byte(off)?, le_byte(off + 1)?);
         let ty = le_byte(off + 2)?;
@@ -715,6 +701,21 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
         match tag {
             (b'N', b'H') => {
                 record.nh = Some(read_bam_aux_int(data, &mut off, ty)?);
+            }
+            (b'C', b'G') => {
+                if long_cigar_words.is_some() {
+                    return Err(Error::Corrupt("duplicate BAM CG tag".to_string()));
+                }
+                if ty != b'B' || take(&mut off, 1, "CG subtype")? != b"I" {
+                    return Err(Error::Corrupt("BAM CG tag must be a B,I array".to_string()));
+                }
+                let count =
+                    u32::from_le_bytes(take(&mut off, 4, "CG count")?.try_into().expect("4 bytes"))
+                        as usize;
+                let size = count
+                    .checked_mul(4)
+                    .ok_or_else(|| Error::Corrupt("BAM CG length overflows".to_string()))?;
+                long_cigar_words = Some(take(&mut off, size, "CG array")?);
             }
             (b'C', b'B') | (b'U', b'B') => {
                 if ty != b'Z' {
@@ -738,7 +739,53 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
         }
     }
 
+    record.cigar = if let Some(words) = long_cigar_words {
+        // BAM 1.6 section 4.2.2 stores long CIGARs in CG:B,I and puts
+        // l_seq S and reference_span N in the core CIGAR field.
+        let [clip, skip] = cigar_words.as_chunks::<4>().0 else {
+            return Err(Error::Corrupt(
+                "BAM CG tag requires a kSmN placeholder".to_string(),
+            ));
+        };
+        let (clip, skip) = (u32::from_le_bytes(*clip), u32::from_le_bytes(*skip));
+        if (clip & 0xf) != 4 || (clip >> 4) as usize != l_seq || (skip & 0xf) != 3 {
+            return Err(Error::Corrupt(
+                "invalid BAM CG kSmN placeholder".to_string(),
+            ));
+        }
+        if words.is_empty() {
+            return Err(Error::Corrupt("BAM CG array is empty".to_string()));
+        }
+        let cigar = decode_bam_cigar(words)?;
+        if cigar.reference_span()? != u64::from(skip >> 4)
+            || (l_seq != 0 && cigar.query_span()? != l_seq as u64)
+        {
+            return Err(Error::Corrupt(
+                "BAM CG CIGAR spans disagree with the placeholder or sequence length".to_string(),
+            ));
+        }
+        Some(cigar)
+    } else if cigar_words.is_empty() {
+        None
+    } else {
+        Some(decode_bam_cigar(cigar_words)?)
+    };
+
     Ok(record)
+}
+
+/// Decodes complete little-endian CIGAR words from the core field or CG.
+fn decode_bam_cigar(bytes: &[u8]) -> Result<Cigar> {
+    let entries: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| {
+            let raw = u32::from_le_bytes(*word);
+            (raw >> 4, (raw & 0xf) as u8)
+        })
+        .collect();
+    Cigar::from_bam(&entries)
 }
 
 /// Reads an integer aux value of any SAM integer type as `u32`.
@@ -887,12 +934,16 @@ mod tests {
     /// Serializes the BAM header (magic, text, reference entries with the
     /// NUL byte included in `l_name`, as htslib writes them).
     fn bam_header() -> Vec<u8> {
+        bam_header_for(HEADER_TEXT, &[("chr1", 1000), ("chr2", 2000)])
+    }
+
+    fn bam_header_for(text: &str, refs: &[(&str, u32)]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"BAM\x01");
-        out.extend_from_slice(&(HEADER_TEXT.len() as u32).to_le_bytes());
-        out.extend_from_slice(HEADER_TEXT.as_bytes());
-        out.extend_from_slice(&2u32.to_le_bytes()); // n_ref
-        for (name, len) in [("chr1", 1000u32), ("chr2", 2000u32)] {
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(&(refs.len() as u32).to_le_bytes());
+        for (name, len) in refs {
             out.extend_from_slice(&((name.len() + 1) as u32).to_le_bytes());
             out.extend_from_slice(name.as_bytes());
             out.push(0);
@@ -902,9 +953,10 @@ mod tests {
     }
 
     /// One aux value for the fixture writer.
-    enum Aux {
+    enum Aux<'a> {
         Int(u32),
         Text(&'static str),
+        U32Array(&'a [u32]),
     }
 
     /// Packs bases into BAM 4-bit encoding (first base in the high nibble).
@@ -943,7 +995,7 @@ mod tests {
         tlen: i32,
         seq: &str,
         qual: &[u8],
-        aux: &[(&str, Aux)],
+        aux: &[(&str, Aux<'_>)],
     ) -> Vec<u8> {
         assert_eq!(seq.len(), qual.len(), "fixture must store equal SEQ/QUAL");
         let mut body = Vec::new();
@@ -975,6 +1027,13 @@ mod tests {
                     body.push(b'Z');
                     body.extend_from_slice(text.as_bytes());
                     body.push(0);
+                }
+                Aux::U32Array(entries) => {
+                    body.extend_from_slice(b"BI");
+                    body.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+                    for entry in *entries {
+                        body.extend_from_slice(&entry.to_le_bytes());
+                    }
                 }
             }
         }
@@ -1223,6 +1282,81 @@ mod tests {
     }
 
     #[test]
+    fn long_bam_cigar_matches_sam_coverage() {
+        const HEADER: &str = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100000\n";
+        const REPEATS: u32 = 32_768;
+        let cigar_text = "1M1I".repeat(REPEATS as usize) + "3N2M";
+        let mut words = [0x10u32, 0x11].repeat(REPEATS as usize);
+        words.extend([0x33, 0x20]);
+        assert!(words.len() > usize::from(u16::MAX));
+        let query_len = 2 * REPEATS + 2;
+        let ref_len = REPEATS + 5;
+        let seq = "A".repeat(query_len as usize);
+        let sam =
+            format!("{HEADER}long\t0\tchr1\t101\t60\t{cigar_text}\t*\t0\t0\t{seq}\t*\tNH:i:1\n");
+        let mut bam = bam_header_for(HEADER, &[("chr1", 100_000)]);
+        bam.extend(bam_record(
+            "long",
+            0,
+            0,
+            100,
+            60,
+            &[(query_len, 4), (ref_len, 3)],
+            -1,
+            -1,
+            0,
+            &seq,
+            &vec![0xff; query_len as usize],
+            &[("CG", Aux::U32Array(&words)), ("NH", Aux::Int(1))],
+        ));
+        let sam = collect_records(sam.into_bytes(), ReaderKind::Sam).expect("SAM");
+        let bam = collect_records(assemble_bam_raw(bam), ReaderKind::Bam).expect("BAM");
+        assert_eq!(sam, bam);
+
+        let cigar = bam[0].cigar.as_ref().expect("restored CIGAR");
+        let blocks = cigar.aligned_blocks(100).expect("covered blocks");
+        assert_eq!((blocks[0].start, blocks[0].end), (100, 101));
+        let tail = blocks.last().expect("terminal match");
+        assert_eq!((tail.start, tail.end), (32_871, 32_873));
+        assert_eq!(cigar.covered_bases().expect("covered length"), 32_770);
+    }
+
+    #[test]
+    fn malformed_bam_cg_fails_instead_of_returning_the_placeholder() {
+        let encode = |span, cg| {
+            bam_record(
+                "broken",
+                0,
+                0,
+                100,
+                60,
+                &[(4, 4), (span, 3)],
+                -1,
+                -1,
+                0,
+                "ACGT",
+                &[0xff; 4],
+                &[("CG", cg)],
+            )
+        };
+        let mut truncated = encode(4, Aux::U32Array(&[0x40]));
+        let count = truncated
+            .windows(4)
+            .position(|bytes| bytes == b"CGBI")
+            .expect("CG header")
+            + 4;
+        truncated[count..count + 4].copy_from_slice(&2u32.to_le_bytes());
+        for bad in [
+            truncated,
+            encode(3, Aux::U32Array(&[0x40])),
+            encode(4, Aux::Int(1)),
+        ] {
+            let result = collect_records(assemble_bam(vec![bad], None), ReaderKind::Bam);
+            assert!(matches!(result, Err(Error::Corrupt(message)) if message.contains("CG")));
+        }
+    }
+
+    #[test]
     fn truncated_bam_returns_err() {
         let mut bytes = bam_bytes();
         bytes.truncate(bytes.len() - 3); // cut into the EOF marker and data
@@ -1300,7 +1434,10 @@ mod tests {
 
     /// Assembles BAM bytes from a raw (possibly corrupt) payload.
     fn assemble_bam_raw(payload: Vec<u8>) -> Vec<u8> {
-        let mut out = bgzf_block(&payload);
+        let mut out = Vec::new();
+        for block in payload.chunks(60 * 1024) {
+            out.extend(bgzf_block(block));
+        }
         out.extend_from_slice(&bgzf_eof_block());
         out
     }

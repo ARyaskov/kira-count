@@ -15,7 +15,7 @@ them.
 ## Scope
 
 * Alignment input: SAM text and BAM (BGZF), including stdin (`-`). BAM decoding is lazy —
-  only refID, POS, FLAG, MAPQ, CIGAR, mate fields, TLEN and the `NH`/`CB`/`UB` tags are
+  only refID, POS, FLAG, MAPQ, CIGAR, mate fields, TLEN and the `NH`/`CB`/`UB` tags and long CIGARs in `CG` are
   decoded; SEQ/QUAL bytes are never materialized.
 * Annotation input: GTF, GFF3, BED (3/6/12 columns), Subread SAF; gzip-decompressed
   transparently; chromosome-name alias tables supported.
@@ -126,9 +126,13 @@ machine's synthetic pipeline only; it is not a comparative benchmark against any
 
 ## Formats
 
-* **SAM** text and **BAM** (BGZF): coordinate and QNAME groups of any sort order. For
-  `--order pos` / `--order unsorted` the input is partitioned to temporary files under
-  `--tmp-dir`; `--order name` (the default) streams assuming name-sorted input.
+* **SAM** text and **BAM** (BGZF): grouping is independent of input order. The native
+  default, `--order unsorted`, and `--order pos` collate QNAME groups using temporary
+  files. With `--order name`, contiguous QNAME groups stream and are checked for repeated
+  names within the configured memory budget. For files, a repeat or budget exhaustion
+  causes an automatic recount with external grouping. For stdin, use `--order unsorted`
+  when contiguous grouping and validation capacity cannot be guaranteed. Alignment-unit
+  counting streams individual records without collating QNAMEs.
 * **GTF/GFF3**: 9-column text, 1-based inclusive, attributes parsed as `key "value";` (GTF)
   or `key=value;` (GFF3). Malformed attribute text is an error, never silently dropped.
 * **BED**: 3, 6 or 12 columns, already 0-based half-open. BED12 block structure becomes the
@@ -181,7 +185,6 @@ explicitly deferred:
 * AVX-512 (not implemented).
 * CRAM, single-cell/UMI counting, `expr.bin`, HDF5/H5AD.
 * BAI/CSI indexed queries (alignment input is read end-to-end, not by region).
-* Compressed-gap (CG) long-CIGAR records.
 * Single-pass multi-feature counting (`--count gene,exon` in one pass; only one feature
   family is supported).
 * Persistent Genomic Maps (PGM) indices.

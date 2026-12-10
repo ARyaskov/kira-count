@@ -119,17 +119,15 @@ Not started. Concrete next steps, in rough order of leverage:
    discipline).
 2. **BAI/CSI indexed region queries** (noodles-csi/bam indexed reader;
    requires deciding region-query semantics for fragment grouping).
-3. **CG long-CIGAR tag decoding** (extend the CIGAR record model; the
-   `D`/`N` block logic already exists).
-4. **Single-pass multi-feature counting** (`--count gene,exon`): one
+3. **Single-pass multi-feature counting** (`--count gene,exon`): one
    index per family and one aggregation pass per family; currently a
    multi-family request is an explicit "deferred" error (tested).
-5. **UMI-aware counting**: CB/UB parsing already happens; add
+4. **UMI-aware counting**: CB/UB parsing already happens; add
    deduplication policies and per-barcode counters (unblocks real per-
    barcode MEX output).
-6. **HDF5/H5AD and `expr.bin` outputs** (add `hdf5` writer behind a
+5. **HDF5/H5AD and `expr.bin` outputs** (add `hdf5` writer behind a
    feature flag; keep the atomic-write contract).
-7. **PGM indices** (if phase 4 evaluation favors them).
+6. **PGM indices** (if phase 4 evaluation favors them).
 
 Deliberately out of scope, permanently: probabilistic transcript
 quantification (Salmon/kallisto/RSEM territory) and any Cell Ranger /
