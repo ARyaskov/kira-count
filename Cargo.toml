@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
+description = "Count sequencing alignments over annotated genomic features"
+repository = "https://github.com/ARyaskov/kira-count"
+readme = "README.md"
 
 [workspace]
 resolver = "3"
@@ -22,7 +25,7 @@ noodles-sam = "=0.94.0"
 flate2 = "=1.1.11"
 thiserror = "=2.0.21"
 clap = { version = "=4.6.9", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 crc32fast = "=1.5.5"
 memmap2 = { version = "=0.9.12", optional = true }
 
