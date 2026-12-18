@@ -1,27 +1,14 @@
-//! Fragment grouping by QNAME, correctness-first and bounded in memory.
+//! Grouping and assembly of read and fragment counting units.
 //!
-//! Invariants maintained here:
-//! * No alignment record is ever silently discarded; `record_counts()`
-//!   reports (records read, records placed into emitted fragments) and the
-//!   two are equal after a full drain.
-//! * Two records are never assumed to be one fragment merely because they
-//!   are adjacent — grouping is by equal QNAME only.
-//! * TLEN is never substituted for mate alignment blocks; every record
-//!   keeps its own CIGAR-derived blocks into counting.
-//! * Orphan records, cross-chromosome pairs and unmapped mates are grouped
-//!   by QNAME exactly like any other record.
+//! QNAME determines the initial group. Assembly uses read groups, mate
+//! flags and alignment loci to distinguish units within that group.
+//! Each mate retains its own CIGAR-derived blocks. TLEN is used only
+//! for length filters.
 //!
-//! External-memory mechanism (chosen design): for [`InputOrder::Pos`] and
-//! [`InputOrder::Unsorted`] the input is first partitioned by
-//! `fnv1a(QNAME) % 64` into temporary files of length-prefixed encoded
-//! records (one write pass), then each partition is loaded one at a time
-//! into an in-memory `HashMap<QNAME, Vec<AlignmentRecord>>` and groups are
-//! emitted in sorted-QNAME order (a second pass over the temporary
-//! intermediates — reported via `notes()`). This keeps memory bounded by
-//! the largest partition; records of one QNAME always land in the same
-//! partition. The alternative (bounded HashMap with spill-to-temp and a
-//! later merge pass) was rejected because merging spilled groups needs the
-//! same partitioning step anyway.
+//! For [`InputOrder::Pos`] and [`InputOrder::Unsorted`], small inputs stay
+//! in memory. Larger inputs spill length-prefixed records to hash partitions.
+//! Oversized partitions split recursively, keeping a QNAME together.
+//! The budget applies to encoded data. Decoded records require additional memory.
 //!
 //! For [`InputOrder::Name`], one group is buffered and the names of
 //! visited groups are retained within an operational budget. A name

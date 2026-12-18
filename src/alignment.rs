@@ -1,10 +1,10 @@
-//! Alignment input: SAM text and BAM (BGZF) readers producing normalized
-//! records.
+//! Readers normalize SAM, BGZF-compressed BAM and reference-backed CRAM records.
+//! Indexed BAM queries use BAI or CSI. CRAM decoding requires the `hts` feature.
 //!
 //! Positions are 0-based (`None` when unmapped). BAM decoding is lazy: the
 //! raw record block is read into the caller's scratch buffer and only
 //! refID, POS, flag, MAPQ, CIGAR (including the CG overflow tag), mate
-//! fields, TLEN and the NH/CB/UB tags are decoded. SEQ/QUAL bytes are
+//! fields, TLEN and the NH/HI/RG/CB/UB tags are decoded. SEQ/QUAL bytes are
 //! skipped by offset arithmetic and never materialized. Records spanning
 //! BGZF block boundaries are handled by the BGZF reader.
 //!

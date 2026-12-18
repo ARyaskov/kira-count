@@ -1,8 +1,7 @@
 //! Output writers for native, HTSeq-compatible and featureCounts-compatible
 //! tables, MatrixMarket/MEX matrices, summaries and atomic file placement.
 //!
-//! All writers are deterministic: rows follow sorted identifiers, samples
-//! follow the caller's input order, and nothing is written to stdout.
+//! Matrix rows and columns preserve the supplied feature and sample order.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -455,9 +454,7 @@ pub fn write_summary_json(w: &mut dyn Write, meta: &SummaryMeta) -> Result<()> {
     Ok(())
 }
 
-/// Writes one pipeline-step descriptor. The schema is PROVISIONAL: the
-/// final KIRA schemas were unavailable when this was written, so keys and
-/// shapes may change once the schemas are published.
+/// Writes a pipeline-step descriptor using the current provisional schema.
 pub fn write_pipeline_step_json(
     w: &mut dyn Write,
     step: &str,
@@ -732,7 +729,7 @@ enum Kind {
 /// Dispatches on the lower-cased file-name extension: `.tsv`/`.tsv.gz`
 /// native TSV, `.csv` native CSV, `.mtx`/`.mtx.gz` MatrixMarket; anything
 /// else is [`Error::Unsupported`]. Output goes through [`atomic_write`].
-/// MatrixMarket files get one data column ([`SAMPLE_COLUMN`]).
+/// Matrix Market files get one data column. For multiple columns, use [`write_mtx_multi`].
 pub fn write_by_path(
     path: &Path,
     feature_ids: &[String],

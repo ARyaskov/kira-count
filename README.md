@@ -1,22 +1,31 @@
 # kira-count
 
-`kira-count` counts alignment records (SAM/BAM/CRAM alignments, reads or fragments) against genomic
-annotations (GTF, GFF3, BED, SAF). It assigns each counting unit to annotated features using
-exact interval set operations, with HTSeq-count- and featureCounts-compatible interfaces and a
-versioned binary annotation index (KCI).
+`kira-count` is a Rust library and command-line tool for counting reads and
+fragments against genomic annotations. It accepts SAM, BAM and CRAM alignments
+and GTF, GFF3, BED and SAF annotations. The native interface defaults to
+unstranded fragment counting with the union overlap rule.
 
-**This is alignment-based read/fragment assignment, not probabilistic transcript
-quantification.** `kira-count` does not estimate transcript abundances, does not model
-multi-mapping transcript-level probabilities, and is not an equivalent of Salmon, kallisto or
-RSEM. If you need transcript-level TPM estimates, use a transcript quantifier; if you need
-integer gene-level counts for DESeq2/edgeR-style differential analysis, this tool produces
-them.
+Use the resulting integer counts for gene-level analyses. Fractional and
+multi-assignment modes change the meaning of each column total. The tool
+does not estimate transcript abundances, call cells or deduplicate UMIs.
+
+## Installation
+
+Rust 1.100.0 or later is required to build from source.
+
+```sh
+cargo install kira-count --locked
+kira-count --help
+```
+
+For the Rust library, add `kira-count` to your dependencies and import
+`kira_count`. The `kira_count::pipeline::run_count` function accepts
+`&CountParams` and returns counts in input order.
 
 ## Scope
 
-* Alignment input: SAM text and BAM (BGZF), including stdin (`-`). BAM decoding is lazy —
-  only refID, POS, FLAG, MAPQ, CIGAR, mate fields, TLEN and the `NH`/`HI`/`RG`/`CB`/`UB` tags and long CIGARs in `CG` are
-  decoded; SEQ/QUAL bytes are never materialized.
+* Read SAM and BGZF-compressed BAM from files or stdin (`-`). For CRAM,
+  use a named input file and the matching reference FASTA.
 * Annotation input: GTF, GFF3, BED (3/6/12 columns), Subread SAF; gzip-decompressed
   transparently; chromosome-name alias tables apply to every annotation format, including
   BED, and to `index` (`--alias-map` is baked into the KCI).
@@ -28,29 +37,19 @@ them.
 * Compatibility profiles: `htseq` mirrors HTSeq-count 2.0.5 command-line defaults; the
   `featurecounts` subcommand mirrors featureCounts 2.1.1 defaults. The two reference tools
   have **different** defaults (e.g. strandedness), and this crate keeps the profiles separate.
-* Multimapping (`NH`) policy: don't count, count all hits, fractional 1/n per overlapping
-  feature (HTSeq `--nonunique fraction`; the NH tag does not divide), or deterministic
-  seeded pick. A missing `NH` tag is never treated as a confirmed unique alignment.
-* Output: native TSV/CSV, HTSeq-style special counters (`__no_feature`, `__ambiguous`, ...),
-  featureCounts-style tables plus `.summary`, MatrixMarket (MEX-style) matrices, plain and
-  gzipped, written atomically.
-* Determinism: results are identical across thread counts; multimapping picks are seeded;
-  counters merge in a fixed worker order; fixed-point arithmetic is exact.
-
-Out of scope: single-cell/UMI
-deduplication (`CB`/`UB` are parsed but unused), HDF5/H5AD output, transcript-level
-quantification.
+* Control alternative alignments with `--multimapping` and feature ambiguity
+  with `--assignment`. The `--missing-nh` policy determines how to handle
+  missing alignment multiplicity tags.
+* Export a table, a featureCounts summary or a sparse Matrix Market
+  matrix. Sample columns follow input order. The MEX library example
+  uses precomputed counts per barcode.
+* Counts use fixed-point weights with a resolution of 1e-9. Each inexact
+  division truncates toward zero. The run summary reports the total assigned
+  weight and an upper bound on rounding loss.
 
 ## Quickstart
 
-```sh
-cargo build --release
-```
-
-The binary is `target/release/kira-count`. Run `kira-count --help` or
-`kira-count <subcommand> --help` for the full option list.
-
-### Build an annotation index (optional; direct annotation loading is the default)
+### Build an optional annotation index
 
 ```sh
 kira-count index --annotation genes.gtf --output genes.kci
@@ -83,8 +82,8 @@ kira-count count --bam sample.bam --index genes.kci
 
 Key `count` options: `--unit alignment|read|fragment`, `--stranded unstranded|forward|reverse`,
 `--mode union|intersection-strict|intersection-nonempty`, `--nonunique none|all|fraction|random`,
-`--order name|pos|unsorted`, `--min-mapq`, `--min-overlap`, `--frac-overlap`,
-`--largest-overlap`, `-O/--assign-all`, `--fraction`, `--primary-only`, `--skip-secondary`,
+`--order name|pos|unsorted`, `--min-mapq`, `--min-overlap`, `--frac-overlap`, `--frac-overlap-feature`,
+`--largest-overlap`, `-O/--assign-all`, `--fractional`, `--primary-only`, `--skip-secondary`,
 `--skip-supplementary`, `--skip-duplicate`, `--skip-qc-fail`, `--require-proper-pair`,
 `--skip-unmapped-mate`, `--min-fragment-len`, `--max-fragment-len`, `--threads`, `--seed`.
 
@@ -100,14 +99,15 @@ kira-count htseq -r pos -s yes -m union -a 10 -t exon -i gene_id \
 ### featureCounts-compatible interface
 
 ```sh
-# Options mirror featureCounts 2.1.1 defaults: -s 0 (unstranded), -t exon,
-# -g gene_id; -O assigns to all overlapping features. --primary opts in to
-# featureCounts' on-by-default primary-alignment filter (off here)
-kira-count featurecounts -p -s 1 -t exon -g gene_id -a genes.gtf \
+# Unstranded paired-end data, counting one fragment per pair.
+kira-count featurecounts -p -s 0 -t exon -g gene_id -a genes.gtf \
     -o counts.tsv --countReadPairs sample.bam other.bam
 ```
 
-A `counts.tsv.summary` file is written next to the output table.
+The summary is written to `counts.tsv.summary`. In this profile, `-p`
+alone counts reads. Add `--countReadPairs` for fragments. Secondary
+alignments are retained by default. The `--primary` flag excludes
+secondary records (0x100) and retains supplementary records (0x800).
 
 ### Validate
 
@@ -116,7 +116,8 @@ kira-count validate --annotation genes.gtf --index genes.kci --bam sample.bam
 ```
 
 Parses the annotation, verifies the KCI index (CRC and fingerprints) and reads the alignment
-file through.
+file through. These are independent format checks. Confirm the reference
+assembly and annotation release separately.
 
 ### Benchmark
 
@@ -124,16 +125,15 @@ file through.
 kira-count benchmark --records 1000000
 ```
 
-Runs the counting pipeline on synthetic data and reports throughput. This measures this
-machine's synthetic pipeline only; it is not a comparative benchmark against any other tool
-(see Validation).
+This command reports throughput on synthetic data generated in memory.
 
 ## Formats
 
 * **SAM** text and **BAM** (BGZF): grouping is independent of input order. The native
-  default, `--order unsorted`, and `--order pos` collate QNAME groups using temporary
-  files. With `--order name`, contiguous QNAME groups stream and are checked for repeated
-  names within the configured memory budget. For files, a repeat or budget exhaustion
+  default, `--order unsorted`, and `--order pos` buffer QNAME groups in memory and
+  spill to disk when the grouping budget is exceeded. With `--order name`,
+  contiguous QNAME groups stream and are checked for repeated names within
+  the configured memory budget. For files, a repeat or budget exhaustion
   causes an automatic recount with external grouping. For stdin, use `--order unsorted`
   when contiguous grouping and validation capacity cannot be guaranteed. Alignment-unit
   counting streams individual records without collating QNAMEs.
@@ -150,28 +150,24 @@ machine's synthetic pipeline only; it is not a comparative benchmark against any
   table plus `.summary`; MatrixMarket with a `.mtx.gz`/`tsv.gz` gzip option; `run` writes
   `counts.tsv`, `summary.json` and `pipeline_step.json` into `--out-dir`.
 
-Internally everything is normalized to 0-based half-open intervals. See
-`docs/COUNTING_SEMANTICS.md` for coordinate conversion, strandedness rules, the explicit
-filter order and accounting invariants, `docs/ARCHITECTURE.md` for the module map and
-pipeline, and `docs/ALGORITHMS.md` for the set arithmetic, index query, partitioning,
-fixed-point weighting and SIMD dispatch details.
+Coordinates are normalized to zero-based, half-open intervals internally.
+See the [counting rules](https://github.com/ARyaskov/kira-count/blob/main/docs/COUNTING_SEMANTICS.md),
+[architecture](https://github.com/ARyaskov/kira-count/blob/main/docs/ARCHITECTURE.md)
+and [algorithms](https://github.com/ARyaskov/kira-count/blob/main/docs/ALGORITHMS.md).
 
-## Build and test
+## Building from a checkout
 
 ```sh
-cargo build --release          # release build (thin LTO, 1 codegen unit)
-cargo test --locked --all-features   # unit, property-based (proptest) and CLI integration tests
+cargo build --release --locked
+cargo test --locked --all-features
 cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
-* Rust edition 2024, `rust-version = 1.100.0`. The spec targeted Rust 1.100.1, which is not
-  installed in this environment; CI should target the full 1.100.x matrix.
-* Pinned dependencies: noodles-bam 0.101.0, noodles-bgzf 0.55.0, noodles-sam 0.96.0,
-  flate2 1.1.11, clap 4.6.10.
-* SIMD (AVX2/NEON) is selected at runtime only; no compile-time target features are enabled,
-  so the portable binary runs on any x86-64 or aarch64 host.
-* The `mmap` feature (memmap2) is optional and off by default.
+The `hts` feature enables CRAM support by default. Build with
+`--no-default-features` for SAM and BAM only. The optional `mmap` feature
+enables memory-mapped KCI loading. The source repository includes the
+integration tests, their fixtures and the differential comparison scripts.
 
 ## Input selection and interoperability
 
@@ -186,21 +182,21 @@ kira-count count --bam reads.bam --region chr1:100-200 --unit alignment --annota
 kira-count count --bam a.bam --bam b.bam --annotation genes.gtf --out-format mtx-bundle --output counts-dir
 ```
 
-See [matrix export](docs/MATRIX_EXPORT.md) for sample and barcode axes and
-[workflow examples](docs/COUNT_WORKFLOW_EXAMPLES.md) for validated sample identities.
+See [matrix export](https://github.com/ARyaskov/kira-count/blob/main/docs/MATRIX_EXPORT.md) for sample and barcode axes and
+[workflow examples](https://github.com/ARyaskov/kira-count/blob/main/docs/COUNT_WORKFLOW_EXAMPLES.md) for validated sample identities.
 Use `--multimapping` and `--assignment` to control the two sources of ambiguity
 separately. Missing NH, secondary records and discordant pairs have explicit policies.
 
 ## Validation
 
-[Reference comparisons](docs/COMPATIBILITY.md) cover shared synthetic inputs,
+[Reference comparisons](https://github.com/ARyaskov/kira-count/blob/main/docs/COMPATIBILITY.md) cover shared synthetic inputs,
 including splice junctions, secondary alignments, paired fragments and fractional
 weights. The suite checks named counts and complete summary tables. Biological
 accuracy on a new dataset depends on library layout, the reference, annotation
-and alignment tags. See [limitations](docs/KNOWN_LIMITATIONS.md).
+and alignment tags. See [limitations](https://github.com/ARyaskov/kira-count/blob/main/docs/KNOWN_LIMITATIONS.md).
 
 ## License
 
-Dual-licensed under MIT (`LICENSE`) or Apache-2.0 (`LICENSE-APACHE`), at your option.
-The dual MIT OR Apache-2.0 choice is proposed because no KIRA licensing convention was
-available to follow.
+Choose either the [MIT license](https://github.com/ARyaskov/kira-count/blob/main/LICENSE)
+or the [Apache License 2.0](https://github.com/ARyaskov/kira-count/blob/main/LICENSE-APACHE).
+Both license texts are included in the crate.

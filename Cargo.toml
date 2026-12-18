@@ -4,9 +4,38 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT OR Apache-2.0"
-description = "Count sequencing alignments over annotated genomic features"
+description = "Count reads and fragments from SAM, BAM or CRAM alignments against GTF, GFF3, BED or SAF annotations"
 repository = "https://github.com/ARyaskov/kira-count"
 readme = "README.md"
+keywords = ["bioinformatics", "rna-seq", "genomics", "bam", "gene-counts"]
+categories = ["science::bioinformatics", "command-line-utilities"]
+# Keep the registry archive independent of working-tree files and Git ignore rules.
+# Add new library modules here when introducing them.
+include = [
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/LICENSE",
+    "/LICENSE-APACHE",
+    "/README.md",
+    "/examples/export_mex.rs",
+    "/src/aggregate.rs",
+    "/src/alignment.rs",
+    "/src/annotation.rs",
+    "/src/cigar.rs",
+    "/src/cli.rs",
+    "/src/compatibility.rs",
+    "/src/counting.rs",
+    "/src/error.rs",
+    "/src/index.rs",
+    "/src/interval.rs",
+    "/src/kci.rs",
+    "/src/lib.rs",
+    "/src/main.rs",
+    "/src/output.rs",
+    "/src/pairing.rs",
+    "/src/pipeline.rs",
+    "/src/simd.rs",
+]
 
 [workspace]
 resolver = "3"

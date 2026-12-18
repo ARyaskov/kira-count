@@ -1,21 +1,15 @@
 //! Counting engine: filters, overlap resolution and assignment.
 //!
-//! Contributions are fixed-point integers with [`SCALE`] fixed-point scale
-//! (1.0 == `SCALE`), so fractional accumulation is exact and
-//! order-independent regardless of thread count. Feature ambiguity and
-//! alignment multiplicity (NH) are kept independent: a missing NH tag is
-//! *not* treated as confirmed unique; it is tracked separately in
-//! [`Stats::missing_nh`] and contributes weight as if `nh == 1`.
+//! Weights are fixed-point integers scaled by [`SCALE`]. Integer accumulation
+//! is independent of thread order. Each inexact division loses less than
+//! one fixed-point step. [`Stats::rounding_loss_upper_bound`] tracks the
+//! accumulated error bound.
 //!
-//! Multiplicative fractional weight for one unit assigned to `n` distinct
-//! features: HTSeq `--nonunique fraction` uses `weight = SCALE / n`
-//! (verified against HTSeq 2.0.5; the alignment multiplicity NH does not
-//! enter the denominator), while the featureCounts `--fraction` filter
-//! keeps `weight = SCALE / (n * nh)`. The division is exact only when the
-//! denominator divides `SCALE`; otherwise the remainder is dropped
-//! (truncation), which biases totals downward by at most one count unit —
-//! reported via the fixed-point aggregates rather than silently
-//! renormalized.
+//! In HTSeq fraction mode, each hit receives a share based on the number
+//! of overlapping features. With featureCounts `--fraction`, `-M` divides
+//! by NH and `-O` divides by the number of assigned features. Enabling
+//! both multiplies the denominators. The default policy tracks absent NH
+//! in [`Stats::missing_nh`] and uses a multiplicity of one for weighting.
 //!
 //! Filter order (applied in [`assign`]):
 //! 1. unmapped -> `NotAligned`
@@ -219,7 +213,7 @@ pub struct CountingConfig {
     pub htseq_accounting: bool,
 }
 
-/// One counting unit: all records sharing a QNAME (or a single record).
+/// A QNAME group or an assembled unit of records for assignment.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Fragment {
     /// Shared QNAME of the records.

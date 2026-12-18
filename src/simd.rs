@@ -12,14 +12,9 @@
 //! [`Interval`]) falls back to the scalar path, where comparisons are
 //! unsigned and exact.
 //!
-//! NEON path: compiled for aarch64 targets but NOT measured on this host
-//! (x86-64); aarch64 NEON compares u64 lanes unsigned and needs no
-//! fallback guard.
+//! On aarch64, NEON compares unsigned 64-bit lanes directly.
 //!
-//! No performance numbers are claimed anywhere in this module: no
-//! speedup was measured on this host. The scalar reference is used
-//! directly for small candidate sets, where vector setup typically
-//! outweighs the compare work (heuristic threshold, not measured).
+//! Small candidate sets use the scalar implementation to avoid vector setup.
 
 use crate::interval::Interval;
 
@@ -149,8 +144,7 @@ unsafe fn filter_overlaps_avx2(intervals: &[Interval], q: Interval, out: &mut Ve
     }
 }
 
-/// NEON path: 2 lanes of unsigned 64-bit compares per chunk. Compiled for
-/// aarch64 targets only and NOT measured on this host.
+/// Compares two unsigned 64-bit lanes per chunk on aarch64.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn filter_overlaps_neon(intervals: &[Interval], q: Interval, out: &mut Vec<u32>) {
