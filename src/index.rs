@@ -44,7 +44,8 @@ pub struct FeatureIndex {
     /// feature coalesce only within the same reference sequence; a
     /// cross-chromosome merge would fabricate a span covering reads that
     /// touch neither exon.
-    pub feature_segments: BTreeMap<(u32, u32), Vec<Interval>>,
+    pub(crate) feature_segments: BTreeMap<(u32, u32), Vec<Interval>>,
+    feature_lengths: Vec<u64>,
     /// Strand per feature id; conflicting records for one feature degrade
     /// to `Unknown` (stranded counting then treats the feature as
     /// unstranded).
@@ -142,13 +143,19 @@ impl FeatureIndex {
                     });
             }
         }
-        for segments in feature_segments.values_mut() {
+        let mut feature_lengths = vec![0u64; feature_ids.len()];
+        for ((_, fid), segments) in &mut feature_segments {
             merge_segments(segments);
+            for segment in segments {
+                feature_lengths[*fid as usize] =
+                    feature_lengths[*fid as usize].saturating_add(segment.len());
+            }
         }
         Self {
             chromosomes,
             feature_ids,
             feature_segments,
+            feature_lengths,
             feature_strands,
             entries,
         }
@@ -191,14 +198,15 @@ impl FeatureIndex {
             .unwrap_or(&[])
     }
 
+    /// Read-only access to the normalized chromosome-scoped feature segments.
+    pub fn feature_segments(&self) -> &BTreeMap<(u32, u32), Vec<Interval>> {
+        &self.feature_segments
+    }
+
     /// Total merged segment length of a feature across all chromosomes;
     /// each chromosome contributes its own coalesced segments.
     pub fn feature_length(&self, fid: u32) -> u64 {
-        self.feature_segments
-            .iter()
-            .filter(|((_, f), _)| *f == fid)
-            .flat_map(|(_, list)| list.iter().map(Interval::len))
-            .sum()
+        self.feature_lengths.get(fid as usize).copied().unwrap_or(0)
     }
 
     /// Number of interned features.
@@ -240,6 +248,19 @@ mod tests {
 
     fn iv(start: u64, end: u64) -> Interval {
         Interval::new(start, end).expect("valid interval")
+    }
+
+    #[test]
+    fn caches_lengths_of_merged_segments_across_chromosomes() {
+        let index = FeatureIndex::build(&[
+            record("A", "chr1", vec![iv(10, 20), iv(15, 30)]),
+            record("B", "chr1", vec![iv(0, 50)]),
+            record("A", "chr2", vec![iv(10, 40)]),
+        ])
+        .expect("index");
+        assert_eq!(index.feature_length(0), 50);
+        assert_eq!(index.feature_length(1), 50);
+        assert_eq!(index.feature_length(2), 0);
     }
 
     /// Deterministic LCG for fixed-seed randomized fixtures.
