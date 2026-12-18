@@ -1,80 +1,102 @@
-# Development-only smoke example: MultiQC + DESeq2 + edgeR round-trip.
-#
-# REQUIRED external tools/libraries: R (>= 4.x) with MultiQC (called via
-# its Python CLI), DESeq2 and edgeR. NONE of them were available in this
-# environment, so this script was NOT executed and NO result is recorded
-# here. This is the downstream-tool smoke example referenced by
-# docs/COMPATIBILITY.md; it is development-only and not part of the shipped
-# tool.
-#
-# Usage (NOT run here):
-#   Rscript scripts/smoke/multiqc_desq2_edgeR.R <counts.tsv> [outdir]
-#
-# Input format: a kira-count featureCounts-style table
-# (Geneid Chr Start End Strand Length <sample columns>) or a
-# kira-count htseq-style TSV (feature-id + count). Data comes only from
-# the file argument and the checked-in fixtures under tests/fixtures/;
-# there is no network access.
+# Import a real count table into DESeq2 and edgeR and verify its axes and values.
+# Usage:
+# Rscript scripts/smoke/multiqc_desq2_edgeR.R counts.tsv samples.tsv outdir
+# samples.tsv must contain sample and condition columns. For headerless HTSeq
+# and native single-sample tables, its order defines the column labels.
+# Add --validate-only to exercise import validation without loading packages.
 
-args <- commandArgs(trailingOnly = TRUE)
-if (length(args) < 1) {
-  stop("usage: Rscript scripts/smoke/multiqc_desq2_edgeR.R <counts.tsv> [outdir]")
-}
-counts_path <- args[[1]]
-outdir <- if (length(args) >= 2) args[[2]] else "bench-out/smoke"
-dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
-
-# --- DESeq2 smoke (REQUIRED: DESeq2 not available here; NOT executed) ---
-run_deseq2 <- function(counts_path, outdir) {
-  if (!requireNamespace("DESeq2", quietly = TRUE)) {
-    message("DESeq2 not installed; skipping (this environment had none)")
-    return(invisible(NULL))
+import_counts <- function(counts_path, samples_path) {
+  samples <- read.delim(samples_path, header = TRUE, check.names = FALSE,
+                        colClasses = "character", quote = "", comment.char = "")
+  if (!all(c("sample", "condition") %in% colnames(samples)) ||
+      nrow(samples) == 0L || anyNA(samples$sample) ||
+      any(!nzchar(samples$sample)) || anyDuplicated(samples$sample) ||
+      anyNA(samples$condition) || any(!nzchar(samples$condition))) {
+    stop("sample metadata requires unique nonempty sample and condition fields")
   }
-  counts <- read.delim(counts_path, header = TRUE)
-  # Keep numeric count columns only (drop Geneid/Chr/Start/End/Strand/Length
-  # metadata columns when present).
-  if (ncol(counts) > 6) counts <- counts[, 7:ncol(counts), drop = FALSE] else counts <- counts[, -1, drop = FALSE]
-  row.names(counts) <- NULL
-  coldata <- data.frame(condition = rep(c("A", "B"), length.out = ncol(counts)),
-                        row.names = colnames(counts))
-  dds <- DESeq2::DESeqDataSetFromMatrix(
-    countData = as.matrix(counts), colData = coldata, design = ~ condition
-  )
-  res <- DESeq2::results(DESeq2::DESeq(dds, quiet = TRUE))
-  write.csv(as.data.frame(res), file.path(outdir, "deseq2_results.csv"))
-  message("DESeq2 smoke written to ", file.path(outdir, "deseq2_results.csv"))
-}
-
-# --- edgeR smoke (REQUIRED: edgeR not available here; NOT executed) ---
-run_edger <- function(counts_path, outdir) {
-  if (!requireNamespace("edgeR", quietly = TRUE)) {
-    message("edgeR not installed; skipping (this environment had none)")
-    return(invisible(NULL))
+  text <- readLines(counts_path)
+  text <- text[nzchar(text) & !startsWith(text, "#")]
+  if (length(text) == 0L) stop("empty count table")
+  first <- strsplit(text[1], "\t", fixed = TRUE)[[1]]
+  featurecounts <- identical(first[seq_len(min(6L, length(first)))],
+                             c("Geneid", "Chr", "Start", "End", "Strand", "Length"))
+  native <- first[1] == "feature"
+  metadata_width <- if (featurecounts) 6L else 1L
+  labels <- if (featurecounts || native) first[-seq_len(metadata_width)] else samples$sample
+  if (length(labels) == 0L || any(!nzchar(labels)) || anyDuplicated(labels) ||
+      !setequal(labels, samples$sample)) {
+    stop("count column labels differ from sample metadata")
   }
-  counts <- read.delim(counts_path, header = TRUE)
-  if (ncol(counts) > 6) counts <- counts[, 7:ncol(counts), drop = FALSE] else counts <- counts[, -1, drop = FALSE]
-  y <- edgeR::DGEList(counts = as.matrix(counts))
-  y <- edgeR::calcNormFactors(y)
-  write.csv(y$counts, file.path(outdir, "edger_counts.csv"))
-  message("edgeR smoke written to ", file.path(outdir, "edger_counts.csv"))
+  if (featurecounts || native) text <- text[-1]
+  if (length(text) == 0L) stop("empty feature axis")
+  rows <- strsplit(text, "\t", fixed = TRUE)
+  if (any(lengths(rows) != metadata_width + length(labels))) stop("inconsistent count row width")
+  ids <- vapply(rows, function(row) row[1], character(1))
+  special <- c("__no_feature", "__ambiguous", "__too_low_aQual",
+               "__not_aligned", "__alignment_not_unique")
+  keep <- if (!featurecounts && !native) !(ids %in% special) else rep(TRUE, length(ids))
+  ids <- ids[keep]
+  rows <- rows[keep]
+  if (!length(ids) || any(!nzchar(ids)) || anyDuplicated(ids)) stop("invalid feature identifiers")
+  tokens <- unlist(lapply(rows, function(row) row[-seq_len(metadata_width)]), use.names = FALSE)
+  # DESeq2's integer matrix representation has a signed 32-bit upper bound.
+  if (any(!grepl("^[0-9]+$", tokens))) stop("expected nonnegative integer assignment counts")
+  numeric_counts <- as.numeric(tokens)
+  if (any(!is.finite(numeric_counts)) || any(numeric_counts > .Machine$integer.max)) {
+    stop("integer count exceeds the DESeq2 matrix range")
+  }
+  counts <- matrix(as.integer(numeric_counts), nrow = length(ids), byrow = TRUE,
+                   dimnames = list(ids, labels))
+  samples <- samples[match(labels, samples$sample), , drop = FALSE]
+  rownames(samples) <- samples$sample
+  samples$condition <- factor(samples$condition)
+  list(counts = counts, samples = samples, featurecounts = featurecounts)
 }
 
-# --- MultiQC smoke (REQUIRED: multiqc CLI not available here; NOT executed) ---
-run_multiqc <- function(counts_dir, outdir) {
-  # kira-count writes a MultiQC-friendly `.summary` next to featureCounts
-  # tables. If the counts file sits next to one, run multiqc over the dir.
-  if (Sys.which("multiqc") == "") {
-    message("multiqc CLI not installed; skipping (this environment had none)")
-    return(invisible(NULL))
+smoke <- function(args) {
+  validate_only <- "--validate-only" %in% args
+  args <- args[args != "--validate-only"]
+  if (length(args) != 3L) {
+    stop("usage: Rscript multiqc_desq2_edgeR.R counts.tsv samples.tsv outdir [--validate-only]")
   }
-  status <- system2("multiqc", c(counts_dir, "-o", outdir, "--force"))
-  if (status != 0) {
-    message("multiqc returned status ", status)
+  imported <- import_counts(args[1], args[2])
+  counts <- imported$counts
+  samples <- imported$samples
+  outdir <- args[3]
+  dir.create(outdir, recursive = TRUE, showWarnings = FALSE)
+  # This exported table lets the regression test check exact IDs and values.
+  write.table(cbind(feature = rownames(counts), as.data.frame(counts, check.names = FALSE)),
+              file.path(outdir, "validated_counts.tsv"), sep = "\t",
+              row.names = FALSE, quote = FALSE)
+  if (validate_only) return(invisible(NULL))
+  for (pkg in c("DESeq2", "edgeR")) {
+    if (!requireNamespace(pkg, quietly = TRUE)) stop(paste(pkg, "is required"))
   }
+  dds <- DESeq2::DESeqDataSetFromMatrix(countData = counts, colData = samples, design = ~1)
+  if (!identical(DESeq2::counts(dds), counts)) stop("DESeq2 changed counts or axes")
+  dge <- edgeR::DGEList(counts = counts, group = samples$condition)
+  if (!identical(dimnames(dge$counts), dimnames(counts)) ||
+      !all(dge$counts == counts)) stop("edgeR changed counts or axes")
+  if (!all(dge$samples$lib.size == colSums(counts))) stop("edgeR library sum mismatch")
+
+  if (imported$featurecounts) {
+    summary_path <- paste0(args[1], ".summary")
+    if (!file.exists(summary_path)) stop("featureCounts summary file is required")
+    summary <- read.delim(summary_path, check.names = FALSE)
+    if (!identical(colnames(summary), c("Status", colnames(counts))) ||
+        anyDuplicated(summary$Status) || !("Assigned" %in% summary$Status)) {
+      stop("summary categories or sample columns are invalid")
+    }
+    if (!nzchar(Sys.which("multiqc"))) stop("MultiQC is required for featureCounts summary")
+    # Restrict discovery to the specific summary file under validation.
+    status <- system2("multiqc", c(shQuote(summary_path), "-o", shQuote(outdir), "--force"))
+    if (status != 0L || !file.exists(file.path(outdir, "multiqc_report.html"))) {
+      stop("MultiQC did not create its report")
+    }
+    data_path <- file.path(outdir, "multiqc_data", "multiqc_featurecounts.txt")
+    if (!file.exists(data_path)) stop("MultiQC did not parse the featureCounts summary")
+  }
+  message("DESeq2 and edgeR imported the validated count matrix")
 }
 
-counts_dir <- dirname(normalizePath(counts_path))
-run_deseq2(counts_path, outdir)
-run_edger(counts_path, outdir)
-run_multiqc(counts_dir, outdir)
-message("smoke example complete; artifacts in ", outdir)
+if (sys.nframe() == 0L) smoke(commandArgs(trailingOnly = TRUE))
