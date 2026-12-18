@@ -185,6 +185,16 @@ impl FeatureIndex {
     }
 
     fn append_query(&self, chr_id: u32, span: &Interval, fids: &mut Vec<u32>) {
+        self.visit_overlaps(chr_id, span, |fid, _| fids.push(fid));
+    }
+
+    /// Inspect individual annotation intervals before combining them into genes.
+    pub(crate) fn visit_overlaps(
+        &self,
+        chr_id: u32,
+        span: &Interval,
+        mut visit: impl FnMut(u32, Interval),
+    ) {
         let entries = &self.entries;
         let Some(&(first, count)) = entries.chr_index.get(chr_id as usize) else {
             return;
@@ -216,7 +226,13 @@ impl FeatureIndex {
         if low < high {
             for i in low..high {
                 if entries.ends[i] > span.start {
-                    fids.push(entries.fids[i]);
+                    visit(
+                        entries.fids[i],
+                        Interval {
+                            start: entries.starts[i],
+                            end: entries.ends[i],
+                        },
+                    );
                 }
             }
         }

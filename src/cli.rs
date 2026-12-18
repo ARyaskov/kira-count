@@ -188,6 +188,12 @@ enum Command {
         /// Multimapping policy
         #[arg(long, value_enum, default_value_t = NonUniqueArg::None)]
         nonunique: NonUniqueArg,
+        /// Control scoring of secondary alignments.
+        #[arg(long = "secondary-alignments", value_enum, default_value_t = RecordPolicy::Ignore)]
+        secondary_alignments: RecordPolicy,
+        /// Control scoring of supplementary alignments.
+        #[arg(long = "supplementary-alignments", value_enum, default_value_t = RecordPolicy::Ignore)]
+        supplementary_alignments: RecordPolicy,
         /// Suppress progress output on stderr
         #[arg(short = 'q', long = "quiet")]
         quiet: bool,
@@ -235,18 +241,64 @@ enum Command {
         /// primary filter on by default)
         #[arg(long)]
         primary: bool,
+        #[command(flatten)]
+        options: FeaturecountsOptions,
         /// Alignment files (SAM or BAM), one output column each
         #[arg(value_name = "ALIGNMENT...")]
         bams: Vec<String>,
     },
 }
 
+/// Additional featureCounts assignment options.
+#[derive(Args, Debug)]
+struct FeaturecountsOptions {
+    /// Include all reported alignment loci.
+    #[arg(short = 'M')]
+    multimapping: bool,
+    /// Minimum mapping quality (at least one mate in fragment mode).
+    #[arg(short = 'Q', default_value_t = 0)]
+    min_mapq: u8,
+    /// Require both fragment ends mapped.
+    #[arg(short = 'B')]
+    both_ends: bool,
+    /// Exclude chimeric fragments.
+    #[arg(short = 'C')]
+    exclude_chimeric: bool,
+    /// Enforce fragment length limits.
+    #[arg(short = 'P')]
+    check_length: bool,
+    /// Minimum fragment length.
+    #[arg(short = 'd', default_value_t = 50)]
+    min_fragment_len: u64,
+    /// Maximum fragment length.
+    #[arg(short = 'D', default_value_t = 600)]
+    max_fragment_len: u64,
+    /// Exclude duplicate reads or fragments.
+    #[arg(long = "ignoreDup")]
+    ignore_dup: bool,
+    /// Assign to the feature with largest overlap.
+    #[arg(long = "largestOverlap")]
+    largest_overlap: bool,
+    /// Minimum fraction of query bases overlapping the feature.
+    #[arg(long = "fracOverlap", default_value_t = 0.0)]
+    frac_overlap: f64,
+    /// Minimum fraction of feature bases covered by alignments.
+    #[arg(long = "fracOverlapFeature", default_value_t = 0.0)]
+    frac_overlap_feature: f64,
+}
+
 /// Counting options shared by `count` and `run`.
 #[derive(Args, Debug)]
 struct CountArgs {
-    /// Alignment input (SAM or BAM); repeatable; `-` reads stdin
+    /// Alignment input (SAM, BAM or CRAM); repeatable; `-` reads SAM/BAM stdin
     #[arg(long = "bam", value_name = "PATH")]
     bams: Vec<String>,
+    /// Reference FASTA for CRAM input.
+    #[arg(long, value_name = "FASTA")]
+    reference: Option<PathBuf>,
+    /// Region of indexed BAM (1-based inclusive; requires --unit alignment).
+    #[arg(long, value_name = "REGION")]
+    region: Option<String>,
     /// Annotation file (alternative to --index)
     #[arg(long, value_name = "PATH", conflicts_with = "index")]
     annotation: Option<PathBuf>,
@@ -467,6 +519,8 @@ pub fn entry() -> Result<()> {
             feature_type,
             idattr,
             nonunique,
+            secondary_alignments,
+            supplementary_alignments,
             quiet,
             counts_output,
             args,
@@ -479,6 +533,8 @@ pub fn entry() -> Result<()> {
             &feature_type,
             &idattr,
             nonunique,
+            secondary_alignments,
+            supplementary_alignments,
             quiet || globals.quiet,
             counts_output.as_deref(),
             &args,
@@ -496,6 +552,7 @@ pub fn entry() -> Result<()> {
             assign_all,
             fractional,
             primary,
+            options,
             bams,
         } => cmd_featurecounts(
             threads.or(globals.threads),
@@ -509,6 +566,7 @@ pub fn entry() -> Result<()> {
             assign_all,
             fractional,
             primary,
+            &options,
             &bams,
             &globals,
         ),
@@ -742,6 +800,8 @@ fn cmd_benchmark(records: u64, globals: &Globals) -> Result<()> {
         group_by: String::new(),
         group_by_explicit: false,
         alignment_format: None,
+        reference: None,
+        region: None,
         library_check: LibraryCheck::Any,
         unit: config.unit,
         mode: config.mode,
@@ -818,6 +878,8 @@ fn cmd_htseq(
     feature_type: &str,
     idattr: &str,
     nonunique: NonUniqueArg,
+    secondary_alignments: RecordPolicy,
+    supplementary_alignments: RecordPolicy,
     quiet: bool,
     counts_output: Option<&Path>,
     positional: &[String],
@@ -856,6 +918,8 @@ fn cmd_htseq(
     let mut config = htseq_config(false);
     config.filters.min_mapq = minaqual;
     config.nonunique = nonunique_from_arg(nonunique);
+    config.filters.skip_secondary = secondary_alignments == RecordPolicy::Ignore;
+    config.filters.skip_supplementary = supplementary_alignments == RecordPolicy::Ignore;
     let mut alignments = positional.to_vec();
     let annotation_path = alignments.pop().expect("length checked above");
     let params = CountParams {
@@ -875,6 +939,8 @@ fn cmd_htseq(
         group_by: idattr.to_string(),
         group_by_explicit: false,
         alignment_format,
+        reference: None,
+        region: None,
         library_check: LibraryCheck::Any,
         unit: config.unit,
         mode,
@@ -929,6 +995,7 @@ fn cmd_featurecounts(
     assign_all: bool,
     fractional: bool,
     primary: bool,
+    options: &FeaturecountsOptions,
     bams: &[String],
     globals: &Globals,
 ) -> Result<()> {
@@ -937,7 +1004,7 @@ fn cmd_featurecounts(
             "featurecounts requires at least one alignment file".to_string(),
         ));
     }
-    let config = featurecounts_config(
+    let mut config = featurecounts_config(
         paired,
         stranded,
         count_read_pairs,
@@ -945,6 +1012,52 @@ fn cmd_featurecounts(
         fractional,
         primary,
     )?;
+    if fractional && !assign_all && !options.multimapping {
+        return Err(Error::Config("--fraction requires -O or -M".to_string()));
+    }
+    if (options.both_ends || options.exclude_chimeric || options.check_length)
+        && config.unit != CountingUnit::Fragment
+    {
+        return Err(Error::Config(
+            "-B, -C and -P require -p --countReadPairs".to_string(),
+        ));
+    }
+    if options.check_length && options.min_fragment_len > options.max_fragment_len {
+        return Err(Error::Config("-d must not exceed -D".to_string()));
+    }
+    let filters = &mut config.filters;
+    filters.min_mapq = options.min_mapq;
+    filters.skip_duplicate = options.ignore_dup;
+    filters.featurecounts_profile = true;
+    filters.skip_unmapped_mate = options.both_ends;
+    if options.exclude_chimeric {
+        filters.discordant = DiscordantPolicy::Exclude;
+    }
+    if options.check_length {
+        filters.min_fragment_len = Some(options.min_fragment_len);
+        filters.max_fragment_len = Some(options.max_fragment_len);
+    }
+    filters.largest_overlap = options.largest_overlap;
+    filters.min_read_overlap_fraction = options.frac_overlap;
+    filters.min_feature_overlap_fraction = options.frac_overlap_feature;
+    filters.multimapping_policy = Some(if options.multimapping {
+        if fractional {
+            MultimappingPolicy::Fractional
+        } else {
+            MultimappingPolicy::All
+        }
+    } else {
+        MultimappingPolicy::None
+    });
+    filters.assignment_policy = Some(if assign_all {
+        if fractional {
+            FeatureAssignmentPolicy::Fractional
+        } else {
+            FeatureAssignmentPolicy::All
+        }
+    } else {
+        FeatureAssignmentPolicy::None
+    });
     let params = CountParams {
         inputs: bams
             .iter()
@@ -962,6 +1075,8 @@ fn cmd_featurecounts(
         group_by: group_by.to_string(),
         group_by_explicit: false,
         alignment_format: None,
+        reference: None,
+        region: None,
         library_check: if !paired {
             LibraryCheck::SingleEnd
         } else if count_read_pairs {
@@ -1034,6 +1149,7 @@ fn count_params(
     }
     let filters = Filters {
         min_mapq: args.min_mapq,
+        featurecounts_profile: false,
         min_overlap_bases: args.min_overlap,
         min_read_overlap_fraction: args.frac_overlap.unwrap_or(0.0),
         min_feature_overlap_fraction: args.frac_overlap_feature.unwrap_or(0.0),
@@ -1083,6 +1199,8 @@ fn count_params(
             .unwrap_or_else(|| "gene_id".to_string()),
         group_by_explicit: args.group_by.is_some(),
         alignment_format: None,
+        reference: args.reference.clone(),
+        region: args.region.clone(),
         library_check: LibraryCheck::Any,
         unit: unit_from_arg(args.unit),
         mode: mode_from_arg(args.mode),

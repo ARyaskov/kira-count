@@ -105,6 +105,7 @@ pub fn featurecounts_config(
         strandedness,
         filters: Filters {
             skip_secondary: primary,
+            featurecounts_profile: true,
             assign_to_all: assign_all,
             fractional,
             ..Filters::default()

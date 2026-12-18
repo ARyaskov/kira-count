@@ -53,6 +53,10 @@ pub struct CountParams {
     pub alignment_format: Option<String>,
     /// Library layout validation performed while streaming the alignment.
     pub library_check: LibraryCheck,
+    /// Optional reference FASTA for reference-backed CRAM.
+    pub reference: Option<PathBuf>,
+    /// Indexed BAM query in 1-based inclusive coordinates.
+    pub region: Option<String>,
     /// Counting unit.
     pub unit: CountingUnit,
     /// Overlap resolution mode.
@@ -86,6 +90,9 @@ impl CountParams {
     /// Resolve and validate the complete counting policy before acquiring input
     /// resources. CLI and library entry points share this operation.
     pub fn resolve_counting_config(&self) -> Result<CountingConfig> {
+        if self.region.is_some() && self.unit != CountingUnit::Alignment {
+            return Err(Error::Config("--region requires --unit alignment, because a region cannot guarantee that every mate or locus is present".to_string()));
+        }
         if self.threads == 0 {
             return Err(Error::Config("--threads must be at least 1".to_string()));
         }
@@ -164,11 +171,13 @@ fn run_with_records(params: &CountParams, retain_records: bool) -> Result<CountR
             ),
         );
         let decoder_workers = (params.threads / 3).clamp(1, 4);
-        let reader = Reader::open_threaded(
+        let reader = Reader::open_with_options(
             Some(Path::new(&input.path)),
             params.alignment_format.as_deref(),
             true,
             decoder_workers,
+            params.reference.as_deref(),
+            params.region.as_deref(),
         )?;
         let counter = match count_reader(reader, params, &index, &config, params.order) {
             Ok(counter) => counter,
@@ -179,11 +188,13 @@ fn run_with_records(params: &CountParams, retain_records: bool) -> Result<CountR
                     params,
                     format!("pairing: {reason}; recounting with complete external QNAME grouping"),
                 );
-                let reader = Reader::open_threaded(
+                let reader = Reader::open_with_options(
                     Some(Path::new(&input.path)),
                     params.alignment_format.as_deref(),
                     true,
                     decoder_workers,
+                    params.reference.as_deref(),
+                    params.region.as_deref(),
                 )?;
                 count_reader(reader, params, &index, &config, InputOrder::Unsorted)?
             }

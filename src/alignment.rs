@@ -15,7 +15,7 @@
 //! avoids, so record fields are parsed directly from the raw block per the
 //! BAM specification.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::num::NonZeroUsize;
@@ -23,6 +23,9 @@ use std::path::Path;
 
 use noodles_bam as bam;
 use noodles_bgzf as bgzf;
+use noodles_bgzf::io::Seek as _;
+use noodles_core::Region;
+use noodles_csi::{BinningIndex, binning_index::index::reference_sequence::bin::Chunk};
 
 use crate::annotation::sam_pos_to_zero_based;
 use crate::cigar::Cigar;
@@ -144,6 +147,8 @@ pub enum ReaderKind {
     Sam,
     /// BAM (BGZF-compressed binary).
     Bam,
+    /// CRAM (named file).
+    Cram,
 }
 
 /// Library constraints applied during the primary alignment pass.
@@ -179,6 +184,9 @@ enum Inner {
     Bam {
         input: Box<dyn Read>,
     },
+    IndexedBam(Box<IndexedBamSource>),
+    #[cfg(feature = "hts")]
+    Cram(Box<CramSource>),
 }
 
 impl std::fmt::Debug for Inner {
@@ -186,6 +194,9 @@ impl std::fmt::Debug for Inner {
         match self {
             Inner::Sam { .. } => f.write_str("Sam"),
             Inner::Bam { .. } => f.write_str("Bam"),
+            Inner::IndexedBam(_) => f.write_str("IndexedBam"),
+            #[cfg(feature = "hts")]
+            Inner::Cram(_) => f.write_str("Cram"),
         }
     }
 }
@@ -196,6 +207,8 @@ enum RawRecord {
     Sam(String),
     /// A BAM record block copied into `scratch[4..4 + len]`.
     BamBlock { len: usize },
+    /// A decoded record from a specialized alignment source.
+    Normalized(AlignmentRecord),
 }
 
 impl Reader {
@@ -207,17 +220,71 @@ impl Reader {
     /// gzip/BGZF, `BAM\1`, otherwise SAM text). On stdin without a hint,
     /// detection blocks until four bytes or EOF arrive.
     pub fn open(path: Option<&Path>, hint: Option<&str>, stdin_ok: bool) -> Result<Self> {
-        Self::open_threaded(path, hint, stdin_ok, 1)
+        Self::open_with_options(path, hint, stdin_ok, 1, None, None)
     }
 
     /// Uses parallel BGZF decompression for file inputs when at least two
     /// decoder workers are requested. Streaming stdin stays synchronous.
-    pub(crate) fn open_threaded(
+    pub fn open_with_options(
         path: Option<&Path>,
         hint: Option<&str>,
         stdin_ok: bool,
         workers: usize,
+        reference: Option<&Path>,
+        region: Option<&str>,
     ) -> Result<Self> {
+        if reference.is_some() && !cfg!(feature = "hts") {
+            return Err(Error::Unsupported(
+                "--reference requires the hts Cargo feature".to_string(),
+            ));
+        }
+        let named = path.filter(|p| p.as_os_str() != "-");
+        if let Some(region) = region {
+            if reference.is_some() {
+                return Err(Error::Config(
+                    "--reference is for CRAM input and cannot be combined with a BAM region"
+                        .to_string(),
+                ));
+            }
+            let path = named.ok_or_else(|| {
+                Error::Config("indexed region queries require a named BAM file".to_string())
+            })?;
+            if hint.is_some_and(|value| !value.eq_ignore_ascii_case("bam")) {
+                return Err(Error::Config(
+                    "indexed region queries require BAM format".to_string(),
+                ));
+            }
+            return Self::open_indexed_bam(path, region);
+        }
+        if hint.is_some_and(|value| value.eq_ignore_ascii_case("cram")) {
+            let path = named.ok_or_else(|| {
+                Error::Unsupported("CRAM requires a named input file".to_string())
+            })?;
+            return Self::open_cram(path, reference);
+        }
+        if hint.is_none()
+            && let Some(path) = named
+        {
+            let mut input = BufReader::new(File::open(path)?);
+            if input.fill_buf()?.starts_with(b"CRAM") {
+                return Self::open_cram(path, reference);
+            }
+            if reference.is_some() {
+                return Err(Error::Config(
+                    "--reference is only supported for CRAM input".to_string(),
+                ));
+            }
+            return if workers <= 1 {
+                Self::from_detected(Box::new(input))
+            } else {
+                Self::from_detected_with_workers(Box::new(input), workers)
+            };
+        }
+        if reference.is_some() {
+            return Err(Error::Config(
+                "--reference requires a named CRAM input file".to_string(),
+            ));
+        }
         let kind = match hint {
             Some(text) => Some(match text.to_ascii_lowercase().as_str() {
                 "sam" => ReaderKind::Sam,
@@ -277,6 +344,11 @@ impl Reader {
             let take = (4 - magic.len()).min(buffered.len());
             magic.extend_from_slice(&buffered[..take]);
             input.consume(take);
+        }
+        if magic.starts_with(b"CRAM") {
+            return Err(Error::Unsupported(
+                "CRAM requires a named input file; supply --reference when needed".to_string(),
+            ));
         }
         if magic.starts_with(b"BAM\x01") {
             return Err(Error::Unsupported(
@@ -339,6 +411,9 @@ impl Reader {
                     io_threads,
                 })
             }
+            ReaderKind::Cram => Err(Error::Unsupported(
+                "CRAM requires a named input file".to_string(),
+            )),
             ReaderKind::Sam => {
                 let mut ref_names = Vec::new();
                 let mut pending = None;
@@ -393,6 +468,96 @@ impl Reader {
         }
     }
 
+    fn open_indexed_bam(path: &Path, region: &str) -> Result<Self> {
+        let region: Region = region
+            .parse()
+            .map_err(|err| Error::Config(format!("invalid region: {err}")))?;
+        let mut reader = bam::io::Reader::new(File::open(path)?);
+        let header = reader.read_header()?;
+        let index = bam::fs::read_associated_index(path)?;
+        let ref_id = header
+            .reference_sequences()
+            .get_index_of(region.name())
+            .ok_or_else(|| {
+                Error::Config(format!(
+                    "region reference `{}` is missing from BAM header",
+                    region.name()
+                ))
+            })?;
+        let interval = region.interval();
+        if interval
+            .start()
+            .zip(interval.end())
+            .is_some_and(|(start, end)| start > end)
+        {
+            return Err(Error::Config("region start exceeds end".to_string()));
+        }
+        let chunks = index.query(ref_id, interval)?;
+        let source = IndexedBamSource {
+            reader: reader.into_inner(),
+            chunks: chunks.into(),
+            active_end: None,
+            ref_id: u32::try_from(ref_id)
+                .map_err(|_| Error::Format("BAM reference id exceeds u32".to_string()))?,
+            start: interval
+                .start()
+                .map(|start| usize::from(start) as u64 - 1)
+                .unwrap_or(0),
+            end: interval
+                .end()
+                .map(|end| usize::from(end) as u64)
+                .unwrap_or(u64::MAX),
+        };
+        Ok(Self {
+            header: Header {
+                ref_names: header
+                    .reference_sequences()
+                    .keys()
+                    .map(|name| String::from_utf8_lossy(name).into_owned())
+                    .collect(),
+            },
+            kind: ReaderKind::Bam,
+            inner: Inner::IndexedBam(Box::new(source)),
+            unknown_refs: BTreeSet::new(),
+            sam_ref_index: HashMap::new(),
+            library_check: LibraryCheck::Any,
+            seen_paired: false,
+            io_threads: 0,
+        })
+    }
+
+    #[cfg(feature = "hts")]
+    fn open_cram(path: &Path, reference: Option<&Path>) -> Result<Self> {
+        let reader = kira_bam::BamReader::open_with_reference(path, reference)
+            .map_err(|err| Error::Format(format!("open CRAM: {err:#}")))?;
+        let ref_names = reader
+            .header()
+            .reference_sequences()
+            .keys()
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect();
+        Ok(Self {
+            header: Header { ref_names },
+            kind: ReaderKind::Cram,
+            inner: Inner::Cram(Box::new(CramSource {
+                reader,
+                buffer: noodles_sam::alignment::RecordBuf::default(),
+            })),
+            unknown_refs: BTreeSet::new(),
+            sam_ref_index: HashMap::new(),
+            library_check: LibraryCheck::Any,
+            seen_paired: false,
+            io_threads: 0,
+        })
+    }
+
+    #[cfg(not(feature = "hts"))]
+    fn open_cram(_path: &Path, _reference: Option<&Path>) -> Result<Self> {
+        Err(Error::Unsupported(
+            "CRAM requires the hts Cargo feature".to_string(),
+        ))
+    }
+
     /// Reads the next raw record into memory; `None` at end of stream.
     fn read_raw(&mut self, scratch: &mut Vec<u8>) -> Result<Option<RawRecord>> {
         match &mut self.inner {
@@ -413,49 +578,14 @@ impl Reader {
                     line.truncate(trimmed_len);
                 }
             }
-            Inner::Bam { input } => {
-                scratch.clear();
-                // A clean end of stream (zero bytes) ends the sequence; a
-                // partially read block-size field means truncated input.
-                scratch.resize(4, 0);
-                let mut got = 0usize;
-                while got < 4 {
-                    match input.read(&mut scratch[got..4])? {
-                        0 => {
-                            return if got == 0 {
-                                Ok(None)
-                            } else {
-                                Err(Error::Corrupt(format!(
-                                    "BAM record block size truncated after {got} of 4 bytes"
-                                )))
-                            };
-                        }
-                        n => got += n,
-                    }
-                }
-                let block_size =
-                    u32::from_le_bytes(scratch[..4].try_into().expect("scratch holds 4 bytes"))
-                        as usize;
-                // Do not interpret a corrupt zero length as a clean EOF.
-                if block_size < 32 {
-                    return Err(Error::Corrupt(format!(
-                        "BAM record block size {block_size} is smaller than the fixed part"
-                    )));
-                }
-                // Read only as much as is present. A forged length must not
-                // cause a multi-gigabyte allocation before truncation is found.
-                const MAX_ALIGNMENT_BYTES: usize = 64 * 1024 * 1024;
-                if block_size > MAX_ALIGNMENT_BYTES {
-                    return Err(Error::Format(format!(
-                        "BAM block size {block_size} exceeds the {MAX_ALIGNMENT_BYTES}-byte record limit"
-                    )));
-                }
-                let size = input.take(block_size as u64).read_to_end(scratch)?;
-                if size != block_size {
-                    return Err(Error::Corrupt("truncated BAM alignment block".into()));
-                }
-                Ok(Some(RawRecord::BamBlock { len: block_size }))
-            }
+            Inner::Bam { input } => read_bam_raw(input, scratch),
+            Inner::IndexedBam(source) => source
+                .next_record(scratch, &self.header)
+                .map(|record| record.map(RawRecord::Normalized)),
+            #[cfg(feature = "hts")]
+            Inner::Cram(source) => source
+                .next_record()
+                .map(|record| record.map(RawRecord::Normalized)),
         }
     }
 
@@ -482,6 +612,7 @@ impl Reader {
                 }
                 record
             }
+            RawRecord::Normalized(record) => record,
             RawRecord::BamBlock { len } => decode_bam_record(&scratch[4..4 + len], &self.header)?,
         };
         if SamFlags(record.flag).paired() {
@@ -552,6 +683,214 @@ impl BufRead for Prefixed {
             self.inner.consume(amt - remaining);
         }
     }
+}
+
+/// Read the next complete BAM block into reusable storage.
+fn read_bam_raw(input: &mut impl Read, scratch: &mut Vec<u8>) -> Result<Option<RawRecord>> {
+    scratch.clear();
+    // A clean end of stream (zero bytes) ends the sequence; a
+    // partially read block-size field means truncated input.
+    scratch.resize(4, 0);
+    let mut got = 0usize;
+    while got < 4 {
+        match input.read(&mut scratch[got..4])? {
+            0 => {
+                return if got == 0 {
+                    Ok(None)
+                } else {
+                    Err(Error::Corrupt(format!(
+                        "BAM record block size truncated after {got} of 4 bytes"
+                    )))
+                };
+            }
+            n => got += n,
+        }
+    }
+    let block_size =
+        u32::from_le_bytes(scratch[..4].try_into().expect("scratch holds 4 bytes")) as usize;
+    // Do not interpret a corrupt zero length as a clean EOF.
+    if block_size < 32 {
+        return Err(Error::Corrupt(format!(
+            "BAM record block size {block_size} is smaller than the fixed part"
+        )));
+    }
+    // Read only as much as is present. A forged length must not
+    // cause a multi-gigabyte allocation before truncation is found.
+    const MAX_ALIGNMENT_BYTES: usize = 64 * 1024 * 1024;
+    if block_size > MAX_ALIGNMENT_BYTES {
+        return Err(Error::Format(format!(
+            "BAM block size {block_size} exceeds the {MAX_ALIGNMENT_BYTES}-byte record limit"
+        )));
+    }
+    let size = input.take(block_size as u64).read_to_end(scratch)?;
+    if size != block_size {
+        return Err(Error::Corrupt("truncated BAM alignment block".into()));
+    }
+    Ok(Some(RawRecord::BamBlock { len: block_size }))
+}
+
+struct IndexedBamSource {
+    reader: bgzf::io::Reader<File>,
+    chunks: VecDeque<Chunk>,
+    active_end: Option<bgzf::VirtualPosition>,
+    ref_id: u32,
+    start: u64,
+    end: u64,
+}
+
+impl IndexedBamSource {
+    fn next_record(
+        &mut self,
+        scratch: &mut Vec<u8>,
+        header: &Header,
+    ) -> Result<Option<AlignmentRecord>> {
+        loop {
+            if self
+                .active_end
+                .is_none_or(|end| self.reader.virtual_position() >= end)
+            {
+                let Some(chunk) = self.chunks.pop_front() else {
+                    return Ok(None);
+                };
+                self.reader.seek_to_virtual_position(chunk.start())?;
+                self.active_end = Some(chunk.end());
+            }
+            let Some(RawRecord::BamBlock { len }) = read_bam_raw(&mut self.reader, scratch)? else {
+                return Err(Error::Corrupt(
+                    "BAM ended before the indexed chunk boundary".to_string(),
+                ));
+            };
+            let record = decode_bam_record(&scratch[4..4 + len], header)?;
+            if record.ref_id != Some(self.ref_id) {
+                continue;
+            }
+            if let Some(start) = record.pos {
+                let span = record
+                    .cigar
+                    .as_ref()
+                    .map(Cigar::reference_span)
+                    .transpose()?
+                    .unwrap_or(0)
+                    .max(1);
+                let end = start.checked_add(span).ok_or_else(|| {
+                    Error::InvalidCoordinate("alignment end overflows u64".to_string())
+                })?;
+                if start < self.end && end > self.start {
+                    return Ok(Some(record));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "hts")]
+struct CramSource {
+    reader: kira_bam::BamReader,
+    buffer: noodles_sam::alignment::RecordBuf,
+}
+
+#[cfg(feature = "hts")]
+impl CramSource {
+    fn next_record(&mut self) -> Result<Option<AlignmentRecord>> {
+        let has_record = self
+            .reader
+            .read_record_buf(&mut self.buffer)
+            .map_err(|err| Error::Format(format!("decode CRAM: {err:#}")))?;
+        if !has_record {
+            return Ok(None);
+        }
+        convert_cram_record(&self.buffer, self.reader.header()).map(Some)
+    }
+}
+
+#[cfg(feature = "hts")]
+fn convert_cram_record(
+    record: &impl noodles_sam::alignment::Record,
+    header: &noodles_sam::Header,
+) -> Result<AlignmentRecord> {
+    use noodles_sam::alignment::record::{
+        cigar::op::Kind,
+        data::field::{Tag, Value},
+    };
+    let reference_id = |value: Option<io::Result<usize>>| -> Result<Option<u32>> {
+        value
+            .transpose()?
+            .map(|id| {
+                if id >= header.reference_sequences().len() {
+                    return Err(Error::Corrupt(format!(
+                        "CRAM reference id {id} is outside the header"
+                    )));
+                }
+                u32::try_from(id)
+                    .map_err(|_| Error::Corrupt("CRAM reference id exceeds u32".to_string()))
+            })
+            .transpose()
+    };
+    let position = |value: Option<io::Result<noodles_core::Position>>| -> Result<Option<u64>> {
+        Ok(value.transpose()?.map(|pos| usize::from(pos) as u64 - 1))
+    };
+    let mut operations = Vec::new();
+    for op in record.cigar().iter() {
+        let op = op?;
+        let code = match op.kind() {
+            Kind::Match => 0,
+            Kind::Insertion => 1,
+            Kind::Deletion => 2,
+            Kind::Skip => 3,
+            Kind::SoftClip => 4,
+            Kind::HardClip => 5,
+            Kind::Pad => 6,
+            Kind::SequenceMatch => 7,
+            Kind::SequenceMismatch => 8,
+        };
+        let len = u32::try_from(op.len())
+            .map_err(|_| Error::Format("CRAM CIGAR operation exceeds u32".to_string()))?;
+        operations.push((len, code));
+    }
+    let data = record.data();
+    let integer = |tag: Tag| -> Result<Option<u32>> {
+        data.get(&tag)
+            .transpose()?
+            .map(|value| {
+                value
+                    .as_int()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| Error::Corrupt(format!("invalid CRAM tag {tag:?}")))
+            })
+            .transpose()
+    };
+    let text = |tag: Tag| -> Result<Option<String>> {
+        data.get(&tag)
+            .transpose()?
+            .map(|value| match value {
+                Value::String(text) => Ok(String::from_utf8_lossy(text).into_owned()),
+                _ => Err(Error::Corrupt(format!("invalid CRAM tag {tag:?}"))),
+            })
+            .transpose()
+    };
+    Ok(AlignmentRecord {
+        qname: record
+            .name()
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .unwrap_or_else(|| "*".to_string()),
+        flag: u16::from(record.flags()?),
+        ref_id: reference_id(record.reference_sequence_id(header))?,
+        pos: position(record.alignment_start())?,
+        mapq: record.mapping_quality().transpose()?.map(u8::from),
+        cigar: if operations.is_empty() {
+            None
+        } else {
+            Some(Cigar::from_bam(&operations)?)
+        },
+        mate_ref_id: reference_id(record.mate_reference_sequence_id(header))?,
+        mate_pos: position(record.mate_alignment_start())?,
+        tlen: record.template_length()?,
+        nh: integer(Tag::ALIGNMENT_HIT_COUNT)?,
+        hi: integer(Tag::HIT_INDEX)?,
+        rg: text(Tag::READ_GROUP)?,
+        cb: text(Tag::CELL_BARCODE_ID)?,
+        ub: text(Tag::new(b'U', b'B'))?,
+    })
 }
 
 /// Extracts `SN` from an `@SQ` header line.

@@ -22,6 +22,9 @@ name = "kira_count"
 noodles-bam = "=0.101.0"
 noodles-bgzf = "=0.55.0"
 noodles-sam = "=0.96.0"
+noodles-core = "=0.21.0"
+noodles-csi = "=0.65.0"
+kira-bam = { version = "=0.6.3", optional = true }
 flate2 = "=1.1.11"
 thiserror = "=2.0.21"
 clap = { version = "=4.6.10", features = ["derive"] }
@@ -30,7 +33,8 @@ crc32fast = "=1.5.6"
 memmap2 = { version = "=0.9.12", optional = true }
 
 [features]
-default = []
+default = ["hts"]
+hts = ["dep:kira-bam"]
 mmap = ["dep:memmap2"]
 
 [dev-dependencies]

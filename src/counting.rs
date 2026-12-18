@@ -142,6 +142,8 @@ pub enum DiscordantPolicy {
 /// Record filters; `Default` is the NATIVE profile (nothing filtered).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Filters {
+    /// Apply featureCounts fragment-level filters and exclusive reporting.
+    pub featurecounts_profile: bool,
     /// Minimum MAPQ; unavailable MAPQ (255) passes the filter (HTSeq
     /// 2.0.5 `-a` comparison).
     pub min_mapq: u8,
@@ -290,6 +292,16 @@ pub struct Stats {
     /// Alignment records excluded as secondary (flag 0x100); reported as
     /// featureCounts `Unassigned_Secondary`.
     pub secondary: u64,
+    /// Fragments rejected for one mapped end.
+    pub singleton: u64,
+    /// Fragments excluded as chimeric.
+    pub chimera: u64,
+    /// Units rejected by fragment length.
+    pub fragment_length: u64,
+    /// Units rejected for duplicate flags.
+    pub duplicate: u64,
+    /// Units failing overlap length thresholds in the presence of eligible overlaps.
+    pub overlap_length: u64,
     /// Units fully removed by flag or pairing filters.
     pub filtered: u64,
     /// Units whose NH exceeds 1 (independent of the policy outcome).
@@ -316,6 +328,11 @@ impl Stats {
         self.alignment_not_unique += other.alignment_not_unique;
         self.secondary += other.secondary;
         self.filtered += other.filtered;
+        self.singleton += other.singleton;
+        self.chimera += other.chimera;
+        self.fragment_length += other.fragment_length;
+        self.duplicate += other.duplicate;
+        self.overlap_length += other.overlap_length;
         self.multimapping += other.multimapping;
         self.missing_nh += other.missing_nh;
         self.unknown_chromosome += other.unknown_chromosome;
@@ -401,7 +418,7 @@ pub(crate) fn assign_with_scratch(
                 // exclusion (readSummary.c), so under the featureCounts
                 // profile a dropped secondary record with NH>1 is
                 // `Unassigned_MultiMapping`, not `Unassigned_Secondary`.
-                if !cfg.htseq_accounting && r.nh.is_some_and(|nh| nh > 1) {
+                if !cfg.htseq_accounting && mapping_rejected(cfg) && r.nh.is_some_and(|nh| nh > 1) {
                     dropped_multimapping += 1;
                 } else {
                     dropped_secondary += 1;
@@ -411,14 +428,20 @@ pub(crate) fn assign_with_scratch(
             if filters.skip_supplementary && f.supplementary() {
                 return false;
             }
-            if filters.skip_duplicate && f.duplicate() {
+            if filters.skip_duplicate && f.duplicate() && !filters.featurecounts_profile {
                 return false;
             }
             !(filters.skip_qc_fail && f.qc_fail())
         })
         .collect();
-    stats.secondary += dropped_secondary;
-    stats.alignment_not_unique += dropped_multimapping;
+    if filters.featurecounts_profile {
+        stats.secondary +=
+            u64::from(dropped_secondary > 0 && kept.is_empty() && dropped_multimapping == 0);
+        stats.alignment_not_unique += u64::from(dropped_multimapping > 0 && kept.is_empty());
+    } else {
+        stats.secondary += dropped_secondary;
+        stats.alignment_not_unique += dropped_multimapping;
+    }
     let mut kept = kept;
     if kept.is_empty() {
         stats.filtered += 1;
@@ -429,6 +452,32 @@ pub(crate) fn assign_with_scratch(
         };
     }
 
+    if filters.featurecounts_profile
+        && filters.skip_duplicate
+        && kept.iter().any(|r| SamFlags(r.flag).duplicate())
+    {
+        stats.filtered += 1;
+        stats.duplicate += 1;
+        return Assignment {
+            status: AssignmentStatus::Filtered,
+            contributions: Vec::new(),
+            multimapped: false,
+        };
+    }
+    if filters.featurecounts_profile
+        && filters.skip_unmapped_mate
+        && (kept.iter().any(|r| SamFlags(r.flag).mate_unmapped())
+            || !kept.iter().any(|r| SamFlags(r.flag).read1())
+            || !kept.iter().any(|r| SamFlags(r.flag).read2()))
+    {
+        stats.singleton += 1;
+        stats.filtered += 1;
+        return Assignment {
+            status: AssignmentStatus::Filtered,
+            contributions: Vec::new(),
+            multimapped: false,
+        };
+    }
     // 3/4. MAPQ and NH multiplicity. The htseq profile follows executed
     // HTSeq 2.0.5 order: NH>1 is accounted in `__alignment_not_unique`
     // BEFORE the MAPQ check (NH=2 with MAPQ 5 lands in
@@ -469,7 +518,16 @@ pub(crate) fn assign_with_scratch(
             };
         }
     } else {
-        kept.retain(|r| r.mapq.is_none_or(|q| q >= filters.min_mapq));
+        if filters.featurecounts_profile {
+            if !kept
+                .iter()
+                .any(|r| r.mapq.is_none_or(|q| q >= filters.min_mapq))
+            {
+                kept.clear();
+            }
+        } else {
+            kept.retain(|r| r.mapq.is_none_or(|q| q >= filters.min_mapq));
+        }
         if kept.is_empty() {
             stats.too_low_qual += 1;
             return Assignment {
@@ -518,7 +576,26 @@ pub(crate) fn assign_with_scratch(
     if filters.skip_unmapped_mate {
         kept.retain(|r| !SamFlags(r.flag).mate_unmapped());
     }
-    if filters.min_fragment_len.is_some() || filters.max_fragment_len.is_some() {
+    if (filters.min_fragment_len.is_some() || filters.max_fragment_len.is_some())
+        && filters.featurecounts_profile
+    {
+        let len = kept
+            .iter()
+            .map(|record| u64::from(record.tlen.unsigned_abs()))
+            .max()
+            .unwrap_or(0);
+        if filters.min_fragment_len.is_some_and(|m| len < m)
+            || filters.max_fragment_len.is_some_and(|m| len > m)
+        {
+            stats.fragment_length += 1;
+            stats.filtered += 1;
+            return Assignment {
+                status: AssignmentStatus::Filtered,
+                contributions: Vec::new(),
+                multimapped: false,
+            };
+        }
+    } else if filters.min_fragment_len.is_some() || filters.max_fragment_len.is_some() {
         kept.retain(|r| {
             if r.tlen == 0 {
                 return true;
@@ -543,6 +620,7 @@ pub(crate) fn assign_with_scratch(
     let htseq_multimapped = cfg.htseq_accounting && multimapping;
     if filters.discordant == DiscordantPolicy::Exclude && cross_reference_pair(&kept) {
         stats.filtered += 1;
+        stats.chimera += 1;
         return Assignment {
             status: AssignmentStatus::Filtered,
             contributions: Vec::new(),
@@ -550,9 +628,12 @@ pub(crate) fn assign_with_scratch(
         };
     }
 
+    let previous_overlap_length = stats.overlap_length;
     let candidates = overlap_candidates(&kept, index, header, cfg, stats, &fragment.qname, scratch);
     if candidates.is_empty() {
-        stats.no_feature += 1;
+        if stats.overlap_length == previous_overlap_length {
+            stats.no_feature += 1;
+        }
         return Assignment {
             status: AssignmentStatus::NoFeature,
             contributions: Vec::new(),
@@ -622,7 +703,9 @@ fn overlap_candidates(
                 // aligns zero reference bases; an empty entry would later
                 // index an empty merged block list.
                 Ok(mut blocks) if !blocks.is_empty() => {
-                    if filters.min_read_overlap_fraction > 0.0 {
+                    if filters.min_read_overlap_fraction > 0.0
+                        || (filters.featurecounts_profile && filters.largest_overlap)
+                    {
                         merge_segments(&mut blocks);
                         blocks_by_record.push((chr_id, blocks.clone()));
                     }
@@ -654,9 +737,45 @@ fn overlap_candidates(
     // intersections count even if no feature overlaps those positions.
     let mut candidate_overlaps: BTreeMap<u32, u64> = BTreeMap::new();
     let mut intersection: Option<std::collections::BTreeSet<u32>> = None;
+    // Subread filters individual annotation intervals before grouping by
+    // gene. A junction read can pass for one exon and fail for the next.
+    let filter_exons = filters.featurecounts_profile && filters.min_feature_overlap_fraction > 0.0;
+    let mut qualifying = BTreeMap::<(u32, u32), Vec<Interval>>::new();
     for (chr_id, mut merged) in blocks_by_chr {
         merge_segments(&mut merged);
-        index.query_blocks_into(chr_id, &merged, &mut scratch.candidates);
+        if filter_exons {
+            scratch.candidates.clear();
+            let mut parts = std::collections::BTreeSet::new();
+            for block in &merged {
+                index.visit_overlaps(chr_id, block, |fid, interval| {
+                    parts.insert((fid, interval));
+                });
+            }
+            for (fid, interval) in parts {
+                let covered = overlap_length(&merged, std::slice::from_ref(&interval));
+                if covered as f64 / interval.len() as f64 + 1e-9
+                    >= filters.min_feature_overlap_fraction
+                {
+                    let segments = qualifying.entry((chr_id, fid)).or_default();
+                    if segments.is_empty() {
+                        scratch.candidates.push(fid);
+                    }
+                    segments.push(interval);
+                }
+            }
+            for &fid in &scratch.candidates {
+                merge_segments(qualifying.get_mut(&(chr_id, fid)).expect("qualified exon"));
+            }
+        } else {
+            index.query_blocks_into(chr_id, &merged, &mut scratch.candidates);
+        }
+        let segments = |fid| {
+            if filter_exons {
+                qualifying[&(chr_id, fid)].as_slice()
+            } else {
+                index.segments(chr_id, fid)
+            }
+        };
         let eligible: Vec<(u32, &[Interval])> = scratch
             .candidates
             .drain(..)
@@ -672,7 +791,7 @@ fn overlap_candidates(
                         .iter()
                         .all(|r| orientation_ok(r, feature_strand, cfg.strandedness))
             })
-            .map(|fid| (fid, index.segments(chr_id, fid)))
+            .map(|fid| (fid, segments(fid)))
             .collect();
         let hits = resolve_mode(cfg.mode, &merged, &eligible);
         if cfg.mode != OverlapMode::Union {
@@ -689,7 +808,7 @@ fn overlap_candidates(
             }
         }
         for fid in hits {
-            let overlap = overlap_length(&merged, index.segments(chr_id, fid));
+            let overlap = overlap_length(&merged, segments(fid));
             *candidate_overlaps.entry(fid).or_insert(0) += overlap;
         }
     }
@@ -718,6 +837,15 @@ fn overlap_candidates(
             }
         }
     }
+    let contribution = |chr: u32, blocks: &[Interval], fid: u32| {
+        let segments = if filter_exons {
+            qualifying.get(&(chr, fid)).map_or(&[][..], Vec::as_slice)
+        } else {
+            index.segments(chr, fid)
+        };
+        overlap_length(blocks, segments)
+    };
+    let had_candidates = !candidate_overlaps.is_empty();
     let candidates: Vec<(u32, u64)> = candidate_overlaps
         .into_iter()
         .filter(|(fid, overlap)| {
@@ -729,14 +857,14 @@ fn overlap_candidates(
                 // mates contribute two observations to the query fraction.
                 let read_overlap: u64 = blocks_by_record
                     .iter()
-                    .map(|(chr, blocks)| overlap_length(blocks, index.segments(*chr, *fid)))
+                    .map(|(chr, blocks)| contribution(*chr, blocks, *fid))
                     .sum();
                 let fraction = read_overlap as f64 / query_span.max(1) as f64;
                 if fraction + 1e-9 < filters.min_read_overlap_fraction {
                     return false;
                 }
             }
-            if filters.min_feature_overlap_fraction > 0.0 {
+            if !filter_exons && filters.min_feature_overlap_fraction > 0.0 {
                 let feature_len: u64 = index.feature_length(*fid);
                 let fraction = *overlap as f64 / feature_len.max(1) as f64;
                 if fraction + 1e-9 < filters.min_feature_overlap_fraction {
@@ -747,6 +875,17 @@ fn overlap_candidates(
         })
         .collect();
     let mut candidates = candidates;
+    if candidates.is_empty() && had_candidates && filters.featurecounts_profile {
+        stats.overlap_length += 1;
+    }
+    if filters.featurecounts_profile && filters.largest_overlap {
+        for (fid, overlap) in &mut candidates {
+            *overlap = blocks_by_record
+                .iter()
+                .map(|(chr, blocks)| contribution(*chr, blocks, *fid))
+                .sum();
+        }
+    }
     if filters.largest_overlap && candidates.len() > 1 {
         let best = candidates.iter().map(|(_, o)| *o).max().unwrap_or(0);
         candidates.retain(|(_, o)| *o == best);
@@ -804,7 +943,9 @@ fn weight_candidates(
             }
         });
         let ambiguous = n_features > 1;
-        if ambiguous {
+        if ambiguous
+            && (!filters.featurecounts_profile || assignment == FeatureAssignmentPolicy::None)
+        {
             stats.ambiguous += 1;
         }
         let mapping_divisor = if matches!(
