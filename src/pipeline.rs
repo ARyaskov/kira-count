@@ -82,6 +82,35 @@ pub struct CountParams {
     pub verbose: bool,
 }
 
+impl CountParams {
+    /// Resolve and validate the complete counting policy before acquiring input
+    /// resources. CLI and library entry points share this operation.
+    pub fn resolve_counting_config(&self) -> Result<CountingConfig> {
+        if self.threads == 0 {
+            return Err(Error::Config("--threads must be at least 1".to_string()));
+        }
+        if self.inputs.is_empty() {
+            return Err(Error::Config("no alignment input given".to_string()));
+        }
+        if fraction_out_of_range(self.filters.min_read_overlap_fraction)
+            || fraction_out_of_range(self.filters.min_feature_overlap_fraction)
+        {
+            return Err(Error::Config(
+                "overlap fractions must be within 0.0..=1.0".to_string(),
+            ));
+        }
+        Ok(CountingConfig {
+            unit: self.unit,
+            mode: self.mode,
+            strandedness: self.strandedness,
+            nonunique: self.nonunique,
+            filters: self.filters.clone(),
+            seed: self.seed,
+            htseq_accounting: self.htseq_accounting,
+        })
+    }
+}
+
 /// Result of a counting run: one counter per input, in input order.
 pub struct CountRun {
     /// Interned feature identifiers (counter row order).
@@ -116,31 +145,10 @@ pub(crate) fn run_compact(params: &CountParams) -> Result<CountRun> {
 }
 
 fn run_with_records(params: &CountParams, retain_records: bool) -> Result<CountRun> {
-    if params.threads == 0 {
-        return Err(Error::Config("--threads must be at least 1".to_string()));
-    }
-    if params.inputs.is_empty() {
-        return Err(Error::Config("no alignment input given".to_string()));
-    }
-    if fraction_out_of_range(params.filters.min_read_overlap_fraction)
-        || fraction_out_of_range(params.filters.min_feature_overlap_fraction)
-    {
-        return Err(Error::Config(
-            "overlap fractions must be within 0.0..=1.0".to_string(),
-        ));
-    }
+    let config = params.resolve_counting_config()?;
     let (records, index, fingerprint) = load_features(params)?;
     let records = if retain_records { records } else { Vec::new() };
     let index = Arc::new(index);
-    let config = CountingConfig {
-        unit: params.unit,
-        mode: params.mode,
-        strandedness: params.strandedness,
-        nonunique: params.nonunique,
-        filters: params.filters.clone(),
-        seed: params.seed,
-        htseq_accounting: params.htseq_accounting,
-    };
     if params.verbose {
         progress(params, format!("resolved counting config: {config:?}"));
     }

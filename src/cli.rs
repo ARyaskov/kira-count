@@ -928,16 +928,6 @@ fn cmd_featurecounts(
         fractional,
         primary,
     )?;
-    // featureCounts 2.1.1: `-p` alone counts READS — every alignment
-    // record is its own unit — and only `-p --countReadPairs` groups a
-    // pair into one fragment. The pipeline groups by QNAME for the Read
-    // unit, so read-level counting maps to the internal Alignment unit
-    // (which splits every record); the native `--unit read` contract is
-    // unaffected.
-    let unit = match config.unit {
-        CountingUnit::Read => CountingUnit::Alignment,
-        other => other,
-    };
     let params = CountParams {
         inputs: bams
             .iter()
@@ -962,7 +952,7 @@ fn cmd_featurecounts(
         } else {
             LibraryCheck::Any
         },
-        unit,
+        unit: config.unit,
         mode: config.mode,
         strandedness: config.strandedness,
         nonunique: config.nonunique,

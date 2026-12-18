@@ -99,7 +99,7 @@ pub fn featurecounts_config(
         unit: if paired && count_read_pairs {
             CountingUnit::Fragment
         } else {
-            CountingUnit::Read
+            CountingUnit::Alignment
         },
         mode: OverlapMode::Union,
         strandedness,
@@ -216,9 +216,9 @@ mod tests {
         // Read pairs only count as fragments when both -p and
         // --countReadPairs are set.
         let single = featurecounts_config(true, 0, false, false, false, false).expect("valid -s");
-        assert_eq!(single.unit, CountingUnit::Read);
+        assert_eq!(single.unit, CountingUnit::Alignment);
         let unpaired = featurecounts_config(false, 0, true, false, false, false).expect("valid -s");
-        assert_eq!(unpaired.unit, CountingUnit::Read);
+        assert_eq!(unpaired.unit, CountingUnit::Alignment);
         let err = featurecounts_config(true, 3, true, false, false, false)
             .expect_err("invalid -s must fail");
         assert!(matches!(err, Error::Config(_)), "{err:?}");
