@@ -229,6 +229,8 @@ pub struct Fragment {
 /// Assignment outcome category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssignmentStatus {
+    /// Fully removed by flag or pairing policies.
+    Filtered,
     /// Counted for one or more features.
     Assigned,
     /// No feature overlapped (`__no_feature`).
@@ -275,6 +277,8 @@ pub struct Stats {
     pub assigned: u64,
     /// Units with no overlapping feature.
     pub no_feature: u64,
+    /// Upper bound on fixed-point units lost to integer truncation.
+    pub rounding_loss_upper_bound: u64,
     /// Units ambiguous between distinct features.
     pub ambiguous: u64,
     /// Units failing the MAPQ filter entirely.
@@ -304,6 +308,7 @@ impl Stats {
         self.total_records += other.total_records;
         self.total_units += other.total_units;
         self.assigned += other.assigned;
+        self.rounding_loss_upper_bound += other.rounding_loss_upper_bound;
         self.no_feature += other.no_feature;
         self.ambiguous += other.ambiguous;
         self.too_low_qual += other.too_low_qual;
@@ -387,7 +392,7 @@ pub fn assign(
     if kept.is_empty() {
         stats.filtered += 1;
         return Assignment {
-            status: AssignmentStatus::Assigned,
+            status: AssignmentStatus::Filtered,
             contributions: Vec::new(),
             multimapped: false,
         };
@@ -495,7 +500,7 @@ pub fn assign(
     if kept.is_empty() {
         stats.filtered += 1;
         return Assignment {
-            status: AssignmentStatus::Assigned,
+            status: AssignmentStatus::Filtered,
             contributions: Vec::new(),
             multimapped: false,
         };
@@ -508,7 +513,7 @@ pub fn assign(
     if filters.discordant == DiscordantPolicy::Exclude && cross_reference_pair(&kept) {
         stats.filtered += 1;
         return Assignment {
-            status: AssignmentStatus::Assigned,
+            status: AssignmentStatus::Filtered,
             contributions: Vec::new(),
             multimapped: false,
         };
@@ -750,6 +755,9 @@ pub fn assign(
             FeatureAssignmentPolicy::None if ambiguous => Vec::new(),
             FeatureAssignmentPolicy::Random => {
                 let picked = random_pick(&fragment.qname, cfg.seed, candidates.len());
+                if SCALE % mapping_divisor != 0 {
+                    stats.rounding_loss_upper_bound += 1;
+                }
                 vec![(candidates[picked].0, SCALE / mapping_divisor)]
             }
             other => {
@@ -759,6 +767,9 @@ pub fn assign(
                     } else {
                         1
                     };
+                if SCALE % divisor != 0 {
+                    stats.rounding_loss_upper_bound += candidates.len() as u64;
+                }
                 candidates
                     .iter()
                     .map(|(fid, _)| (*fid, SCALE / divisor))
@@ -768,7 +779,7 @@ pub fn assign(
         let status = if contributions.is_empty() {
             AssignmentStatus::Ambiguous
         } else {
-            stats.assigned += 1;
+            stats.assigned += u64::from(contributions.iter().any(|(_, weight)| *weight > 0));
             AssignmentStatus::Assigned
         };
         return Assignment {
@@ -825,15 +836,28 @@ pub fn assign(
     } else {
         candidates.iter().map(|(fid, _)| (*fid, weight)).collect()
     };
+    if fractional_mode
+        && cfg.nonunique != NonUnique::Random
+        && SCALE
+            % if cfg.nonunique == NonUnique::Fraction {
+                n_features
+            } else {
+                n_features * nh_effective
+            }
+            != 0
+    {
+        stats.rounding_loss_upper_bound += contributions.len() as u64;
+    }
     if share_between_features {
         stats.ambiguous += 1;
+        stats.assigned += u64::from(contributions.iter().any(|(_, weight)| *weight > 0));
         return Assignment {
             status: AssignmentStatus::Ambiguous,
             contributions,
             multimapped: htseq_multimapped,
         };
     }
-    stats.assigned += 1;
+    stats.assigned += u64::from(contributions.iter().any(|(_, weight)| *weight > 0));
     Assignment {
         status: AssignmentStatus::Assigned,
         contributions,
@@ -1360,7 +1384,7 @@ mod tests {
         let mut cfg = native(); // featureCounts profile
         cfg.filters.skip_secondary = true;
         let a = assign(&sec_nh(Some(2)), &index, &header, &cfg, &mut stats);
-        assert_eq!(a.status, AssignmentStatus::Assigned);
+        assert_eq!(a.status, AssignmentStatus::Filtered);
         assert_eq!(stats.alignment_not_unique, 1);
         assert_eq!(stats.secondary, 0);
 

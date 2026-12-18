@@ -625,6 +625,10 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         unassigned: stats.total_units.saturating_sub(stats.assigned),
         ambiguous: stats.ambiguous,
         multimapping: stats.multimapping,
+        filtered: stats.filtered,
+        missing_nh: stats.missing_nh,
+        assigned_weight: run.counters.iter().map(Counter::total_assigned).sum(),
+        rounding_loss_upper_bound: stats.rounding_loss_upper_bound,
         output_paths: RUN_OUTPUTS.map(String::from).into(),
         runtime_ms: u64::try_from(runtime.as_millis()).unwrap_or(u64::MAX),
         // No allocator accounting exists, so peak memory is never invented.

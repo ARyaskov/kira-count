@@ -394,6 +394,14 @@ pub struct SummaryMeta {
     pub ambiguous: u64,
     /// Units with NH > 1.
     pub multimapping: u64,
+    /// Units removed by flag or pairing filters.
+    pub filtered: u64,
+    /// Units with unavailable NH.
+    pub missing_nh: u64,
+    /// Total assigned counts in exact fixed-point units.
+    pub assigned_weight: i128,
+    /// Upper bound on the amount lost through fractional weight truncation.
+    pub rounding_loss_upper_bound: u64,
     /// Output paths written by this run.
     pub output_paths: Vec<String>,
     /// Wall-clock runtime in milliseconds.
@@ -428,6 +436,13 @@ pub fn write_summary_json(w: &mut dyn Write, meta: &SummaryMeta) -> Result<()> {
     push("unassigned", meta.unassigned.to_string());
     push("ambiguous", meta.ambiguous.to_string());
     push("multimapping", meta.multimapping.to_string());
+    push("filtered", meta.filtered.to_string());
+    push("missing_nh", meta.missing_nh.to_string());
+    push("assigned_weight", fmt_fixed(meta.assigned_weight));
+    push(
+        "rounding_loss_upper_bound",
+        fmt_fixed(i128::from(meta.rounding_loss_upper_bound)),
+    );
     push("output_paths", array(&meta.output_paths));
     push("runtime_ms", meta.runtime_ms.to_string());
     push(
@@ -1142,6 +1157,10 @@ mod tests {
             unassigned: 1,
             ambiguous: 0,
             multimapping: 0,
+            filtered: 0,
+            missing_nh: 0,
+            assigned_weight: 8 * SCALE,
+            rounding_loss_upper_bound: 0,
             output_paths: vec!["out.tsv".to_string()],
             runtime_ms: 5,
             peak_memory_bytes: None,
@@ -1155,6 +1174,7 @@ mod tests {
                 "\"counting_unit\":\"read\",\"total_records\":10,",
                 "\"total_units\":9,\"assigned\":8,\"unassigned\":1,",
                 "\"ambiguous\":0,\"multimapping\":0,",
+                "\"filtered\":0,\"missing_nh\":0,\"assigned_weight\":8,\"rounding_loss_upper_bound\":0,",
                 "\"output_paths\":[\"out.tsv\"],\"runtime_ms\":5,",
                 "\"peak_memory_bytes\":null,\"warnings\":[\"w1\"]}\n"
             )

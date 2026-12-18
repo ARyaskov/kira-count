@@ -59,6 +59,7 @@ impl Counter {
                 .or_insert(0) += 1;
         }
         match assignment.status {
+            AssignmentStatus::Filtered => {}
             AssignmentStatus::Assigned | AssignmentStatus::Ambiguous => {
                 for &(fid, weight) in &assignment.contributions {
                     if fid as usize >= self.n_features {
@@ -126,9 +127,9 @@ impl Counter {
 
     /// Total assigned units in fixed-point scale (1.0 == `SCALE`).
     pub fn total_assigned(&self) -> i128 {
-        let integer: u64 = self.integer.iter().sum();
+        let integer: i128 = self.integer.iter().map(|&count| i128::from(count)).sum();
         let fractional: i128 = self.fractional.iter().sum();
-        i128::from(integer) * SCALE + fractional
+        integer * SCALE + fractional
     }
 }
 
