@@ -3055,3 +3055,83 @@ fn htseq_default_counts_coordinate_sorted_pairs_once() {
         "G1\t1\n"
     );
 }
+
+#[test]
+fn gff3_gene_hierarchy_projected_once_and_cached() {
+    let tmp = TempDir::new("gff3-ancestry");
+    let gff = tmp.path().join("genes.gff3");
+    // Both transcript parents are declared after the shared exon. Its
+    // gene must receive exactly one count, even with two parent paths.
+    fs::write(
+        &gff,
+        concat!(
+            "##gff-version 3\n",
+            "chr1\tfixture\texon\t100\t149\t.\t+\t.\tID=e1;Parent=t1,t2\n",
+            "chr1\tfixture\tmRNA\t100\t150\t.\t+\t.\tID=t2;Parent=g1\n",
+            "chr1\tfixture\tmRNA\t100\t150\t.\t+\t.\tID=t1;Parent=g1\n",
+            "chr1\tfixture\tgene\t100\t150\t.\t+\t.\tID=g1\n",
+        ),
+    )
+    .unwrap();
+    let sam = tmp.path().join("reads.sam");
+    fs::write(
+        &sam,
+        "@SQ\tSN:chr1\tLN:1000\nr\t0\tchr1\t110\t60\t10M\t*\t0\t0\tAAAAAAAAAA\t*\tNH:i:1\n",
+    )
+    .unwrap();
+    let gff = path_text(&gff);
+    let sam = path_text(&sam);
+    let (code, stdout, stderr) = run_cli(&["count", "--bam", &sam, "--annotation", &gff]);
+    assert_success(code, &stderr, "gene hierarchy");
+    assert_eq!(stdout, "g1\t1\n");
+    let kci = path_text(&tmp.path().join("genes.kci"));
+    let (code, _, stderr) = run_cli(&["index", "--annotation", &gff, "--output", &kci]);
+    assert_success(code, &stderr, "index hierarchy");
+    let (code, cached, stderr) = run_cli(&["count", "--bam", &sam, "--index", &kci]);
+    assert_success(code, &stderr, "cached hierarchy");
+    assert_eq!(cached, stdout);
+    let (code, by_transcript, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam,
+        "--annotation",
+        &gff,
+        "--group-by",
+        "transcript_id",
+        "--assign-all",
+    ]);
+    assert_success(code, &stderr, "transcript hierarchy");
+    assert_eq!(by_transcript, "t1\t1\nt2\t1\n");
+}
+
+#[test]
+fn gff3_invalid_or_unresolved_hierarchy_rejected() {
+    let tmp = TempDir::new("gff3-invalid-ancestry");
+    let gff = tmp.path().join("genes.gff3");
+    let out = path_text(&tmp.path().join("genes.kci"));
+    let gff_name = path_text(&gff);
+    let cases = [
+        (
+            "cycle",
+            "chr1\ts\texon\t1\t10\t.\t+\t.\tID=e;Parent=t\nchr1\ts\tmRNA\t1\t10\t.\t+\t.\tID=t;Parent=e\n",
+        ),
+        (
+            "unresolved parent",
+            "chr1\ts\texon\t1\t10\t.\t+\t.\tID=e;Parent=t\n",
+        ),
+        (
+            "conflicting chromosome",
+            "chr1\ts\texon\t1\t10\t.\t+\t.\tParent=g\nchr2\ts\tgene\t1\t10\t.\t+\t.\tID=g\n",
+        ),
+        (
+            "conflicting chromosome or strand",
+            "chr1\ts\texon\t1\t10\t.\t+\t.\tParent=g\nchr1\ts\tgene\t1\t10\t.\t-\t.\tID=g\n",
+        ),
+    ];
+    for (expected, annotation) in cases {
+        fs::write(&gff, annotation).unwrap();
+        let (code, _, stderr) = run_cli(&["index", "--annotation", &gff_name, "--output", &out]);
+        assert_ne!(code, 0, "{annotation}");
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}

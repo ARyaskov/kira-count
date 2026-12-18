@@ -7,7 +7,7 @@
 //!
 //! Malformed attribute text is an error, never silently dropped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -250,7 +250,8 @@ fn percent_decode(text: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(value) = u8::from_str_radix(&text[i + 1..i + 3], 16)
+            && let Some(hex) = text.get(i + 1..i + 3)
+            && let Ok(value) = u8::from_str_radix(hex, 16)
         {
             out.push(value);
             i += 3;
@@ -269,7 +270,7 @@ fn parse_gff3_attributes(text: &str) -> Result<(BTreeMap<String, String>, Vec<St
     let mut parents = Vec::new();
     for field in text.split(';') {
         let field = field.trim();
-        if field.is_empty() {
+        if field.is_empty() || field == "." {
             continue;
         }
         let Some((key, value)) = field.split_once('=') else {
@@ -332,14 +333,18 @@ fn parse_gtf(
     Ok(records)
 }
 
+/// Resolve the GFF3 parent graph after parsing all records, including parents
+/// declared after their children. Direct attributes and Parent grouping remain
+/// available for annotation subsets with no parent declarations.
 fn parse_gff3(
     lines: Box<dyn BufRead>,
     feature_type: &str,
     group_by: &str,
     alias: Option<&AliasMap>,
 ) -> Result<Vec<FeatureRecord>> {
-    let mut records = Vec::new();
-    for line in lines.lines() {
+    let mut all = Vec::new();
+    let mut by_id: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (line_number, line) in lines.lines().enumerate() {
         let line = line?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line.starts_with("##FASTA") {
@@ -351,10 +356,7 @@ fn parse_gff3(
             continue;
         }
         let fields = tab_fields(line, 9, "GFF3")?;
-        if fields[2] != feature_type {
-            continue;
-        }
-        let context = format!("GFF3 record {}", records.len() + 1);
+        let context = format!("GFF3 line {}", line_number + 1);
         let (start, end) = one_based_span(fields[3], fields[4], &context)?;
         let strand = parse_strand(fields[6], &context)?;
         if !matches!(fields[7], "." | "0" | "1" | "2") {
@@ -364,48 +366,180 @@ fn parse_gff3(
             )));
         }
         let (attrs, parents) = parse_gff3_attributes(fields[8])?;
-        let Some(group_id) = attrs.get(group_by) else {
-            return Err(Error::Format(format!(
-                "{context}: `{}` feature is missing the `{group_by}` attribute",
-                fields[2]
-            )));
-        };
-        let chr = apply_alias(alias, fields[0].to_string());
-        if group_by == "Parent" {
-            if parents.is_empty() {
-                return Err(Error::Format(format!(
-                    "{context}: `{}` feature has no `Parent` to group by",
-                    fields[2]
-                )));
+        if let Some(id) = attrs.get("ID") {
+            if id.is_empty() {
+                return Err(Error::Format(format!("{context}: empty ID")));
             }
-            for parent in &parents {
-                records.push(FeatureRecord {
-                    group_id: parent.clone(),
-                    chr: chr.clone(),
-                    start,
-                    end,
-                    strand,
-                    feature_type: fields[2].to_string(),
-                    attrs: attrs.clone(),
-                    blocks: vec![Interval::new(start, end)?],
-                    parents: vec![parent.clone()],
-                });
-            }
+            by_id.entry(id.clone()).or_default().push(all.len());
+        }
+        all.push(FeatureRecord {
+            group_id: String::new(),
+            chr: apply_alias(alias, fields[0].to_string()),
+            start,
+            end,
+            strand,
+            feature_type: fields[2].to_string(),
+            attrs,
+            blocks: vec![Interval::new(start, end)?],
+            parents,
+        });
+    }
+
+    let graph = GffGraph {
+        records: &all,
+        by_id,
+    };
+    graph.validate()?;
+    let mut records = Vec::new();
+    for (i, record) in all.iter().enumerate() {
+        if record.feature_type != feature_type {
+            continue;
+        }
+        let ids = if group_by == "Parent" {
+            record.parents.clone()
+        } else if let Some(id) = record.attrs.get(group_by) {
+            vec![id.clone()]
+        } else if matches!(group_by, "gene_id" | "transcript_id") {
+            graph.ancestors(i, group_by)?
         } else {
-            records.push(FeatureRecord {
-                group_id: group_id.clone(),
-                chr,
-                start,
-                end,
-                strand,
-                feature_type: fields[2].to_string(),
-                attrs,
-                blocks: vec![Interval::new(start, end)?],
-                parents,
-            });
+            Vec::new()
+        };
+        if ids.is_empty() || ids.iter().any(String::is_empty) {
+            return Err(Error::Format(format!(
+                "GFF3: `{}` feature has no `{group_by}` or matching ancestor",
+                record.feature_type
+            )));
+        }
+        for id in ids {
+            let mut projected = record.clone();
+            projected.group_id = id.clone();
+            if group_by == "Parent" {
+                projected.parents = vec![id];
+            }
+            records.push(projected);
         }
     }
     Ok(records)
+}
+
+struct GffGraph<'a> {
+    records: &'a [FeatureRecord],
+    by_id: BTreeMap<String, Vec<usize>>,
+}
+
+impl GffGraph<'_> {
+    fn validate(&self) -> Result<()> {
+        for (id, parts) in &self.by_id {
+            let first = &self.records[parts[0]];
+            for &part in &parts[1..] {
+                let record = &self.records[part];
+                if record.feature_type != first.feature_type
+                    || record.parents != first.parents
+                    || record.chr != first.chr
+                    || record.strand != first.strand
+                {
+                    return Err(Error::Format(format!(
+                        "GFF3: inconsistent records for ID `{id}`"
+                    )));
+                }
+            }
+        }
+        // Kahn's algorithm detects cycles without recursive descent through
+        // potentially very deep untrusted annotations.
+        let mut incoming = vec![0usize; self.records.len()];
+        let mut edges = vec![Vec::new(); self.records.len()];
+        for (child, record) in self.records.iter().enumerate() {
+            for parent in &record.parents {
+                if let Some(parts) = self.by_id.get(parent) {
+                    let mut covered = false;
+                    for &part in parts {
+                        let model = &self.records[part];
+                        if model.chr != record.chr
+                            || (model.strand != Strand::Unknown
+                                && record.strand != Strand::Unknown
+                                && model.strand != record.strand)
+                        {
+                            return Err(Error::Format(format!(
+                                "GFF3: conflicting chromosome or strand for parent `{parent}`"
+                            )));
+                        }
+                        covered |= model.start <= record.start && model.end >= record.end;
+                        edges[part].push(child);
+                        incoming[child] += 1;
+                    }
+                    // A discontinuous parent can comprise several parts. A
+                    // child must fit inside at least one declared parent span.
+                    if !covered {
+                        return Err(Error::Format(format!(
+                            "GFF3: child lies outside parent `{parent}`"
+                        )));
+                    }
+                }
+            }
+        }
+        let mut ready: Vec<usize> = incoming
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &n)| (n == 0).then_some(i))
+            .collect();
+        let mut visited = 0;
+        while let Some(parent) = ready.pop() {
+            visited += 1;
+            for &child in &edges[parent] {
+                incoming[child] -= 1;
+                if incoming[child] == 0 {
+                    ready.push(child);
+                }
+            }
+        }
+        if visited != self.records.len() {
+            return Err(Error::Format("GFF3: cycle in parent graph".into()));
+        }
+        Ok(())
+    }
+
+    fn ancestors(&self, index: usize, group_by: &str) -> Result<Vec<String>> {
+        let mut visited = BTreeSet::new();
+        let mut ids = BTreeSet::new();
+        let mut pending = vec![index];
+        while let Some(i) = pending.pop() {
+            if !visited.insert(i) {
+                continue;
+            }
+            let record = &self.records[i];
+            if let Some(id) = record.attrs.get(group_by) {
+                ids.insert(id.clone());
+                continue;
+            }
+            let kind = record.feature_type.as_str();
+            let is_target = match group_by {
+                "gene_id" => kind == "gene" || kind == "pseudogene",
+                "transcript_id" => kind == "transcript" || kind == "mRNA" || kind.ends_with("RNA"),
+                _ => false,
+            };
+            if is_target {
+                let id = record
+                    .attrs
+                    .get("ID")
+                    .ok_or_else(|| Error::Format(format!("GFF3: {kind} ancestor has no ID")))?;
+                ids.insert(id.clone());
+                continue;
+            }
+            if record.parents.is_empty() {
+                return Err(Error::Format(format!(
+                    "GFF3: missing {group_by} ancestor for {kind}"
+                )));
+            }
+            for parent in &record.parents {
+                let parts = self
+                    .by_id
+                    .get(parent)
+                    .ok_or_else(|| Error::Format(format!("GFF3: unresolved parent `{parent}`")))?;
+                pending.extend(parts);
+            }
+        }
+        Ok(ids.into_iter().collect())
+    }
 }
 
 /// Canonical featureCounts 2.1.1 SAF header columns. A LEADING row whose
