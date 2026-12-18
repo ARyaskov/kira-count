@@ -550,18 +550,53 @@ pub(crate) fn assign_with_scratch(
         };
     }
 
+    let candidates = overlap_candidates(&kept, index, header, cfg, stats, &fragment.qname, scratch);
+    if candidates.is_empty() {
+        stats.no_feature += 1;
+        return Assignment {
+            status: AssignmentStatus::NoFeature,
+            contributions: Vec::new(),
+            multimapped: htseq_multimapped,
+        };
+    }
+
+    weight_candidates(
+        candidates,
+        cfg,
+        stats,
+        &fragment.qname,
+        Multiplicity {
+            nh: nh_effective,
+            multimapping,
+            htseq_multimapped,
+        },
+    )
+}
+
+/// Derive the candidate feature set and measure geometry independently of
+/// how eligible features and alternative alignment loci are weighted.
+fn overlap_candidates(
+    kept: &[&AlignmentRecord],
+    index: &FeatureIndex,
+    header: &Header,
+    cfg: &CountingConfig,
+    stats: &mut Stats,
+    qname: &str,
+    scratch: &mut AssignmentScratch,
+) -> Vec<(u32, u64)> {
+    let filters = &cfg.filters;
     // 7. covered blocks per chromosome across all surviving records.
     let mut blocks_by_chr: BTreeMap<u32, Vec<Interval>> = BTreeMap::new();
     let mut unknown_ref = false;
     let mut unannotated_blocks = false;
     let mut blocks_by_record = Vec::new();
-    for record in &kept {
+    for record in kept {
         if let Some(ref_id) = record.ref_id
             && ref_id as usize >= header.ref_names.len()
         {
             stats.warnings.push(format!(
                 "read `{}`: reference id {ref_id} is outside the header ({} references)",
-                fragment.qname,
+                qname,
                 header.ref_names.len()
             ));
         }
@@ -594,9 +629,7 @@ pub(crate) fn assign_with_scratch(
                     blocks_by_chr.entry(chr_id).or_default().extend(blocks)
                 }
                 Ok(_) => {}
-                Err(message) => stats
-                    .warnings
-                    .push(format!("read `{}`: {message}", fragment.qname)),
+                Err(message) => stats.warnings.push(format!("read `{}`: {message}", qname)),
             }
         } else if cigar.covered_bases().is_ok_and(|n| n > 0) {
             unannotated_blocks = true;
@@ -613,12 +646,7 @@ pub(crate) fn assign_with_scratch(
     if blocks_by_chr.is_empty()
         || (cfg.mode == OverlapMode::IntersectionStrict && unannotated_blocks)
     {
-        stats.no_feature += 1;
-        return Assignment {
-            status: AssignmentStatus::NoFeature,
-            contributions: Vec::new(),
-            multimapped: htseq_multimapped,
-        };
+        return Vec::new();
     }
 
     // 6/7. strand eligibility + overlap resolution per chromosome.
@@ -678,7 +706,7 @@ pub(crate) fn assign_with_scratch(
     // (see `Filters::min_read_overlap_fraction`).
     let mut query_span: u64 = 0;
     if filters.min_read_overlap_fraction > 0.0 {
-        for record in &kept {
+        for record in kept {
             let Some(cigar) = &record.cigar else {
                 continue;
             };
@@ -686,9 +714,7 @@ pub(crate) fn assign_with_scratch(
                 // Saturating on overflow keeps a pathological CIGAR from
                 // passing the threshold; real reads never approach u64.
                 Ok(span) => query_span = query_span.saturating_add(span),
-                Err(message) => stats
-                    .warnings
-                    .push(format!("read `{}`: {message}", fragment.qname)),
+                Err(message) => stats.warnings.push(format!("read `{}`: {message}", qname)),
             }
         }
     }
@@ -725,15 +751,29 @@ pub(crate) fn assign_with_scratch(
         let best = candidates.iter().map(|(_, o)| *o).max().unwrap_or(0);
         candidates.retain(|(_, o)| *o == best);
     }
-    if candidates.is_empty() {
-        stats.no_feature += 1;
-        return Assignment {
-            status: AssignmentStatus::NoFeature,
-            contributions: Vec::new(),
-            multimapped: htseq_multimapped,
-        };
-    }
+    candidates
+}
 
+struct Multiplicity {
+    nh: i128,
+    multimapping: bool,
+    htseq_multimapped: bool,
+}
+
+/// Apply the resolved assignment and mapping policies to eligible features.
+fn weight_candidates(
+    candidates: Vec<(u32, u64)>,
+    cfg: &CountingConfig,
+    stats: &mut Stats,
+    qname: &str,
+    multiplicity: Multiplicity,
+) -> Assignment {
+    let filters = &cfg.filters;
+    let Multiplicity {
+        nh: nh_effective,
+        multimapping,
+        htseq_multimapped,
+    } = multiplicity;
     // 9. distinct meta-features only (fids already deduplicated).
 
     // 10. NonUnique policy.
@@ -778,7 +818,7 @@ pub(crate) fn assign_with_scratch(
         let contributions = match assignment {
             FeatureAssignmentPolicy::None if ambiguous => Vec::new(),
             FeatureAssignmentPolicy::Random => {
-                let picked = random_pick(&fragment.qname, cfg.seed, candidates.len());
+                let picked = random_pick(qname, cfg.seed, candidates.len());
                 if SCALE % mapping_divisor != 0 {
                     stats.rounding_loss_upper_bound += 1;
                 }
@@ -855,7 +895,7 @@ pub(crate) fn assign_with_scratch(
     let contributions = if cfg.nonunique == NonUnique::Random
         && (multimapping || (n_features > 1 && !filters.assign_to_all))
     {
-        let picked = random_pick(&fragment.qname, cfg.seed, candidates.len());
+        let picked = random_pick(qname, cfg.seed, candidates.len());
         vec![(candidates[picked].0, SCALE)]
     } else {
         candidates.iter().map(|(fid, _)| (*fid, weight)).collect()
