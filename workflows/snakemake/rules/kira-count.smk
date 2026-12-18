@@ -1,16 +1,19 @@
-# Minimal kira-count rule for Snakemake. Example only; NOT executed here.
-# `kira` points at the kira-count binary (defaults to PATH lookup).
-
 rule kira_count:
     input:
-        reads="tests/fixtures/reads.sam",
-        annotation="tests/fixtures/genes.gtf",
+        reads=lambda wildcards: SAMPLES[wildcards.sample],
+        annotation=ANNOTATION,
     output:
-        counts="results/kira/reads.counts.tsv",
+        counts=OUTDIR + "/{sample}.count/counts.tsv",
+        summary=OUTDIR + "/{sample}.count/summary.json",
+        step=OUTDIR + "/{sample}.count/pipeline_step.json",
+    threads: 1
+    resources:
+        mem_mb=2048,
     params:
-        extra=config.get("kira_extra", ""),
+        binary=KIRA,
+        outdir=lambda wildcards: OUTDIR + "/" + wildcards.sample + ".count",
+        budget=lambda wildcards, resources: str(max(1, resources.mem_mb // 2)) + "M",
     shell:
-        "{config[kira_bin]:q} htseq -r pos -s yes -m union -a 10 "
-        "-t exon -i gene_id {params.extra} "
-        "{input.reads:q} {input.annotation:q} "
-        "--counts-output {output.counts:q}"
+        "{params.binary:q} --threads {threads} --memory-limit {params.budget:q} run "
+        "--unit alignment --bam {input.reads:q} --annotation {input.annotation:q} "
+        "--out-dir {params.outdir:q}"
