@@ -9,7 +9,8 @@ use crate::aggregate::Counter;
 use crate::alignment::{Header, LibraryCheck, Reader};
 use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
 use crate::counting::{
-    CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats, Strandedness, assign,
+    AssignmentScratch, CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats,
+    Strandedness, assign_with_scratch,
 };
 use crate::error::{Error, Result};
 use crate::index::FeatureIndex;
@@ -269,13 +270,20 @@ fn count_units(
                 scope.spawn(move || {
                     let mut counter = Counter::new(n_features);
                     let mut stats = Stats::default();
+                    let mut scratch = AssignmentScratch::new(index, header);
                     loop {
                         let received = rx.lock().expect("receiver mutex").recv();
                         match received {
                             Ok(batch) => {
                                 for fragment in batch {
-                                    let assignment =
-                                        assign(&fragment, index, header, config, &mut stats);
+                                    let assignment = assign_with_scratch(
+                                        &fragment,
+                                        index,
+                                        header,
+                                        config,
+                                        &mut stats,
+                                        &mut scratch,
+                                    );
                                     counter.add(&assignment);
                                 }
                             }

@@ -335,6 +335,37 @@ pub fn assign(
     cfg: &CountingConfig,
     stats: &mut Stats,
 ) -> Assignment {
+    let mut scratch = AssignmentScratch::new(index, header);
+    assign_with_scratch(fragment, index, header, cfg, stats, &mut scratch)
+}
+
+/// Worker-local reusable query buffers and header-to-index reference mapping.
+pub(crate) struct AssignmentScratch {
+    references: Vec<Option<u32>>,
+    candidates: Vec<u32>,
+}
+
+impl AssignmentScratch {
+    pub(crate) fn new(index: &FeatureIndex, header: &Header) -> Self {
+        Self {
+            references: header
+                .ref_names
+                .iter()
+                .map(|name| index.chr_id(name))
+                .collect(),
+            candidates: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn assign_with_scratch(
+    fragment: &Fragment,
+    index: &FeatureIndex,
+    header: &Header,
+    cfg: &CountingConfig,
+    stats: &mut Stats,
+    scratch: &mut AssignmentScratch,
+) -> Assignment {
     let filters = &cfg.filters;
     stats.total_records += fragment.records.len() as u64;
     stats.total_units += 1;
@@ -550,10 +581,7 @@ pub fn assign(
         // are different id spaces: match the reference BY NAME. A
         // chromosome present in the header but absent from the annotation
         // contributes no features.
-        let Some(name) = header.ref_names.get(ref_id as usize) else {
-            continue;
-        };
-        if let Some(chr_id) = index.chr_id(name) {
+        if let Some(chr_id) = scratch.references.get(ref_id as usize).copied().flatten() {
             match cigar.aligned_blocks(pos) {
                 // A CIGAR without reference-covering ops (only S/I/H/P)
                 // aligns zero reference bases; an empty entry would later
@@ -598,16 +626,12 @@ pub fn assign(
     // intersections count even if no feature overlaps those positions.
     let mut candidate_overlaps: BTreeMap<u32, u64> = BTreeMap::new();
     let mut intersection: Option<std::collections::BTreeSet<u32>> = None;
-    for (chr_id, blocks) in &blocks_by_chr {
-        let mut merged = blocks.clone();
+    for (chr_id, mut merged) in blocks_by_chr {
         merge_segments(&mut merged);
-        let span = Interval {
-            start: merged[0].start,
-            end: merged[merged.len() - 1].end,
-        };
-        let queried = index.query(*chr_id, &span);
-        let eligible: Vec<(u32, &[Interval])> = queried
-            .into_iter()
+        index.query_blocks_into(chr_id, &merged, &mut scratch.candidates);
+        let eligible: Vec<(u32, &[Interval])> = scratch
+            .candidates
+            .drain(..)
             .filter(|fid| {
                 let feature_strand = index
                     .feature_strands
@@ -620,7 +644,7 @@ pub fn assign(
                         .iter()
                         .all(|r| orientation_ok(r, feature_strand, cfg.strandedness))
             })
-            .map(|fid| (fid, index.segments(*chr_id, fid)))
+            .map(|fid| (fid, index.segments(chr_id, fid)))
             .collect();
         let hits = resolve_mode(cfg.mode, &merged, &eligible);
         if cfg.mode != OverlapMode::Union {
@@ -637,7 +661,7 @@ pub fn assign(
             }
         }
         for fid in hits {
-            let overlap = overlap_length(&merged, index.segments(*chr_id, fid));
+            let overlap = overlap_length(&merged, index.segments(chr_id, fid));
             *candidate_overlaps.entry(fid).or_insert(0) += overlap;
         }
     }

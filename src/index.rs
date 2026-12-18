@@ -164,9 +164,17 @@ impl FeatureIndex {
     /// Features whose blocks on chromosome `chr_id` overlap `span`, sorted
     /// and deduplicated.
     pub fn query(&self, chr_id: u32, span: &Interval) -> Vec<u32> {
+        let mut hits = Vec::new();
+        self.append_query(chr_id, span, &mut hits);
+        hits.sort_unstable();
+        hits.dedup();
+        hits
+    }
+
+    fn append_query(&self, chr_id: u32, span: &Interval, fids: &mut Vec<u32>) {
         let entries = &self.entries;
         let Some(&(first, count)) = entries.chr_index.get(chr_id as usize) else {
-            return Vec::new();
+            return;
         };
         let first = first as usize;
         let count = count as usize;
@@ -177,29 +185,31 @@ impl FeatureIndex {
         let high = first + entries.starts[first..first + count].partition_point(|&s| s < span.end);
         let low =
             first + entries.prefix_max_end[chr_id as usize].partition_point(|&m| m <= span.start);
-        let mut fids = Vec::new();
         if low < high {
             for i in low..high {
                 if entries.ends[i] > span.start {
                     fids.push(entries.fids[i]);
                 }
             }
-            fids.sort_unstable();
-            fids.dedup();
         }
-        fids
     }
 
     /// Queries only read-covered blocks, excluding introns and mate gaps.
     /// Returns sorted, unique feature IDs.
     pub fn query_blocks(&self, chr_id: u32, blocks: &[Interval]) -> Vec<u32> {
         let mut hits = Vec::new();
+        self.query_blocks_into(chr_id, blocks, &mut hits);
+        hits
+    }
+
+    /// Reuses the caller-owned hit buffer across queries.
+    pub fn query_blocks_into(&self, chr_id: u32, blocks: &[Interval], hits: &mut Vec<u32>) {
+        hits.clear();
         for block in blocks {
-            hits.extend(self.query(chr_id, block));
+            self.append_query(chr_id, block, hits);
         }
         hits.sort_unstable();
         hits.dedup();
-        hits
     }
 
     /// Merged segments of a feature on one chromosome.
@@ -286,6 +296,23 @@ mod tests {
             index.query_blocks(0, &[iv(100, 110), iv(450, 460)]),
             vec![0]
         );
+    }
+
+    #[test]
+    fn block_queries_reuse_and_clear_scratch() {
+        let index = FeatureIndex::build(&[
+            record("A", "chr1", vec![iv(10, 20)]),
+            record("B", "chr1", vec![iv(40, 50)]),
+        ])
+        .expect("index");
+        let mut hits = Vec::with_capacity(8);
+        index.query_blocks_into(0, &[iv(0, 30), iv(10, 15)], &mut hits);
+        assert_eq!(hits, vec![0]);
+        index.query_blocks_into(0, &[iv(35, 60)], &mut hits);
+        assert_eq!(hits, vec![1]);
+        index.query_blocks_into(1, &[iv(10, 20)], &mut hits);
+        assert!(hits.is_empty());
+        assert!(hits.capacity() >= 8);
     }
 
     /// Deterministic LCG for fixed-seed randomized fixtures.
