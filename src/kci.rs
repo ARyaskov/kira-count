@@ -905,7 +905,7 @@ pub fn build(records: &[FeatureRecord], params: &BuildParams) -> Result<Vec<u8>>
 pub fn write_index(path: &Path, records: &[FeatureRecord], params: &BuildParams) -> Result<()> {
     let bytes = build(records, params)?;
     crate::output::atomic_write(path, |buffer| {
-        buffer.extend_from_slice(&bytes);
+        buffer.write_all(&bytes)?;
         Ok(())
     })
 }

@@ -48,7 +48,7 @@ struct Cli {
     /// Counting worker threads (at least 1)
     #[arg(long, global = true, value_name = "N")]
     threads: Option<usize>,
-    /// Grouping budget, e.g. 2G (per spill partition or name validation set)
+    /// Working budget for collation, worker counters and queued batches, e.g. 2G
     #[arg(long, global = true, value_name = "SIZE", default_value = "2G")]
     memory_limit: String,
     /// Directory for external-memory temporary files
@@ -546,7 +546,7 @@ fn cmd_count(
     globals: &Globals,
 ) -> Result<()> {
     let params = count_params(args, None, globals)?;
-    let run = run_count(&params)?;
+    let run = crate::pipeline::run_compact(&params)?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let fractional = output_fractional(&params.filters, params.nonunique);
@@ -606,7 +606,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     };
     let params = count_params(args, feature_type.as_deref(), globals)?;
     let started = Instant::now();
-    let run = run_count(&params)?;
+    let run = crate::pipeline::run_compact(&params)?;
     let runtime = started.elapsed();
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
@@ -873,7 +873,7 @@ fn cmd_htseq(
         quiet,
         verbose: globals.verbose,
     };
-    let run = run_count(&params)?;
+    let run = crate::pipeline::run_compact(&params)?;
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let feature_ids = &run.feature_ids;
     let fractional = output_fractional(&params.filters, params.nonunique);

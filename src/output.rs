@@ -644,21 +644,17 @@ fn emit(
 
 /// Writes through a hidden temp file in the same directory and then
 /// renames onto `path`, so a failed run leaves no complete-looking output.
-/// `produce` fills the in-memory buffer; an error aborts before any file
-/// is created.
 pub fn atomic_write<F>(path: &Path, produce: F) -> Result<()>
 where
-    F: FnOnce(&mut Vec<u8>) -> Result<()>,
+    F: FnOnce(&mut dyn Write) -> Result<()>,
 {
-    let mut bytes = Vec::new();
-    produce(&mut bytes)?;
     let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
         Error::Unsupported(format!("path `{}` has no usable file name", path.display()))
     })?;
     let temp = path.with_file_name(format!(".{file_name}.tmp{}", std::process::id()));
     let result = (|| -> Result<()> {
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(&bytes)?;
+        let mut file = BufWriter::new(fs::File::create(&temp)?);
+        produce(&mut file)?;
         file.flush()?;
         Ok(())
     })();
@@ -666,7 +662,10 @@ where
         let _ = fs::remove_file(&temp);
         return Err(error);
     }
-    fs::rename(&temp, path)?;
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -1226,7 +1225,10 @@ mod tests {
         let dir = temp_dir("atomic");
         fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("result.tsv");
-        let failure = |_: &mut Vec<u8>| -> Result<()> { Err(Error::Format("boom".to_string())) };
+        let failure = |buffer: &mut dyn Write| -> Result<()> {
+            buffer.write_all(b"partial")?;
+            Err(Error::Format("boom".to_string()))
+        };
         assert!(atomic_write(&path, failure).is_err());
         assert!(!path.exists(), "target must not exist after failure");
         assert_eq!(
@@ -1235,8 +1237,8 @@ mod tests {
             "temp files must be cleaned"
         );
 
-        let success = |buffer: &mut Vec<u8>| -> Result<()> {
-            buffer.extend_from_slice(b"payload\n");
+        let success = |buffer: &mut dyn Write| -> Result<()> {
+            buffer.write_all(b"payload\n")?;
             Ok(())
         };
         atomic_write(&path, success).expect("atomic write");

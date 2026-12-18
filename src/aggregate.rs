@@ -43,6 +43,17 @@ impl Counter {
         }
     }
 
+    /// Creates a counter with an integer vector and lazy fractional storage.
+    pub(crate) fn new_lazy(n_features: usize) -> Self {
+        Self {
+            n_features,
+            integer: vec![0; n_features],
+            fractional: Vec::new(),
+            special: BTreeMap::new(),
+            stats: Stats::default(),
+        }
+    }
+
     /// Adds one assignment: full-weight contributions bump the integer
     /// vector, partial weights the fixed-point vector; non-assigned
     /// statuses bump the matching special counter. `Ambiguous` under
@@ -72,6 +83,9 @@ impl Counter {
                     if weight == SCALE {
                         self.integer[fid as usize] += 1;
                     } else {
+                        if self.fractional.is_empty() {
+                            self.fractional.resize(self.n_features, 0);
+                        }
                         self.fractional[fid as usize] += weight;
                     }
                 }
@@ -113,9 +127,14 @@ impl Counter {
                     other.n_features, merged.n_features
                 ));
             }
+            if !other.fractional.is_empty() && merged.fractional.is_empty() {
+                merged.fractional.resize(merged.n_features, 0);
+            }
             for i in 0..shared {
                 merged.integer[i] += other.integer[i];
-                merged.fractional[i] += other.fractional[i];
+                if !other.fractional.is_empty() {
+                    merged.fractional[i] += other.fractional[i];
+                }
             }
             for (key, value) in &other.special {
                 *merged.special.entry(*key).or_insert(0) += value;
@@ -157,6 +176,28 @@ mod tests {
     use super::*;
     use crate::counting::{Assignment, AssignmentStatus, SCALE};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn lazy_fractional_counter_allocates_only_when_needed() {
+        let mut integer = Counter::new_lazy(2);
+        let mut fractional = Counter::new_lazy(2);
+        assert!(integer.fractional.is_empty());
+        let assigned = |fid, weight| Assignment {
+            status: AssignmentStatus::Assigned,
+            contributions: vec![(fid, weight)],
+            multimapped: false,
+        };
+        integer.add(&assigned(0, SCALE));
+        assert!(integer.fractional.is_empty());
+        fractional.add(&assigned(1, SCALE / 2));
+        let merged = Counter::merge_thread_counters(vec![integer.clone(), fractional.clone()]);
+        assert_eq!(merged.integer, vec![1, 0]);
+        assert_eq!(merged.fractional, vec![0, SCALE / 2]);
+        assert_eq!(
+            Counter::merge_thread_counters(vec![fractional, integer]),
+            merged
+        );
+    }
 
     fn counter_with(n_features: usize, assignments: &[Assignment]) -> Counter {
         let mut counter = Counter::new(n_features);

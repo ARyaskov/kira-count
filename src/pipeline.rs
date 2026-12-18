@@ -107,6 +107,15 @@ pub struct CountRun {
 /// worker-index order; weights are exact fixed-point integers, so results
 /// are identical across thread counts.
 pub fn run_count(params: &CountParams) -> Result<CountRun> {
+    run_with_records(params, true)
+}
+
+/// Native and HTSeq tables need only the normalized annotation index.
+pub(crate) fn run_compact(params: &CountParams) -> Result<CountRun> {
+    run_with_records(params, false)
+}
+
+fn run_with_records(params: &CountParams, retain_records: bool) -> Result<CountRun> {
     if params.threads == 0 {
         return Err(Error::Config("--threads must be at least 1".to_string()));
     }
@@ -121,6 +130,7 @@ pub fn run_count(params: &CountParams) -> Result<CountRun> {
         ));
     }
     let (records, index, fingerprint) = load_features(params)?;
+    let records = if retain_records { records } else { Vec::new() };
     let index = Arc::new(index);
     let config = CountingConfig {
         unit: params.unit,
@@ -219,7 +229,20 @@ pub(crate) fn count_reader(
     }
     reader.set_library_check(params.library_check);
     let header = reader.header.clone();
-    let counting_threads = params.threads.saturating_sub(reader.io_threads()).max(1);
+    let budget = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
+    let (counting_threads, max_buffer, batch_bytes) = work_budget(
+        params.threads.saturating_sub(reader.io_threads()).max(1),
+        index.n_features(),
+        budget,
+    );
+    if params.verbose {
+        progress(
+            params,
+            format!(
+                "workers={counting_threads}, collation_bytes={max_buffer}, batch_bytes={batch_bytes}"
+            ),
+        );
+    }
     if config.unit == CountingUnit::Alignment {
         let mut scratch = Vec::new();
         let units = std::iter::from_fn(|| {
@@ -230,16 +253,22 @@ pub(crate) fn count_reader(
                 })
             })
         });
-        return count_units(units, &header, index, config, counting_threads);
+        return count_units(units, &header, index, config, counting_threads, batch_bytes);
     }
 
-    let max_buffer = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
     let mut source = pairing::fragment_source(reader, order, max_buffer, params.tmp_dir.clone())?;
     for note in source.notes() {
         progress(params, format!("pairing: {note}"));
     }
     let fragments = std::iter::from_fn(|| source.next_fragment().transpose());
-    let mut merged = count_units(fragments, &header, index, config, counting_threads)?;
+    let mut merged = count_units(
+        fragments,
+        &header,
+        index,
+        config,
+        counting_threads,
+        batch_bytes,
+    )?;
     let (read, emitted) = source.record_counts();
     if read != emitted {
         merged.stats.warnings.push(format!(
@@ -249,12 +278,42 @@ pub(crate) fn count_reader(
     Ok(merged)
 }
 
+// Reserve up to a quarter for worker counters (including possible weights),
+// a quarter for live batches and half for encoded grouping data. One counter
+// and one complete unit are the minimum progress guarantees. The index,
+// decoded groups, completed samples and allocator overhead are additional.
+fn work_budget(requested: usize, features: usize, bytes: usize) -> (usize, usize, usize) {
+    let counter_size = features.saturating_mul(24).max(1);
+    let workers = requested.min((bytes / 4 / counter_size).max(1));
+    let batch = (bytes / 4 / workers.saturating_add(5)).clamp(1, 1 << 20);
+    (workers, bytes / 2, batch)
+}
+
+fn unit_bytes(unit: &Fragment) -> usize {
+    unit.records
+        .iter()
+        .fold(size_of::<Fragment>() + unit.qname.len(), |total, r| {
+            let tags: usize = [&r.rg, &r.cb, &r.ub]
+                .into_iter()
+                .flatten()
+                .map(String::len)
+                .sum();
+            total.saturating_add(
+                size_of_val(r)
+                    + tags
+                    + r.qname.len()
+                    + r.cigar.as_ref().map_or(0, |c| size_of_val(c.0.as_slice())),
+            )
+        })
+}
+
 fn count_units(
     fragments: impl Iterator<Item = Result<Fragment>>,
     header: &Header,
     index: &FeatureIndex,
     config: &CountingConfig,
     threads: usize,
+    batch_bytes: usize,
 ) -> Result<Counter> {
     let n_features = index.n_features();
     const BATCH_SIZE: usize = 256;
@@ -268,7 +327,7 @@ fn count_units(
             .map(|_| {
                 let rx = Arc::clone(&rx);
                 scope.spawn(move || {
-                    let mut counter = Counter::new(n_features);
+                    let mut counter = Counter::new_lazy(n_features);
                     let mut stats = Stats::default();
                     let mut scratch = AssignmentScratch::new(index, header);
                     loop {
@@ -297,9 +356,12 @@ fn count_units(
             .collect();
         drop(rx);
         let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut used = 0usize;
         let mut enqueue = |unit: Fragment| {
+            used = used.saturating_add(unit_bytes(&unit));
             batch.push(unit);
-            if batch.len() == BATCH_SIZE {
+            if batch.len() == BATCH_SIZE || used >= batch_bytes {
+                used = 0;
                 tx.send(std::mem::replace(
                     &mut batch,
                     Vec::with_capacity(BATCH_SIZE),
@@ -466,4 +528,12 @@ fn progress(params: &CountParams, message: String) {
     if !params.quiet {
         eprintln!("kira-count: {message}");
     }
+}
+
+#[test]
+fn work_budget_limits_counter_replication_and_queue_size() {
+    assert_eq!(work_budget(64, 10_000, 0), (1, 0, 1));
+    let (workers, partition, batch) = work_budget(64, 10_000, 4_000_000);
+    assert_eq!((workers, partition), (4, 2_000_000));
+    assert!(batch * (workers + 5) <= 1_000_000);
 }
