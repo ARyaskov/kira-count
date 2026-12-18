@@ -130,6 +130,15 @@ pub enum RecordPolicy {
     Score,
 }
 
+/// Policy for paired reads mapping to different references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum DiscordantPolicy {
+    #[default]
+    Include,
+    Exclude,
+    Error,
+}
+
 /// Record filters; `Default` is the NATIVE profile (nothing filtered).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Filters {
@@ -146,6 +155,8 @@ pub struct Filters {
     pub skip_qc_fail: bool,
     /// Require the proper-pair flag.
     pub require_proper_pair: bool,
+    /// Policy for discordant inter-reference fragments.
+    pub discordant: DiscordantPolicy,
     /// Drop records whose mate is unmapped.
     pub skip_unmapped_mate: bool,
     /// Drop both secondary and supplementary records.
@@ -494,10 +505,19 @@ pub fn assign(
     // `__alignment_not_unique` (see [`Assignment::multimapped`]); the
     // NH accounting itself already happened before the MAPQ check.
     let htseq_multimapped = cfg.htseq_accounting && multimapping;
+    if filters.discordant == DiscordantPolicy::Exclude && cross_reference_pair(&kept) {
+        stats.filtered += 1;
+        return Assignment {
+            status: AssignmentStatus::Assigned,
+            contributions: Vec::new(),
+            multimapped: false,
+        };
+    }
 
     // 7. covered blocks per chromosome across all surviving records.
     let mut blocks_by_chr: BTreeMap<u32, Vec<Interval>> = BTreeMap::new();
     let mut unknown_ref = false;
+    let mut unannotated_blocks = false;
     let mut blocks_by_record = Vec::new();
     for record in &kept {
         if let Some(ref_id) = record.ref_id
@@ -545,6 +565,8 @@ pub fn assign(
                     .warnings
                     .push(format!("read `{}`: {message}", fragment.qname)),
             }
+        } else if cigar.covered_bases().is_ok_and(|n| n > 0) {
+            unannotated_blocks = true;
         }
     }
     if unknown_ref {
@@ -555,7 +577,9 @@ pub fn assign(
                 .push("reference name missing from SAM dictionary or annotation".into());
         }
     }
-    if blocks_by_chr.is_empty() {
+    if blocks_by_chr.is_empty()
+        || (cfg.mode == OverlapMode::IntersectionStrict && unannotated_blocks)
+    {
         stats.no_feature += 1;
         return Assignment {
             status: AssignmentStatus::NoFeature,
@@ -565,9 +589,10 @@ pub fn assign(
     }
 
     // 6/7. strand eligibility + overlap resolution per chromosome.
-    // Cross-chromosome units are evaluated per chromosome; real units are
-    // single-chromosome.
+    // Reduce local hit sets across all chromosomes. Empty local strict
+    // intersections count even if no feature overlaps those positions.
     let mut candidate_overlaps: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut intersection: Option<std::collections::BTreeSet<u32>> = None;
     for (chr_id, blocks) in &blocks_by_chr {
         let mut merged = blocks.clone();
         merge_segments(&mut merged);
@@ -593,10 +618,28 @@ pub fn assign(
             .map(|fid| (fid, index.segments(*chr_id, fid)))
             .collect();
         let hits = resolve_mode(cfg.mode, &merged, &eligible);
+        if cfg.mode != OverlapMode::Union {
+            let include = cfg.mode == OverlapMode::IntersectionStrict
+                || eligible
+                    .iter()
+                    .any(|(_, segments)| overlap_length(&merged, segments) > 0);
+            if include {
+                let hit_set: std::collections::BTreeSet<u32> = hits.iter().copied().collect();
+                intersection = Some(match intersection.take() {
+                    None => hit_set,
+                    Some(previous) => previous.intersection(&hit_set).copied().collect(),
+                });
+            }
+        }
         for fid in hits {
             let overlap = overlap_length(&merged, index.segments(*chr_id, fid));
             *candidate_overlaps.entry(fid).or_insert(0) += overlap;
         }
+    }
+
+    if cfg.mode != OverlapMode::Union {
+        candidate_overlaps
+            .retain(|fid, _| intersection.as_ref().is_some_and(|hits| hits.contains(fid)));
     }
 
     // 8. overlap thresholds and selection. The read overlap fraction is
@@ -796,6 +839,21 @@ pub fn assign(
         contributions,
         multimapped: htseq_multimapped,
     }
+}
+
+/// True when the retained mapped ends of a paired template use different references.
+pub(crate) fn cross_reference_pair(records: &[&AlignmentRecord]) -> bool {
+    let mut mapped = records.iter().filter_map(|record| {
+        let flag = SamFlags(record.flag);
+        if flag.paired() && !flag.unmapped() {
+            record.ref_id
+        } else {
+            None
+        }
+    });
+    mapped
+        .next()
+        .is_some_and(|first| mapped.any(|other| other != first))
 }
 
 fn mapping_rejected(cfg: &CountingConfig) -> bool {

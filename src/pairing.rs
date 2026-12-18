@@ -38,7 +38,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::alignment::{AlignmentRecord, Reader, SamFlags};
 use crate::cigar::{Cigar, CigarOp};
 use crate::counting::{
-    CountingConfig, CountingUnit, Fragment, MissingNhPolicy, MultimappingPolicy, NonUnique,
+    CountingConfig, CountingUnit, DiscordantPolicy, Fragment, MissingNhPolicy, MultimappingPolicy,
+    NonUnique, cross_reference_pair,
 };
 use crate::error::{Error, Result};
 
@@ -559,6 +560,17 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
                 qname: qname.clone(),
                 records,
             });
+        }
+    }
+    if config.filters.discordant == DiscordantPolicy::Error {
+        for unit in &units {
+            let records: Vec<_> = unit.records.iter().collect();
+            if cross_reference_pair(&records) {
+                return Err(Error::Format(format!(
+                    "read `{}`: paired ends align to different references",
+                    unit.qname
+                )));
+            }
         }
     }
     Ok(units)

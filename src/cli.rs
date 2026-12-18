@@ -14,8 +14,8 @@ use crate::alignment::{Reader, ReaderKind, SamFlags};
 use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
 use crate::compatibility::{featurecounts_config, htseq_config, htseq_mode, htseq_stranded};
 use crate::counting::{
-    CountingConfig, CountingUnit, FeatureAssignmentPolicy, Filters, MissingNhPolicy,
-    MultimappingPolicy, NonUnique, RecordPolicy, Stats, Strandedness,
+    CountingConfig, CountingUnit, DiscordantPolicy, FeatureAssignmentPolicy, Filters,
+    MissingNhPolicy, MultimappingPolicy, NonUnique, RecordPolicy, Stats, Strandedness,
 };
 use crate::error::{Error, Result};
 use crate::index::FeatureIndex;
@@ -333,6 +333,9 @@ struct CountArgs {
     /// Require the proper-pair flag
     #[arg(long = "require-proper-pair")]
     require_proper_pair: bool,
+    /// Policy for paired records mapped to different references.
+    #[arg(long, value_enum, default_value_t = DiscordantPolicy::Include)]
+    discordant: DiscordantPolicy,
     /// Drop records whose mate is unmapped
     #[arg(long = "skip-unmapped-mate")]
     skip_unmapped_mate: bool,
@@ -1070,6 +1073,7 @@ fn count_params(
         skip_duplicate: args.skip_duplicate,
         skip_qc_fail: args.skip_qc_fail,
         require_proper_pair: args.require_proper_pair,
+        discordant: args.discordant,
         skip_unmapped_mate: args.skip_unmapped_mate,
         primary_only: args.primary_only,
         min_fragment_len: args.min_fragment_len,
