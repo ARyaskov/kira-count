@@ -159,7 +159,7 @@ pub struct Filters {
     /// Minimum overlap as a fraction of the read's QUERY span: the sum of
     /// all query-consuming CIGAR operations (`M`, `I`, `S`, `=`, `X`), i.e.
     /// the full read length including soft clips and insertions. Applied
-    /// per fragment as `overlap_bases / query_span`.
+    /// per fragment as summed per-read overlap bases divided by query span.
     pub min_read_overlap_fraction: f64,
     /// Minimum overlap as a fraction of the feature length.
     pub min_feature_overlap_fraction: f64,
@@ -498,6 +498,7 @@ pub fn assign(
     // 7. covered blocks per chromosome across all surviving records.
     let mut blocks_by_chr: BTreeMap<u32, Vec<Interval>> = BTreeMap::new();
     let mut unknown_ref = false;
+    let mut blocks_by_record = Vec::new();
     for record in &kept {
         if let Some(ref_id) = record.ref_id
             && ref_id as usize >= header.ref_names.len()
@@ -532,7 +533,11 @@ pub fn assign(
                 // A CIGAR without reference-covering ops (only S/I/H/P)
                 // aligns zero reference bases; an empty entry would later
                 // index an empty merged block list.
-                Ok(blocks) if !blocks.is_empty() => {
+                Ok(mut blocks) if !blocks.is_empty() => {
+                    if filters.min_read_overlap_fraction > 0.0 {
+                        merge_segments(&mut blocks);
+                        blocks_by_record.push((chr_id, blocks.clone()));
+                    }
                     blocks_by_chr.entry(chr_id).or_default().extend(blocks)
                 }
                 Ok(_) => {}
@@ -622,7 +627,13 @@ pub fn assign(
                 return false;
             }
             if filters.min_read_overlap_fraction > 0.0 {
-                let fraction = *overlap as f64 / query_span.max(1) as f64;
+                // Count query bases separately for each mate: overlapping
+                // mates contribute two observations to the query fraction.
+                let read_overlap: u64 = blocks_by_record
+                    .iter()
+                    .map(|(chr, blocks)| overlap_length(blocks, index.segments(*chr, *fid)))
+                    .sum();
+                let fraction = read_overlap as f64 / query_span.max(1) as f64;
                 if fraction + 1e-9 < filters.min_read_overlap_fraction {
                     return false;
                 }

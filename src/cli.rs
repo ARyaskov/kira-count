@@ -300,9 +300,12 @@ struct CountArgs {
     /// Minimum read-feature overlap in bases
     #[arg(long = "min-overlap", value_name = "N", default_value_t = 0)]
     min_overlap: u64,
-    /// Minimum overlap fraction, applied to both the read and the feature
+    /// Minimum fraction of query bases overlapping the feature
     #[arg(long = "frac-overlap", value_name = "F")]
     frac_overlap: Option<f64>,
+    /// Minimum fraction of the feature covered by aligned query bases.
+    #[arg(long = "frac-overlap-feature", value_name = "F")]
+    frac_overlap_feature: Option<f64>,
     /// Keep only the feature(s) with the largest overlap
     #[arg(long = "largest-overlap")]
     largest_overlap: bool,
@@ -1050,7 +1053,7 @@ fn count_params(
         min_mapq: args.min_mapq,
         min_overlap_bases: args.min_overlap,
         min_read_overlap_fraction: args.frac_overlap.unwrap_or(0.0),
-        min_feature_overlap_fraction: args.frac_overlap.unwrap_or(0.0),
+        min_feature_overlap_fraction: args.frac_overlap_feature.unwrap_or(0.0),
         largest_overlap: args.largest_overlap,
         assign_to_all: args.assign_all,
         fractional: args.fractional,
