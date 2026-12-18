@@ -29,15 +29,15 @@
 //! [`Error::InputOrder`]. Callers with replayable input can discard
 //! the partial result and retry with external grouping.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::alignment::{AlignmentRecord, Reader};
+use crate::alignment::{AlignmentRecord, Reader, SamFlags};
 use crate::cigar::{Cigar, CigarOp};
-use crate::counting::Fragment;
+use crate::counting::{CountingConfig, CountingUnit, Fragment};
 use crate::error::{Error, Result};
 
 /// Number of external hash partitions.
@@ -135,6 +135,8 @@ pub fn encode_record(record: &AlignmentRecord, out: &mut Vec<u8>) -> Result<()> 
     push_opt_u64(&mut payload, record.mate_pos);
     payload.extend_from_slice(&record.tlen.to_le_bytes());
     push_opt_u32(&mut payload, record.nh);
+    push_opt_u32(&mut payload, record.hi);
+    push_opt_string(&mut payload, &record.rg)?;
     push_opt_string(&mut payload, &record.cb)?;
     push_opt_string(&mut payload, &record.ub)?;
     let len = u32::try_from(payload.len())
@@ -268,6 +270,8 @@ pub fn decode_record(payload: &[u8]) -> Result<AlignmentRecord> {
     let mate_pos = cursor.opt_u64("mate_pos")?;
     let tlen = i32::from_le_bytes(cursor.take(4, "tlen")?.try_into().expect("4 bytes"));
     let nh = cursor.opt_u32("nh")?;
+    let hi = cursor.opt_u32("hi")?;
+    let rg = cursor.opt_string("rg")?;
     let cb = cursor.opt_string("cb")?;
     let ub = cursor.opt_string("ub")?;
     if cursor.off != payload.len() {
@@ -287,6 +291,8 @@ pub fn decode_record(payload: &[u8]) -> Result<AlignmentRecord> {
         mate_pos,
         tlen,
         nh,
+        hi,
+        rg,
         cb,
         ub,
     })
@@ -405,6 +411,49 @@ pub struct FragmentSource {
     groups: VecDeque<Fragment>,
     records_in: u64,
     records_emitted: u64,
+}
+
+/// Expand a QNAME bucket into independently countable units. A read group
+/// scopes the template, and paired ends remain distinct in native read mode.
+pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Result<Vec<Fragment>> {
+    if config.unit == CountingUnit::Alignment {
+        return Ok(vec![fragment]);
+    }
+    let qname = fragment.qname;
+    let mut units = Vec::new();
+    let mut buckets: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for record in fragment.records {
+        let flags = SamFlags(record.flag);
+        if qname == "*" && flags.paired() {
+            return Err(Error::Format(
+                "paired alignment has no QNAME; fragment grouping requires a template name"
+                    .to_string(),
+            ));
+        }
+        if qname == "*" || (config.htseq_accounting && !flags.paired()) {
+            units.push(Fragment {
+                qname: qname.clone(),
+                records: vec![record],
+            });
+            continue;
+        }
+        let end = if config.unit == CountingUnit::Read && !config.htseq_accounting {
+            (flags.read1(), flags.read2())
+        } else {
+            (false, false)
+        };
+        buckets
+            .entry((record.rg.clone(), end))
+            .or_default()
+            .push(record);
+    }
+    for (_, records) in buckets {
+        units.push(Fragment {
+            qname: qname.clone(),
+            records,
+        });
+    }
+    Ok(units)
 }
 
 /// Builds a fragment source. For `Pos`/`Unsorted` this runs the full
@@ -1067,6 +1116,8 @@ mod tests {
             mate_pos: Some(654_321),
             tlen: -300,
             nh: Some(7),
+            hi: Some(2),
+            rg: Some("library".to_string()),
             cb: Some("AAAC-1".to_string()),
             ub: None,
         };
@@ -1173,6 +1224,8 @@ mod tests {
             mate_pos: None,
             tlen: 0,
             nh: Some(1),
+            hi: None,
+            rg: None,
             cb: None,
             ub: None,
         };

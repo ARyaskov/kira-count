@@ -67,6 +67,10 @@ pub struct AlignmentRecord {
     pub tlen: i32,
     /// `NH` tag (`None` when missing; missing is not "unique").
     pub nh: Option<u32>,
+    /// Reported alignment locus index (HI).
+    pub hi: Option<u32>,
+    /// Read group identifier (RG).
+    pub rg: Option<String>,
     /// `CB` cell barcode tag.
     pub cb: Option<String>,
     /// `UB` UMI tag.
@@ -530,10 +534,12 @@ fn parse_sam_line(
         mate_pos,
         tlen,
         nh: None,
+        hi: None,
+        rg: None,
         cb: None,
         ub: None,
     };
-    // Aux fields: only NH, CB and UB are decoded (types A, Z, i); all other
+    // Aux fields: only NH, HI, RG, CB and UB are decoded (types A, Z, i); all other
     // tags are ignored.
     for aux in &fields[11..] {
         if aux.is_empty() {
@@ -543,7 +549,7 @@ fn parse_sam_line(
         let (Some(tag), Some(ty), Some(value)) = (parts.next(), parts.next(), parts.next()) else {
             return Err(Error::Format(format!("malformed SAM aux field `{aux}`")));
         };
-        if !matches!(tag, "NH" | "CB" | "UB") {
+        if !matches!(tag, "NH" | "HI" | "RG" | "CB" | "UB") {
             continue;
         }
         if !matches!(ty, "A" | "Z" | "i") {
@@ -559,6 +565,14 @@ fn parse_sam_line(
                         .map_err(|_| Error::Format(format!("invalid NH value `{value}`")))?,
                 );
             }
+            "HI" => {
+                record.hi = Some(
+                    value
+                        .parse::<u32>()
+                        .map_err(|_| Error::Format(format!("invalid HI value `{value}`")))?,
+                );
+            }
+            "RG" => record.rg = Some(value.to_string()),
             "CB" => record.cb = Some(value.to_string()),
             _ => record.ub = Some(value.to_string()),
         }
@@ -704,6 +718,8 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
         mate_pos,
         tlen,
         nh: None,
+        hi: None,
+        rg: None,
         cb: None,
         ub: None,
     };
@@ -716,6 +732,9 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
         match tag {
             (b'N', b'H') => {
                 record.nh = Some(read_bam_aux_int(data, &mut off, ty)?);
+            }
+            (b'H', b'I') => {
+                record.hi = Some(read_bam_aux_int(data, &mut off, ty)?);
             }
             (b'C', b'G') => {
                 if long_cigar_words.is_some() {
@@ -732,7 +751,7 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
                     .ok_or_else(|| Error::Corrupt("BAM CG length overflows".to_string()))?;
                 long_cigar_words = Some(take(&mut off, size, "CG array")?);
             }
-            (b'C', b'B') | (b'U', b'B') => {
+            (b'C', b'B') | (b'U', b'B') | (b'R', b'G') => {
                 if ty != b'Z' {
                     return Err(Error::Corrupt(format!(
                         "BAM aux tag {}{} must be type Z, found `{}`",
@@ -744,10 +763,10 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
                 })?;
                 let value = String::from_utf8_lossy(&data[off..off + nul]).into_owned();
                 off += nul + 1;
-                if tag == (b'C', b'B') {
-                    record.cb = Some(value);
-                } else {
-                    record.ub = Some(value);
+                match tag {
+                    (b'C', b'B') => record.cb = Some(value),
+                    (b'U', b'B') => record.ub = Some(value),
+                    _ => record.rg = Some(value),
                 }
             }
             _ => skip_bam_aux(data, &mut off, ty)?,

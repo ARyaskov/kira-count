@@ -6,7 +6,7 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 
 use crate::aggregate::Counter;
-use crate::alignment::{Header, Reader, SamFlags};
+use crate::alignment::{Header, Reader};
 use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
 use crate::counting::{
     CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats, Strandedness, assign,
@@ -284,35 +284,17 @@ fn count_units(
                     break;
                 }
             };
-            if config.htseq_accounting && config.unit != CountingUnit::Alignment {
-                // Single-end records become one unit each; every paired
-                // record (flag 0x1) of the QNAME group stays together.
-                let mut paired = Vec::new();
-                for record in fragment.records {
-                    if SamFlags(record.flag).paired() {
-                        paired.push(record);
-                        continue;
-                    }
-                    let unit = Fragment {
-                        qname: fragment.qname.clone(),
-                        records: vec![record],
-                    };
-                    if tx.send(unit).is_err() {
-                        break 'produce;
-                    }
-                }
-                if !paired.is_empty()
-                    && tx
-                        .send(Fragment {
-                            qname: fragment.qname,
-                            records: paired,
-                        })
-                        .is_err()
-                {
+            let units = match pairing::assemble_units(fragment, config) {
+                Ok(units) => units,
+                Err(error) => {
+                    producer_error = Some(error);
                     break;
                 }
-            } else if tx.send(fragment).is_err() {
-                break;
+            };
+            for unit in units {
+                if tx.send(unit).is_err() {
+                    break 'produce;
+                }
             }
         }
         drop(tx);

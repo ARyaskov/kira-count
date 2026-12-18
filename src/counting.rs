@@ -60,7 +60,7 @@ use crate::interval::{
 pub enum CountingUnit {
     /// Every alignment record counts on its own.
     Alignment,
-    /// All records sharing a QNAME count as one read.
+    /// Records for a single read end within one named template.
     Read,
     /// Paired records count as one fragment (default HTSeq behavior).
     #[default]
@@ -754,6 +754,8 @@ mod tests {
             mate_pos: None,
             tlen: 0,
             nh: Some(1),
+            hi: None,
+            rg: None,
             cb: None,
             ub: None,
         }
