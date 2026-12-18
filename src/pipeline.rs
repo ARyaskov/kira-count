@@ -171,6 +171,15 @@ pub fn run_count(params: &CountParams) -> Result<CountRun> {
             }
             Err(error) => return Err(error),
         };
+        if counter.stats.unknown_chromosome > 0 {
+            progress(
+                params,
+                format!(
+                    "warning: {} units contain references missing from the SAM dictionary or annotation",
+                    counter.stats.unknown_chromosome
+                ),
+            );
+        }
         counters.push(counter);
     }
     Ok(CountRun {
@@ -192,6 +201,16 @@ pub(crate) fn count_reader(
     config: &CountingConfig,
     order: InputOrder,
 ) -> Result<Counter> {
+    reader.supply_sam_dictionary(&index.chromosomes);
+    if !reader.header.ref_names.is_empty()
+        && !reader
+            .header
+            .ref_names
+            .iter()
+            .any(|name| index.chr_id(name).is_some())
+    {
+        progress(params, "warning: alignment and annotation have no shared reference names; check the assembly and --alias-map".to_owned());
+    }
     let header = reader.header.clone();
     if config.unit == CountingUnit::Alignment {
         let mut scratch = Vec::new();

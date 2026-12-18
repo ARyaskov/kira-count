@@ -313,6 +313,19 @@ impl Reader {
         }
     }
 
+    /// SAM may omit its dictionary (for example, samtools view without -h).
+    /// Never reinterpret a BAM id or replace an existing SAM dictionary.
+    pub(crate) fn supply_sam_dictionary(&mut self, names: &[String]) {
+        if self.kind == ReaderKind::Sam && self.header.ref_names.is_empty() {
+            self.header.ref_names = names.to_vec();
+            self.sam_ref_index = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name.clone(), i as u32))
+                .collect();
+        }
+    }
+
     /// Reads the next raw record into memory; `None` at end of stream.
     fn read_raw(&mut self, scratch: &mut Vec<u8>) -> Result<Option<RawRecord>> {
         match &mut self.inner {
@@ -385,7 +398,9 @@ impl Reader {
             RawRecord::Sam(line) => {
                 let (record, unknown) = parse_sam_line(&line, &self.sam_ref_index)?;
                 for name in unknown {
-                    self.unknown_refs.insert(name);
+                    if self.unknown_refs.len() < 16 {
+                        self.unknown_refs.insert(name);
+                    }
                 }
                 Ok(Some(record))
             }

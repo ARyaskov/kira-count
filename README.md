@@ -75,7 +75,7 @@ kira-count count --bam a.bam --bam b.bam --annotation genes.gtf \
     --out-format mtx --output counts.mtx
 
 # From stdin
-samtools view sample.bam | kira-count count --bam - --annotation genes.gtf
+samtools view -h sample.bam | kira-count count --bam - --annotation genes.gtf
 
 # Or against a prebuilt index
 kira-count count --bam sample.bam --index genes.kci

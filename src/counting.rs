@@ -495,10 +495,11 @@ pub fn assign(
     }
     if unknown_ref {
         stats.unknown_chromosome += 1;
-        stats.warnings.push(format!(
-            "read `{}`: reference name is missing from the header",
-            fragment.qname
-        ));
+        if stats.unknown_chromosome == 1 {
+            stats
+                .warnings
+                .push("reference name missing from SAM dictionary or annotation".into());
+        }
     }
     if blocks_by_chr.is_empty() {
         stats.no_feature += 1;
