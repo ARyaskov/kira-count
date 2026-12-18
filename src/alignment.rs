@@ -145,6 +145,15 @@ pub enum ReaderKind {
     Bam,
 }
 
+/// Library constraints applied during the primary alignment pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LibraryCheck {
+    #[default]
+    Any,
+    SingleEnd,
+    RequiresPaired,
+}
+
 /// Sequential alignment reader over SAM text or BAM.
 #[derive(Debug)]
 pub struct Reader {
@@ -156,6 +165,8 @@ pub struct Reader {
     unknown_refs: BTreeSet<String>,
     /// SAM-only name-to-id lookup; empty for BAM.
     sam_ref_index: HashMap<String, u32>,
+    library_check: LibraryCheck,
+    seen_paired: bool,
 }
 
 enum Inner {
@@ -277,6 +288,8 @@ impl Reader {
                     inner: Inner::Bam { input },
                     unknown_refs: BTreeSet::new(),
                     sam_ref_index: HashMap::new(),
+                    library_check: LibraryCheck::Any,
+                    seen_paired: false,
                 })
             }
             ReaderKind::Sam => {
@@ -312,6 +325,8 @@ impl Reader {
                     inner: Inner::Sam { input, pending },
                     unknown_refs: BTreeSet::new(),
                     sam_ref_index,
+                    library_check: LibraryCheck::Any,
+                    seen_paired: false,
                 })
             }
         }
@@ -396,9 +411,12 @@ impl Reader {
     /// malformed data.
     pub fn next_record(&mut self, scratch: &mut Vec<u8>) -> Result<Option<AlignmentRecord>> {
         let Some(raw) = self.read_raw(scratch)? else {
+            if self.library_check == LibraryCheck::RequiresPaired && !self.seen_paired {
+                return Err(Error::Config("no paired-end reads were detected in a paired-end read library; drop --countReadPairs or check the input".to_string()));
+            }
             return Ok(None);
         };
-        match raw {
+        let record = match raw {
             RawRecord::Sam(line) => {
                 let (record, unknown) = parse_sam_line(&line, &self.sam_ref_index)?;
                 for name in unknown {
@@ -406,13 +424,24 @@ impl Reader {
                         self.unknown_refs.insert(name);
                     }
                 }
-                Ok(Some(record))
+                record
             }
             RawRecord::BamBlock { len } => {
-                let record = decode_bam_record(&scratch[4..4 + len], &self.header)?;
-                Ok(Some(record))
+                decode_bam_record(&scratch[4..4 + len], &self.header)?
             }
+        };
+        if SamFlags(record.flag).paired() {
+            if self.library_check == LibraryCheck::SingleEnd {
+                return Err(Error::Config("paired-end reads were detected in a single-end read library; pass -p to count paired-end input".to_string()));
+            }
+            self.seen_paired = true;
         }
+        Ok(Some(record))
+    }
+
+    /// Configures library validation before processing records.
+    pub fn set_library_check(&mut self, check: LibraryCheck) {
+        self.library_check = check;
     }
 
     /// Reference names observed in records but missing from the header.

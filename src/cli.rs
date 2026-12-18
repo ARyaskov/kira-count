@@ -10,7 +10,7 @@ use flate2::Compression;
 
 use crate::VERSION;
 use crate::aggregate::Counter;
-use crate::alignment::{Reader, ReaderKind, SamFlags};
+use crate::alignment::{LibraryCheck, Reader, ReaderKind};
 use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
 use crate::compatibility::{featurecounts_config, htseq_config, htseq_mode, htseq_stranded};
 use crate::counting::{
@@ -707,21 +707,6 @@ fn validate_bam(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Scans one alignment input for paired-end records (flag 0x1). Used by
-/// the `featurecounts` subcommand to mirror featureCounts 2.1.1's
-/// paired-end/single-end library mismatch errors; the whole file is read
-/// because a paired record may appear anywhere in the input.
-fn library_has_paired_records(path: &str) -> Result<bool> {
-    let mut reader = Reader::open(Some(Path::new(path)), None, true)?;
-    let mut scratch = Vec::new();
-    while let Some(record) = reader.next_record(&mut scratch)? {
-        if SamFlags(record.flag).paired() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn cmd_benchmark(records: u64, globals: &Globals) -> Result<()> {
     // Synthetic single-end reads over synthetic genes; no external dataset.
     let sam = synthetic_sam(records);
@@ -742,6 +727,7 @@ fn cmd_benchmark(records: u64, globals: &Globals) -> Result<()> {
         group_by: String::new(),
         group_by_explicit: false,
         alignment_format: None,
+        library_check: LibraryCheck::Any,
         unit: config.unit,
         mode: config.mode,
         strandedness: config.strandedness,
@@ -872,6 +858,7 @@ fn cmd_htseq(
         group_by: idattr.to_string(),
         group_by_explicit: false,
         alignment_format,
+        library_check: LibraryCheck::Any,
         unit: config.unit,
         mode,
         strandedness,
@@ -941,31 +928,6 @@ fn cmd_featurecounts(
         fractional,
         primary,
     )?;
-    // featureCounts 2.1.1 library checks (executed reference): paired-end
-    // records given without `-p` fail with "Paired-end reads were detected
-    // in single-end read library", and `--countReadPairs` on a library
-    // without paired records fails with "No paired-end reads were detected
-    // in paired-end read library". `-p` alone on single-end input is
-    // accepted. stdin (`-`) cannot be pre-scanned without consuming it, so
-    // it is exempt here.
-    for bam in bams {
-        if bam == "-" {
-            continue;
-        }
-        let paired_records = library_has_paired_records(bam)?;
-        if paired_records && !paired {
-            return Err(Error::Config(format!(
-                "`{bam}`: paired-end reads were detected in a single-end read library; \
-                 pass -p to count paired-end input (featureCounts 2.1.1 behavior)"
-            )));
-        }
-        if paired && count_read_pairs && !paired_records {
-            return Err(Error::Config(format!(
-                "`{bam}`: no paired-end reads were detected in a paired-end read library; \
-                 drop --countReadPairs or check the input"
-            )));
-        }
-    }
     // featureCounts 2.1.1: `-p` alone counts READS — every alignment
     // record is its own unit — and only `-p --countReadPairs` groups a
     // pair into one fragment. The pipeline groups by QNAME for the Read
@@ -993,6 +955,13 @@ fn cmd_featurecounts(
         group_by: group_by.to_string(),
         group_by_explicit: false,
         alignment_format: None,
+        library_check: if !paired {
+            LibraryCheck::SingleEnd
+        } else if count_read_pairs {
+            LibraryCheck::RequiresPaired
+        } else {
+            LibraryCheck::Any
+        },
         unit,
         mode: config.mode,
         strandedness: config.strandedness,
@@ -1107,6 +1076,7 @@ fn count_params(
             .unwrap_or_else(|| "gene_id".to_string()),
         group_by_explicit: args.group_by.is_some(),
         alignment_format: None,
+        library_check: LibraryCheck::Any,
         unit: unit_from_arg(args.unit),
         mode: mode_from_arg(args.mode),
         strandedness: strandedness_from_arg(args.stranded),

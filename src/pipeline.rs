@@ -6,7 +6,7 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 
 use crate::aggregate::Counter;
-use crate::alignment::{Header, Reader};
+use crate::alignment::{Header, LibraryCheck, Reader};
 use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
 use crate::counting::{
     CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats, Strandedness, assign,
@@ -50,6 +50,8 @@ pub struct CountParams {
     pub group_by_explicit: bool,
     /// Alignment format hint (`sam`/`bam`); auto-detected when `None`.
     pub alignment_format: Option<String>,
+    /// Library layout validation performed while streaming the alignment.
+    pub library_check: LibraryCheck,
     /// Counting unit.
     pub unit: CountingUnit,
     /// Overlap resolution mode.
@@ -211,6 +213,7 @@ pub(crate) fn count_reader(
     {
         progress(params, "warning: alignment and annotation have no shared reference names; check the assembly and --alias-map".to_owned());
     }
+    reader.set_library_check(params.library_check);
     let header = reader.header.clone();
     if config.unit == CountingUnit::Alignment {
         let mut scratch = Vec::new();
