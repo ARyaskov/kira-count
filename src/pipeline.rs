@@ -144,10 +144,12 @@ pub fn run_count(params: &CountParams) -> Result<CountRun> {
                 input.path
             ),
         );
-        let reader = Reader::open(
+        let decoder_workers = (params.threads / 3).clamp(1, 4);
+        let reader = Reader::open_threaded(
             Some(Path::new(&input.path)),
             params.alignment_format.as_deref(),
             true,
+            decoder_workers,
         )?;
         let counter = match count_reader(reader, params, &index, &config, params.order) {
             Ok(counter) => counter,
@@ -158,10 +160,11 @@ pub fn run_count(params: &CountParams) -> Result<CountRun> {
                     params,
                     format!("pairing: {reason}; recounting with complete external QNAME grouping"),
                 );
-                let reader = Reader::open(
+                let reader = Reader::open_threaded(
                     Some(Path::new(&input.path)),
                     params.alignment_format.as_deref(),
                     true,
+                    decoder_workers,
                 )?;
                 count_reader(reader, params, &index, &config, InputOrder::Unsorted)?
             }
@@ -215,6 +218,7 @@ pub(crate) fn count_reader(
     }
     reader.set_library_check(params.library_check);
     let header = reader.header.clone();
+    let counting_threads = params.threads.saturating_sub(reader.io_threads()).max(1);
     if config.unit == CountingUnit::Alignment {
         let mut scratch = Vec::new();
         let units = std::iter::from_fn(|| {
@@ -225,7 +229,7 @@ pub(crate) fn count_reader(
                 })
             })
         });
-        return count_units(units, &header, index, config, params.threads);
+        return count_units(units, &header, index, config, counting_threads);
     }
 
     let max_buffer = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
@@ -234,7 +238,7 @@ pub(crate) fn count_reader(
         progress(params, format!("pairing: {note}"));
     }
     let fragments = std::iter::from_fn(|| source.next_fragment().transpose());
-    let mut merged = count_units(fragments, &header, index, config, params.threads)?;
+    let mut merged = count_units(fragments, &header, index, config, counting_threads)?;
     let (read, emitted) = source.record_counts();
     if read != emitted {
         merged.stats.warnings.push(format!(
@@ -252,7 +256,10 @@ fn count_units(
     threads: usize,
 ) -> Result<Counter> {
     let n_features = index.n_features();
-    let (tx, rx) = sync_channel::<Fragment>(1024);
+    const BATCH_SIZE: usize = 256;
+    // Keep the queued unit limit roughly proportional to the old queue
+    // capacity while amortizing mutex acquisition across a batch.
+    let (tx, rx) = sync_channel::<Vec<Fragment>>(4);
     let mut producer_error: Option<Error> = None;
     let worker_counters = std::thread::scope(|scope| {
         let rx = Arc::new(Mutex::new(rx));
@@ -265,10 +272,12 @@ fn count_units(
                     loop {
                         let received = rx.lock().expect("receiver mutex").recv();
                         match received {
-                            Ok(fragment) => {
-                                let assignment =
-                                    assign(&fragment, index, header, config, &mut stats);
-                                counter.add(&assignment);
+                            Ok(batch) => {
+                                for fragment in batch {
+                                    let assignment =
+                                        assign(&fragment, index, header, config, &mut stats);
+                                    counter.add(&assignment);
+                                }
                             }
                             Err(_) => break,
                         }
@@ -279,6 +288,19 @@ fn count_units(
             })
             .collect();
         drop(rx);
+        let mut batch = Vec::with_capacity(BATCH_SIZE);
+        let mut enqueue = |unit: Fragment| {
+            batch.push(unit);
+            if batch.len() == BATCH_SIZE {
+                tx.send(std::mem::replace(
+                    &mut batch,
+                    Vec::with_capacity(BATCH_SIZE),
+                ))
+                .is_ok()
+            } else {
+                true
+            }
+        };
         'produce: for fragment in fragments {
             let fragment = match fragment {
                 Ok(group) => group,
@@ -295,10 +317,13 @@ fn count_units(
                 }
             };
             for unit in units {
-                if tx.send(unit).is_err() {
+                if !enqueue(unit) {
                     break 'produce;
                 }
             }
+        }
+        if producer_error.is_none() && !batch.is_empty() {
+            let _ = tx.send(batch);
         }
         drop(tx);
         // Collect in spawn order: the merge order is fixed regardless of

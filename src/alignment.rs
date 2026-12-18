@@ -18,6 +18,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use noodles_bam as bam;
@@ -167,15 +168,16 @@ pub struct Reader {
     sam_ref_index: HashMap<String, u32>,
     library_check: LibraryCheck,
     seen_paired: bool,
+    io_threads: usize,
 }
 
 enum Inner {
     Sam {
-        input: Box<dyn BufRead>,
+        input: Box<dyn BufRead + Send>,
         pending: Option<String>,
     },
     Bam {
-        input: bgzf::io::Reader<Box<dyn BufRead>>,
+        input: Box<dyn Read>,
     },
 }
 
@@ -205,6 +207,17 @@ impl Reader {
     /// gzip/BGZF, `BAM\1`, otherwise SAM text). On stdin without a hint,
     /// detection blocks until four bytes or EOF arrive.
     pub fn open(path: Option<&Path>, hint: Option<&str>, stdin_ok: bool) -> Result<Self> {
+        Self::open_threaded(path, hint, stdin_ok, 1)
+    }
+
+    /// Uses parallel BGZF decompression for file inputs when at least two
+    /// decoder workers are requested. Streaming stdin stays synchronous.
+    pub(crate) fn open_threaded(
+        path: Option<&Path>,
+        hint: Option<&str>,
+        stdin_ok: bool,
+        workers: usize,
+    ) -> Result<Self> {
         let kind = match hint {
             Some(text) => Some(match text.to_ascii_lowercase().as_str() {
                 "sam" => ReaderKind::Sam,
@@ -218,7 +231,7 @@ impl Reader {
             None => None,
         };
 
-        let input: Box<dyn BufRead> = match path {
+        let input: Box<dyn BufRead + Send> = match path {
             Some(p) if p.as_os_str() != "-" => {
                 let file = File::open(p)?;
                 Box::new(BufReader::new(file))
@@ -229,18 +242,32 @@ impl Reader {
                         "stdin input requires explicit opt-in".to_string(),
                     ));
                 }
-                Box::new(std::io::stdin().lock())
+                Box::new(BufReader::new(std::io::stdin()))
             }
         };
 
+        let workers = if path.is_some_and(|p| p.as_os_str() != "-") {
+            workers
+        } else {
+            1
+        };
         match kind {
-            Some(kind) => Self::from_stream(kind, input),
-            None => Self::from_detected(input),
+            Some(kind) if workers <= 1 => Self::from_stream(kind, input),
+            Some(kind) => Self::from_stream_with_workers(kind, input, workers),
+            None if workers <= 1 => Self::from_detected(input),
+            None => Self::from_detected_with_workers(input, workers),
         }
     }
 
     /// Builds a reader, detecting SAM vs BAM from the leading magic bytes.
-    pub(crate) fn from_detected(mut input: Box<dyn BufRead>) -> Result<Self> {
+    pub(crate) fn from_detected(input: Box<dyn BufRead + Send>) -> Result<Self> {
+        Self::from_detected_with_workers(input, 1)
+    }
+
+    fn from_detected_with_workers(
+        mut input: Box<dyn BufRead + Send>,
+        workers: usize,
+    ) -> Result<Self> {
         let mut magic = Vec::with_capacity(4);
         while magic.len() < 4 {
             let buffered = input.fill_buf()?;
@@ -266,14 +293,33 @@ impl Reader {
             pos: 0,
             inner: input,
         });
-        Self::from_stream(kind, prefixed)
+        Self::from_stream_with_workers(kind, prefixed, workers)
     }
 
     /// Builds a reader with an explicit format.
-    pub(crate) fn from_stream(kind: ReaderKind, mut input: Box<dyn BufRead>) -> Result<Self> {
+    pub(crate) fn from_stream(kind: ReaderKind, input: Box<dyn BufRead + Send>) -> Result<Self> {
+        Self::from_stream_with_workers(kind, input, 1)
+    }
+
+    fn from_stream_with_workers(
+        kind: ReaderKind,
+        mut input: Box<dyn BufRead + Send>,
+        workers: usize,
+    ) -> Result<Self> {
         match kind {
             ReaderKind::Bam => {
-                let bgzf_input = bgzf::io::Reader::new(input);
+                let (bgzf_input, io_threads): (Box<dyn Read>, usize) = if workers > 1 {
+                    let worker_count = NonZeroUsize::new(workers).expect("positive workers");
+                    (
+                        Box::new(bgzf::io::MultithreadedReader::with_worker_count(
+                            worker_count,
+                            input,
+                        )),
+                        workers + 1,
+                    )
+                } else {
+                    (Box::new(bgzf::io::Reader::new(input)), 0)
+                };
                 let mut bam_reader = bam::io::Reader::from(bgzf_input);
                 let sam_header = bam_reader.read_header()?;
                 let ref_names: Vec<String> = sam_header
@@ -290,6 +336,7 @@ impl Reader {
                     sam_ref_index: HashMap::new(),
                     library_check: LibraryCheck::Any,
                     seen_paired: false,
+                    io_threads,
                 })
             }
             ReaderKind::Sam => {
@@ -327,6 +374,7 @@ impl Reader {
                     sam_ref_index,
                     library_check: LibraryCheck::Any,
                     seen_paired: false,
+                    io_threads: 0,
                 })
             }
         }
@@ -449,6 +497,11 @@ impl Reader {
         &self.unknown_refs
     }
 
+    /// Additional workers reserved for BGZF reading/decompression.
+    pub(crate) fn io_threads(&self) -> usize {
+        self.io_threads
+    }
+
     /// Input format of this reader.
     pub fn kind(&self) -> ReaderKind {
         self.kind
@@ -459,7 +512,7 @@ impl Reader {
 struct Prefixed {
     prefix: Vec<u8>,
     pos: usize,
-    inner: Box<dyn BufRead>,
+    inner: Box<dyn BufRead + Send>,
 }
 
 impl Read for Prefixed {
@@ -1234,6 +1287,32 @@ mod tests {
             records.push(record);
         }
         Ok(records)
+    }
+
+    #[test]
+    fn parallel_bgzf_matches_serial_decoder() {
+        let bytes = bam_bytes();
+        let mut parallel = Reader::from_stream_with_workers(
+            ReaderKind::Bam,
+            Box::new(Cursor::new(bytes.clone())),
+            2,
+        )
+        .expect("parallel reader");
+        let mut serial = Reader::from_stream(ReaderKind::Bam, Box::new(Cursor::new(bytes)))
+            .expect("serial reader");
+        assert_eq!(parallel.io_threads(), 3);
+        assert_eq!(serial.io_threads(), 0);
+        assert_eq!(parallel.header, serial.header);
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        loop {
+            let actual = parallel.next_record(&mut left).expect("parallel input");
+            let expected = serial.next_record(&mut right).expect("serial input");
+            assert_eq!(actual, expected);
+            if actual.is_none() {
+                break;
+            }
+        }
     }
 
     #[test]
