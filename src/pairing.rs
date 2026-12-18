@@ -390,6 +390,88 @@ impl Drop for TempSpill {
     }
 }
 
+/// Split an oversized partition by additional hash bits. Equal QNAMEs
+/// always take the same route, including after repartitioning.
+fn split_partition(
+    path: &Path,
+    shift: u32,
+    max_buffer: usize,
+    spill: &mut TempSpill,
+    leaves: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut input = std::io::BufReader::new(File::open(path)?);
+    let mut writers: Vec<Option<(PathBuf, BufWriter<File>, u64)>> =
+        (0..PARTITIONS).map(|_| None).collect();
+    let mut payload = Vec::new();
+    let mut first_name: Option<String> = None;
+    let mut distinct_name = false;
+    loop {
+        let mut len_buf = [0u8; 4];
+        let n = input.read(&mut len_buf)?;
+        if n == 0 {
+            break;
+        }
+        input.read_exact(&mut len_buf[n..])?;
+        let len = u32::from_le_bytes(len_buf);
+        if len > MAX_RECORD_BYTES || len as usize + 4 > max_buffer {
+            return Err(Error::Config(format!(
+                "a record exceeds --memory-limit ({max_buffer} bytes); increase the limit or choose --tmp-dir for spill files"
+            )));
+        }
+        payload.resize(len as usize, 0);
+        input.read_exact(&mut payload)?;
+        let mut cursor = DecodeCursor {
+            data: &payload,
+            off: 0,
+        };
+        let name = cursor.string("qname")?;
+        if let Some(first) = &first_name {
+            distinct_name |= *first != name;
+        } else {
+            first_name = Some(name.clone());
+        }
+        let part = ((fnv1a(name.as_bytes()) >> shift) as usize) % PARTITIONS;
+        let slot = &mut writers[part];
+        if slot.is_none() {
+            let child = path.with_file_name(format!(
+                "{}.part{shift}-{part}",
+                path.file_name()
+                    .expect("partition filename")
+                    .to_string_lossy()
+            ));
+            let file = File::create_new(&child)?;
+            spill.paths.push((part, child.clone()));
+            *slot = Some((child, BufWriter::new(file), 0));
+        }
+        let (_, writer, bytes) = slot.as_mut().expect("writer created");
+        writer.write_all(&len_buf)?;
+        writer.write_all(&payload)?;
+        *bytes += u64::from(len) + 4;
+    }
+    if !distinct_name {
+        return Err(Error::Config(format!(
+            "QNAME `{}` exceeds --memory-limit ({max_buffer} bytes); increase the limit (spill location: --tmp-dir)",
+            first_name.unwrap_or_default()
+        )));
+    }
+    for (child, mut writer, bytes) in writers.into_iter().flatten() {
+        writer.flush()?;
+        drop(writer);
+        if bytes > max_buffer as u64 {
+            if shift >= 60 {
+                return Err(Error::Config(format!(
+                    "hash partition collision exceeded --memory-limit ({max_buffer} bytes); increase the limit"
+                )));
+            }
+            split_partition(&child, shift + 6, max_buffer, spill, leaves)?;
+            fs::remove_file(child)?;
+        } else {
+            leaves.push(child);
+        }
+    }
+    Ok(())
+}
+
 /// Fragment source over one alignment reader.
 ///
 /// For [`InputOrder::Name`] records stream through with one fragment
@@ -578,7 +660,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
 
 /// Builds a fragment source. For `Pos`/`Unsorted` this runs the full
 /// partition pass over the reader immediately; an over-limit partition is
-/// an error, never a silent truncation.
+/// recursively subdivided, with an indivisible oversized group rejected.
 /// For `Name`, `max_buffer` caps the accounted bytes for tracking group
 /// names; hash table slack and allocator overhead are outside that budget.
 pub fn fragment_source(
@@ -703,7 +785,10 @@ impl FragmentSource {
     /// the groups in sorted-QNAME order (deterministic for a given record
     /// multiset, independent of input order).
     fn load_partition(&mut self, path: &Path) -> Result<()> {
-        let mut file = std::io::BufReader::new(File::open(path)?);
+        self.load_partition_data(std::io::BufReader::new(File::open(path)?))
+    }
+
+    fn load_partition_data(&mut self, mut file: impl Read) -> Result<()> {
         let mut map: HashMap<String, Vec<AlignmentRecord>> = HashMap::new();
         let mut len_buf = [0u8; 4];
         let mut payload: Vec<u8> = Vec::new();
@@ -753,47 +838,80 @@ impl FragmentSource {
             paths: Vec::new(),
             created_dir: None,
         };
-        let dir = match tmp_dir {
-            Some(dir) => {
-                fs::create_dir_all(&dir)?;
-                dir
-            }
-            None => {
-                let dir = std::env::temp_dir().join(format!("kira-pairing-{pid}-{tag}"));
-                fs::create_dir(&dir)?;
-                spill.created_dir = Some(dir.clone());
-                dir
-            }
-        };
-
         let mut writers: Vec<Option<BufWriter<File>>> = (0..PARTITIONS).map(|_| None).collect();
         let mut partition_bytes = vec![0u64; PARTITIONS];
         let mut frame = Vec::new();
+        // Keep the first bounded batch in memory. Spill files and a
+        // directory are only created if a subsequent frame exceeds it.
+        let mut pending = Vec::new();
+        let mut pending_partitions = Vec::new();
+        let mut spill_dir = None;
+        let mut write_frame =
+            |dir: &Path, partition: usize, frame: &[u8], spill: &mut TempSpill| -> Result<()> {
+                let writer_slot = &mut writers[partition];
+                if writer_slot.is_none() {
+                    let path = dir.join(format!("kira-part-{pid}-{tag}-{partition}.bin"));
+                    let file = File::create_new(&path)?;
+                    spill.paths.push((partition, path));
+                    writer_slot.replace(BufWriter::new(file));
+                }
+                let writer = writer_slot.as_mut().expect("partition writer just created");
+                writer.write_all(frame)?;
+                partition_bytes[partition] += frame.len() as u64;
+                Ok(())
+            };
 
         while let Some(record) = self.reader.next_record(&mut self.scratch)? {
             self.records_in += 1;
             let partition = (fnv1a(record.qname.as_bytes()) as usize) % PARTITIONS;
             frame.clear();
             encode_record(&record, &mut frame)?;
-            let frame_len = frame.len() as u64;
-            if partition_bytes[partition] + frame_len > self.max_buffer as u64 {
-                return Err(Error::Config(format!(
-                    "partition {partition} for QNAME `{}` would exceed max_buffer ({} bytes) \
-                     while collating pos/unsorted input; increase --memory-limit or point \
-                     --tmp-dir at a filesystem with more space",
-                    record.qname, self.max_buffer
-                )));
+            if spill_dir.is_none() && pending.len().saturating_add(frame.len()) <= self.max_buffer {
+                pending.extend_from_slice(&frame);
+                pending_partitions.push(partition);
+                continue;
             }
-            let writer_slot = &mut writers[partition];
-            if writer_slot.is_none() {
-                let path = dir.join(format!("kira-part-{pid}-{tag}-{partition}.bin"));
-                let file = File::create_new(&path)?;
-                spill.paths.push((partition, path));
-                writer_slot.replace(BufWriter::new(file));
+            if spill_dir.is_none() {
+                let dir = match &tmp_dir {
+                    Some(dir) => {
+                        fs::create_dir_all(dir)?;
+                        dir.clone()
+                    }
+                    None => {
+                        let dir = std::env::temp_dir().join(format!("kira-pairing-{pid}-{tag}"));
+                        fs::create_dir(&dir)?;
+                        spill.created_dir = Some(dir.clone());
+                        dir
+                    }
+                };
+                let mut offset = 0;
+                for part in pending_partitions.drain(..) {
+                    let len = u32::from_le_bytes(
+                        pending[offset..offset + 4]
+                            .try_into()
+                            .expect("frame header"),
+                    ) as usize
+                        + 4;
+                    write_frame(&dir, part, &pending[offset..offset + len], &mut spill)?;
+                    offset += len;
+                }
+                pending = Vec::new();
+                spill_dir = Some(dir);
             }
-            let writer = writer_slot.as_mut().expect("partition writer just created");
-            writer.write_all(&frame)?;
-            partition_bytes[partition] += frame_len;
+            write_frame(
+                spill_dir.as_deref().expect("spill directory"),
+                partition,
+                &frame,
+                &mut spill,
+            )?;
+        }
+        if spill_dir.is_none() {
+            let buffered_bytes = pending.len();
+            self.load_partition_data(pending.as_slice())?;
+            self.notes.push(format!(
+                "grouped QNAMEs in memory ({buffered_bytes} encoded bytes)"
+            ));
+            return Ok(());
         }
         for writer in writers.iter_mut().flatten() {
             writer.flush()?;
@@ -806,6 +924,17 @@ impl FragmentSource {
         spill
             .paths
             .sort_unstable_by_key(|(partition, _)| *partition);
+        let initial_paths = spill.paths.clone();
+        let mut leaves = Vec::new();
+        for (partition, path) in initial_paths {
+            if partition_bytes[partition] > self.max_buffer as u64 {
+                split_partition(&path, 6, self.max_buffer, &mut spill, &mut leaves)?;
+                fs::remove_file(&path)?;
+            } else {
+                leaves.push(path);
+            }
+        }
+        spill.paths = leaves.into_iter().enumerate().collect();
         let used = spill.paths.len();
         self.spill = Some(spill);
         self.notes.push(format!(
@@ -858,7 +987,7 @@ mod tests {
         tlen: i32,
     ) -> String {
         format!(
-            "{qname}\t{flag}\t{chr}\t{pos}\t30\t{cigar}\t{mate_chr}\t{mate_pos}\t{tlen}\tACGT\tIIII\n"
+            "{qname}\t{flag}\t{chr}\t{pos}\t30\t{cigar}\t{mate_chr}\t{mate_pos}\t{tlen}\t*\t*\n"
         )
     }
 
@@ -1108,7 +1237,7 @@ mod tests {
                 -500,
             ));
         }
-        let mut source = fragment_source(reader(&lines), InputOrder::Pos, 4096, Some(dir.clone()))
+        let mut source = fragment_source(reader(&lines), InputOrder::Pos, 512, Some(dir.clone()))
             .expect("source");
         assert!(
             source
@@ -1129,6 +1258,47 @@ mod tests {
             leftover.is_empty(),
             "temp partition files must be removed on drop: {leftover:?}"
         );
+    }
+
+    #[test]
+    fn small_input_has_no_spill_directory() {
+        let dir = std::env::temp_dir().join(format!("kira-small-no-spill-{}", std::process::id()));
+        let lines = vec![line("r1", 0, "chr1", 101, "4M", "*", 0, 0)];
+        let mut source = fragment_source(
+            reader(&lines),
+            InputOrder::Unsorted,
+            4096,
+            Some(dir.clone()),
+        )
+        .expect("source");
+        assert!(
+            !dir.exists(),
+            "small inputs must not create spill directories"
+        );
+        assert_eq!(drain(&mut source).len(), 1);
+        assert!(source.notes().iter().any(|note| note.contains("in memory")));
+    }
+
+    #[test]
+    fn oversized_partition_is_split_without_losing_groups() {
+        let names: Vec<String> = (0..2000)
+            .map(|i| format!("split{i}"))
+            .filter(|name| fnv1a(name.as_bytes()).is_multiple_of(PARTITIONS as u64))
+            .collect();
+        let lines: Vec<_> = names
+            .iter()
+            .flat_map(|name| {
+                [
+                    line(name, 0x41, "chr1", 101, "4M", "=", 201, 110),
+                    line(name, 0x81, "chr1", 201, "4M", "=", 101, -110),
+                ]
+            })
+            .collect();
+        let mut source = fragment_source(reader(&lines), InputOrder::Pos, 512, None)
+            .expect("partition can be subdivided");
+        let groups = drain(&mut source);
+        assert_eq!(groups.len(), names.len());
+        assert!(groups.iter().all(|group| group.records.len() == 2));
     }
 
     #[test]
@@ -1201,12 +1371,13 @@ mod tests {
             std::env::temp_dir().join(format!("kira-pairing-test-{}-corrupt", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
-        let lines = [
+        let mut lines = vec![
             line("r1", 0x1 | 0x40, "chr1", 101, "4M", "=", 201, 100),
             line("r1", 0x1 | 0x80, "chr1", 201, "4M", "=", 101, -100),
         ];
+        lines.extend((0..16).map(|i| line(&format!("other{i}"), 0, "chr1", 1, "4M", "*", 0, 0)));
         let mut source =
-            fragment_source(reader(&lines), InputOrder::Pos, 1 << 20, Some(dir)).expect("source");
+            fragment_source(reader(&lines), InputOrder::Pos, 512, Some(dir)).expect("source");
         // Corrupt every partition file on disk before draining.
         let spill_dir =
             std::env::temp_dir().join(format!("kira-pairing-test-{}-corrupt", std::process::id()));
