@@ -4,7 +4,7 @@
 //! All writers are deterministic: rows follow sorted identifiers, samples
 //! follow the caller's input order, and nothing is written to stdout.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -477,57 +477,150 @@ pub fn write_pipeline_step_json(
     Ok(())
 }
 
-/// Writes a MatrixMarket coordinate file: features as rows, barcodes as
-/// columns, 1-based indices, nonzero entries only, deterministic
-/// row-major order. The declared field type matches the emitted values:
-/// `real` when fractional weights are printed, `integer` otherwise.
-///
-// shortcut: a single Counter fills column 1 only; per-barcode sc matrices
-// need per-barcode counters, upgrade when the sc pipeline lands.
+/// Writes a MatrixMarket coordinate file for a single column.
 pub fn write_mtx(
     w: &mut dyn Write,
     feature_ids: &[String],
-    barcodes: &[String],
+    columns: &[String],
     counter: &Counter,
     fractional: bool,
 ) -> Result<()> {
-    let mut entries: Vec<(usize, usize, String)> = Vec::new();
-    for (row, _) in feature_ids.iter().enumerate() {
-        for col in 0..barcodes.len() {
-            if col > 0 {
-                continue;
-            }
-            let cell = count_cell(counter, row, fractional);
-            if cell != "0" {
-                entries.push((row + 1, col + 1, cell));
-            }
-        }
-    }
+    write_mtx_multi(w, feature_ids, columns, &[counter], fractional)
+}
+
+/// Writes a feature-by-column sparse coordinate matrix. Caller supplies
+/// exactly one counter per column in label order. Integer output must not
+/// discard any fractional contributions.
+pub fn write_mtx_multi(
+    w: &mut dyn Write,
+    feature_ids: &[String],
+    columns: &[String],
+    counters: &[&Counter],
+    fractional: bool,
+) -> Result<()> {
+    validate_matrix_axes(feature_ids, columns, counters, fractional)?;
+    let nonzero = |counter: &Counter, row: usize| {
+        counter.integer[row] != 0 || counter.fractional.get(row).copied().unwrap_or(0) != 0
+    };
+    let nnz: usize = counters
+        .iter()
+        .map(|counter| {
+            (0..feature_ids.len())
+                .filter(|&row| nonzero(counter, row))
+                .count()
+        })
+        .sum();
     let field = if fractional { "real" } else { "integer" };
     writeln!(w, "%%MatrixMarket matrix coordinate {field} general")?;
-    writeln!(
-        w,
-        "{} {} {}",
-        feature_ids.len(),
-        barcodes.len(),
-        entries.len()
-    )?;
-    for (row, col, value) in entries {
-        writeln!(w, "{row} {col} {value}")?;
+    writeln!(w, "{} {} {nnz}", feature_ids.len(), columns.len())?;
+    for row in 0..feature_ids.len() {
+        for (column, counter) in counters.iter().enumerate() {
+            if nonzero(counter, row) {
+                writeln!(
+                    w,
+                    "{} {} {}",
+                    row + 1,
+                    column + 1,
+                    count_cell(counter, row, fractional)
+                )?;
+            }
+        }
     }
     Ok(())
 }
 
-/// Column label used when a MatrixMarket file is written through
-/// [`write_by_path`] (single counter, single sample column).
+fn validate_matrix_axes(
+    feature_ids: &[String],
+    columns: &[String],
+    counters: &[&Counter],
+    fractional: bool,
+) -> Result<()> {
+    for (axis, labels) in [("feature", feature_ids), ("column", columns)] {
+        let mut seen = BTreeSet::new();
+        if labels.iter().any(|label| {
+            label.is_empty() || label.contains(['\t', '\n', '\r']) || !seen.insert(label)
+        }) {
+            return Err(Error::Config(format!(
+                "invalid or duplicate matrix {axis} label"
+            )));
+        }
+    }
+    if counters.is_empty() || counters.len() != columns.len() {
+        return Err(Error::Config(
+            "matrix requires one counter per column".into(),
+        ));
+    }
+    let rows = feature_ids.len();
+    for counter in counters {
+        if counter.n_features != rows
+            || counter.integer.len() != rows
+            || (!counter.fractional.is_empty() && counter.fractional.len() != rows)
+        {
+            return Err(Error::Config(
+                "matrix counter length differs from feature axis".into(),
+            ));
+        }
+        if counter
+            .fractional
+            .iter()
+            .any(|&x| x < 0 || (!fractional && x != 0))
+        {
+            return Err(Error::Config(
+                "matrix values are incompatible with the requested field type".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Column label used by the single-counter convenience writer.
 const SAMPLE_COLUMN: &str = "count";
 
-/// Writes a 10x-style MEX directory: `matrix.mtx(.gz)`,
-/// `features.tsv(.gz)` with `id\tname\tGene Expression` (the name column
-/// repeats the id; no separate names are tracked) and `barcodes.tsv(.gz)`.
-/// Orientation: features are ROWS, barcodes are COLUMNS, matrix indices
-/// are 1-based. This is FORMAT layout only and makes NO Cell Ranger
-/// equivalence claim.
+/// Writes a feature-by-sample bundle with the exact matrix axes and value
+/// units. The bundle is compressed and published as a complete directory.
+pub fn write_bulk_bundle(
+    dir: &Path,
+    feature_ids: &[String],
+    samples: &[String],
+    counters: &[&Counter],
+    fractional: bool,
+) -> Result<()> {
+    validate_matrix_axes(feature_ids, samples, counters, fractional)?;
+    publish_matrix_bundle(dir, |stage| {
+        write_compressed(&stage.join("matrix.mtx.gz"), true, |w| {
+            write_mtx_multi(w, feature_ids, samples, counters, fractional)
+        })?;
+        write_compressed(&stage.join("features.tsv.gz"), true, |w| {
+            for id in feature_ids {
+                writeln!(w, "{id}")?;
+            }
+            Ok(())
+        })?;
+        write_compressed(&stage.join("samples.tsv.gz"), true, |w| {
+            for sample in samples {
+                writeln!(w, "{sample}")?;
+            }
+            Ok(())
+        })?;
+        let metadata = serde_json::json!({
+            "schema_version": 1,
+            "tool_version": crate::VERSION,
+            "rows": "features",
+            "columns": "samples",
+            "shape": [feature_ids.len(), samples.len()],
+            "matrix_field": if fractional { "real" } else { "integer" },
+            "value_units": if fractional { "weighted_assignments" } else { "integer_assignments" }
+        });
+        fs::write(
+            stage.join("metadata.json"),
+            serde_json::to_vec_pretty(&metadata)
+                .map_err(|error| Error::Format(error.to_string()))?,
+        )?;
+        Ok(())
+    })
+}
+
+/// Writes a 10x-style integer MEX dataset for one column.
 pub fn write_mex_dir(
     dir: &Path,
     feature_ids: &[String],
@@ -535,42 +628,99 @@ pub fn write_mex_dir(
     counter: &Counter,
     compress: bool,
 ) -> Result<()> {
-    fs::create_dir_all(dir)?;
+    write_mex_dir_multi(dir, feature_ids, barcodes, &[counter], compress)
+}
+
+/// Writes a 10x-style MEX layout from already computed per-barcode integer
+/// counters. This export does not perform barcode correction or UMI counting.
+pub fn write_mex_dir_multi(
+    dir: &Path,
+    feature_ids: &[String],
+    barcodes: &[String],
+    counters: &[&Counter],
+    compress: bool,
+) -> Result<()> {
+    validate_matrix_axes(feature_ids, barcodes, counters, false)?;
     let suffix = if compress { ".gz" } else { "" };
-    let mut matrix = Vec::new();
-    write_mtx(&mut matrix, feature_ids, barcodes, counter, false)?;
-    write_maybe_gz(&dir.join(format!("matrix.mtx{suffix}")), &matrix, compress)?;
-    let mut features = Vec::new();
-    for id in feature_ids {
-        writeln!(features, "{id}\t{id}\tGene Expression")?;
+    publish_matrix_bundle(dir, |stage| {
+        write_compressed(&stage.join(format!("matrix.mtx{suffix}")), compress, |w| {
+            write_mtx_multi(w, feature_ids, barcodes, counters, false)
+        })?;
+        write_compressed(
+            &stage.join(format!("features.tsv{suffix}")),
+            compress,
+            |w| {
+                for id in feature_ids {
+                    writeln!(w, "{id}\t{id}\tGene Expression")?;
+                }
+                Ok(())
+            },
+        )?;
+        write_compressed(
+            &stage.join(format!("barcodes.tsv{suffix}")),
+            compress,
+            |w| {
+                for barcode in barcodes {
+                    writeln!(w, "{barcode}")?;
+                }
+                Ok(())
+            },
+        )
+    })
+}
+
+fn write_compressed(
+    path: &Path,
+    compress: bool,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let mut file = BufWriter::new(fs::File::create(path)?);
+    if compress {
+        let mut encoder = GzEncoder::new(&mut file, Compression::default());
+        write(&mut encoder)?;
+        encoder.finish()?;
+    } else {
+        write(&mut file)?;
     }
-    write_maybe_gz(
-        &dir.join(format!("features.tsv{suffix}")),
-        &features,
-        compress,
-    )?;
-    let mut barcode_lines = Vec::new();
-    for barcode in barcodes {
-        writeln!(barcode_lines, "{barcode}")?;
-    }
-    write_maybe_gz(
-        &dir.join(format!("barcodes.tsv{suffix}")),
-        &barcode_lines,
-        compress,
-    )?;
+    file.flush()?;
     Ok(())
 }
 
-/// Writes bytes to `path`, gzip-compressing when requested.
-fn write_maybe_gz(path: &Path, bytes: &[u8], compress: bool) -> Result<()> {
-    if compress {
-        let mut encoder = GzEncoder::new(fs::File::create(path)?, Compression::default());
-        encoder.write_all(bytes)?;
-        encoder.finish()?;
-    } else {
-        fs::write(path, bytes)?;
+fn publish_matrix_bundle(dir: &Path, produce: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+    if dir.exists() {
+        return Err(Error::Config(format!(
+            "matrix bundle destination `{}` already exists",
+            dir.display()
+        )));
     }
-    Ok(())
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stage = loop {
+        let id = NEXT_RUN_STAGE.fetch_add(1, Ordering::Relaxed);
+        let stage = parent.join(format!(".kira-matrix-{}-{id}", std::process::id()));
+        match fs::create_dir(&stage) {
+            Ok(()) => break stage,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let result = produce(&stage).and_then(|()| {
+        if dir.exists() {
+            return Err(Error::Config(format!(
+                "matrix bundle destination `{}` already exists",
+                dir.display()
+            )));
+        }
+        fs::rename(&stage, dir)?;
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result
 }
 
 /// Local dispatch target for [`write_by_path`].
@@ -1084,22 +1234,26 @@ mod tests {
     #[test]
     fn mtx_dims_one_based_and_nonzero_only() {
         let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
-        let barcodes = vec!["x".to_string(), "y".to_string()];
-        let counter = counter();
+        let columns = vec!["z".to_string(), "x".to_string()];
+        let first = counter();
+        let mut second = Counter::new(3);
+        second.integer[2] = 7;
         assert_eq!(
-            out(|w| write_mtx(w, &ids, &barcodes, &counter, true)),
+            out(|w| write_mtx_multi(w, &ids, &columns, &[&first, &second], true)),
             concat!(
                 "%%MatrixMarket matrix coordinate real general\n",
-                "3 2 2\n",
+                "3 2 3\n",
                 "1 1 2\n",
-                "2 1 0.5\n"
+                "2 1 0.5\n",
+                "3 2 7\n"
             )
         );
-        // Integral output keeps the `integer` field type.
-        assert!(
-            out(|w| write_mtx(w, &ids, &barcodes, &counter, false))
-                .starts_with("%%MatrixMarket matrix coordinate integer general\n")
-        );
+        let mut buffer = Vec::new();
+        assert!(write_mtx_multi(&mut buffer, &ids, &columns, &[&first, &second], false).is_err());
+        assert!(buffer.is_empty());
+        assert!(write_mtx(&mut buffer, &ids, &columns, &first, true).is_err());
+        let duplicate = vec!["a".into(), "a".into(), "c".into()];
+        assert!(write_mtx(&mut buffer, &duplicate, &columns[..1], &first, true).is_err());
     }
 
     #[test]

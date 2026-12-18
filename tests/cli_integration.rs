@@ -2074,7 +2074,8 @@ fn mtx_field_type_matches_value_type() {
         matrix.starts_with("%%MatrixMarket matrix coordinate integer general\n"),
         "{matrix}"
     );
-    assert!(matrix.contains("2 1 0\n"), "{matrix}");
+    assert_eq!(matrix.lines().nth(1), Some("2 1 0"));
+    assert_eq!(matrix.lines().count(), 2);
 
     // Sibling table outputs keep the fractional values they always had.
     let mut args = base.clone();
@@ -3134,4 +3135,81 @@ fn gff3_invalid_or_unresolved_hierarchy_rejected() {
         assert_ne!(code, 0, "{annotation}");
         assert!(stderr.contains(expected), "{stderr}");
     }
+}
+
+#[test]
+fn multi_sample_mtx_and_bundle_preserve_axes() {
+    let tmp = TempDir::new("mtx-bulk");
+    let annotation = tmp.path().join("genes.gtf");
+    fs::write(
+        &annotation,
+        concat!(
+            "chr1\ts\texon\t1\t100\t.\t+\t.\tgene_id \"A\";\n",
+            "chr1\ts\texon\t101\t200\t.\t+\t.\tgene_id \"B\";\n",
+            "chr1\ts\texon\t201\t300\t.\t+\t.\tgene_id \"C\";\n",
+        ),
+    )
+    .unwrap();
+    let z = tmp.path().join("z.sam");
+    let a = tmp.path().join("a.sam");
+    fs::write(
+        &z,
+        concat!(
+            "@SQ\tSN:chr1\tLN:1000\n",
+            "r1\t0\tchr1\t1\t60\t10M\t*\t0\t0\tAAAAAAAAAA\t*\tNH:i:1\n",
+            "r2\t0\tchr1\t5\t60\t10M\t*\t0\t0\tAAAAAAAAAA\t*\tNH:i:1\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &a,
+        concat!(
+            "@SQ\tSN:chr1\tLN:1000\n",
+            "r1\t0\tchr1\t201\t60\t10M\t*\t0\t0\tAAAAAAAAAA\t*\tNH:i:1\n",
+        ),
+    )
+    .unwrap();
+    let z = path_text(&z);
+    let a = path_text(&a);
+    let annotation = path_text(&annotation);
+    let args = [
+        "count",
+        "--bam",
+        &z,
+        "--bam",
+        &a,
+        "--annotation",
+        &annotation,
+    ];
+    let (code, stdout, stderr) = run_cli(&[args.as_slice(), &["--out-format", "mtx"]].concat());
+    assert_success(code, &stderr, "multi-column matrix");
+    let expected = "%%MatrixMarket matrix coordinate integer general\n3 2 2\n1 1 2\n3 2 1\n";
+    assert_eq!(stdout, expected);
+    let bundle = tmp.path().join("bundle");
+    let bundle_name = path_text(&bundle);
+    let bundle_args = [
+        args.as_slice(),
+        &["--out-format", "mtx-bundle", "--output", &bundle_name],
+    ]
+    .concat();
+    let (code, _, stderr) = run_cli(&bundle_args);
+    assert_success(code, &stderr, "bulk bundle");
+    let decode = |name: &str| {
+        use std::io::Read as _;
+        let mut text = String::new();
+        flate2::read::GzDecoder::new(fs::File::open(bundle.join(name)).unwrap())
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    };
+    assert_eq!(decode("matrix.mtx.gz"), expected);
+    assert_eq!(decode("features.tsv.gz"), "A\nB\nC\n");
+    assert_eq!(decode("samples.tsv.gz"), format!("{z}\n{a}\n"));
+    let meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(bundle.join("metadata.json")).unwrap()).unwrap();
+    assert_eq!(meta["shape"], serde_json::json!([3, 2]));
+    assert_eq!(meta["columns"], "samples");
+    let (code, _, _) = run_cli(&bundle_args);
+    assert_ne!(code, 0, "existing outputs must be preserved");
+    assert_eq!(decode("matrix.mtx.gz"), expected);
 }

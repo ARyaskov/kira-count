@@ -23,8 +23,8 @@ use crate::interval::{Interval, OverlapMode};
 use crate::kci::{self, BuildParams};
 use crate::output::{
     RUN_OUTPUTS, SummaryMeta, TableFormat, atomic_write, build_featurecounts_rows, publish_run,
-    write_featurecounts, write_featurecounts_summary, write_htseq, write_htseq_multi, write_mtx,
-    write_native, write_native_multi,
+    write_bulk_bundle, write_featurecounts, write_featurecounts_summary, write_htseq,
+    write_htseq_multi, write_mtx_multi, write_native, write_native_multi,
 };
 use crate::pairing::InputOrder;
 use crate::pipeline::{annotation_format_name, count_reader, parse_annotation_format};
@@ -388,6 +388,8 @@ enum OutFormatArg {
     Tsv,
     Csv,
     Mtx,
+    /// Compressed matrix with feature/sample axes and metadata in a directory.
+    MtxBundle,
     #[value(name = "tsv.gz")]
     TsvGz,
     #[value(name = "mtx.gz")]
@@ -545,11 +547,23 @@ fn cmd_count(
     out_format: OutFormatArg,
     globals: &Globals,
 ) -> Result<()> {
+    if out_format == OutFormatArg::MtxBundle && output.is_none() {
+        return Err(Error::Config("mtx-bundle requires --output DIR".into()));
+    }
     let params = count_params(args, None, globals)?;
     let run = crate::pipeline::run_compact(&params)?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let fractional = output_fractional(&params.filters, params.nonunique);
+    if out_format == OutFormatArg::MtxBundle {
+        return write_bulk_bundle(
+            output.expect("bundle destination checked above"),
+            &run.feature_ids,
+            &samples,
+            &counters,
+            fractional,
+        );
+    }
     match output {
         Some(path) => atomic_write(path, |buffer| {
             emit_native(
@@ -1214,14 +1228,9 @@ fn emit_native(
     let body = |w: &mut dyn Write| -> Result<()> {
         match format {
             OutFormatArg::Mtx | OutFormatArg::MtxGz => {
-                if sample_names.len() > 1 {
-                    return Err(Error::Unsupported(
-                        "mtx output is not supported for multiple inputs; use tsv or csv"
-                            .to_string(),
-                    ));
-                }
-                write_mtx(w, feature_ids, sample_names, counters[0], fractional)
+                write_mtx_multi(w, feature_ids, sample_names, counters, fractional)
             }
+            OutFormatArg::MtxBundle => Err(Error::Config("mtx-bundle requires a directory".into())),
             OutFormatArg::Tsv | OutFormatArg::TsvGz => {
                 if sample_names.len() == 1 {
                     write_native(w, feature_ids, counters[0], TableFormat::Tsv, fractional)
