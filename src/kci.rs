@@ -620,6 +620,20 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
                     chr, count
                 ));
             }
+            let begin = (b as u64)
+                .checked_mul(u64::from(content.bin_size))
+                .ok_or_else(|| "bin start coordinate overflow".to_string())?;
+            let starts = &index.entries.starts[first..end];
+            // Check the exact lower-bound invariant before the query path
+            // relies on this offset. A monotone table alone is insufficient.
+            let local = entry as usize;
+            if (local > 0 && starts[local - 1] >= begin)
+                || (local < starts.len() && starts[local] < begin)
+            {
+                return Err(format!(
+                    "chromosome {chr}: incorrect first-entry offset in bin {b}"
+                ));
+            }
             if entry < previous_bin {
                 return Err(format!(
                     "chromosome {}: bin offsets are not nondecreasing at bin {b}",
@@ -1143,12 +1157,14 @@ pub fn inspect(bytes: &[u8]) -> Result<String> {
 impl KciIndex {
     /// Creates a queryable index from the validated normalized contents.
     pub fn to_feature_index(&self) -> Result<FeatureIndex> {
-        Ok(FeatureIndex::from_normalized(self.content.index.clone()))
+        Ok(FeatureIndex::from_normalized(self.content.index.clone())
+            .with_bins(self.content.bin_size, self.content.bins.clone()))
     }
 
     /// Transfers the validated arrays and dictionaries to the query index.
     pub(crate) fn into_feature_index(self) -> FeatureIndex {
         FeatureIndex::from_normalized(self.content.index)
+            .with_bins(self.content.bin_size, self.content.bins)
     }
 
     /// One-line header summary (version, sections, fingerprints, counts).
@@ -1275,6 +1291,35 @@ mod tests {
     fn expect_corrupt(bytes: Vec<u8>) {
         let error = load(&bytes).expect_err("corrupt input must be rejected");
         assert!(matches!(error, Error::Corrupt(_)), "{error:?}");
+    }
+
+    #[test]
+    fn binned_queries_match_direct_queries_at_bin_boundaries() {
+        let records = vec![
+            record("A", "chr1", vec![iv(1, 250)], Strand::Unknown),
+            record(
+                "B",
+                "chr1",
+                vec![iv(99, 110), iv(400, 500)],
+                Strand::Unknown,
+            ),
+            record("C", "chr1", vec![iv(600, 700)], Strand::Unknown),
+        ];
+        let params = BuildParams {
+            bin_size: 100,
+            ..BuildParams::default()
+        };
+        let direct = FeatureIndex::build(&records).expect("index");
+        let kci = load(&build(&records, &params).expect("serialize")).expect("load");
+        let binned = kci.to_feature_index().expect("index");
+        for start in [0, 98, 99, 100, 249, 250, 399, 400, 600, 699, 700, 900] {
+            for width in [1, 10, 200, 1000] {
+                assert_eq!(
+                    binned.query(0, &iv(start, start + width)),
+                    direct.query(0, &iv(start, start + width))
+                );
+            }
+        }
     }
 
     #[test]

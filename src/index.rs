@@ -52,6 +52,7 @@ pub struct FeatureIndex {
     pub feature_strands: Vec<Strand>,
     /// Per-chromosome block entries, private query state.
     entries: IndexEntries,
+    bins: Option<(u32, Vec<Vec<u64>>)>,
 }
 
 impl IndexData {
@@ -158,7 +159,14 @@ impl FeatureIndex {
             feature_lengths,
             feature_strands,
             entries,
+            bins: None,
         }
+    }
+
+    /// Installs semantically validated, version-1 KCI bin boundaries.
+    pub(crate) fn with_bins(mut self, size: u32, bins: Vec<Vec<u64>>) -> Self {
+        self.bins = Some((size, bins));
+        self
     }
 
     /// Features whose blocks on chromosome `chr_id` overlap `span`, sorted
@@ -182,7 +190,22 @@ impl FeatureIndex {
         // dropped from the tail; the nondecreasing prefix-maximum end drops
         // everything before the first entry chain that can still reach into
         // the span.
-        let high = first + entries.starts[first..first + count].partition_point(|&s| s < span.end);
+        let starts = &entries.starts[first..first + count];
+        let (left, right) = self
+            .bins
+            .as_ref()
+            .and_then(|(size, by_chr)| {
+                let bins = by_chr.get(chr_id as usize)?;
+                let last = bins.len().checked_sub(1)?;
+                let bin = usize::try_from(span.end / u64::from(*size)).unwrap_or(usize::MAX);
+                let left = bins[bin.min(last)] as usize;
+                let right = bins
+                    .get(bin.saturating_add(1))
+                    .map_or(count, |offset| *offset as usize);
+                Some((left, right))
+            })
+            .unwrap_or((0, count));
+        let high = first + left + starts[left..right].partition_point(|&s| s < span.end);
         let low =
             first + entries.prefix_max_end[chr_id as usize].partition_point(|&m| m <= span.start);
         if low < high {
