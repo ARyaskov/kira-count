@@ -8,7 +8,7 @@
 //! skipped by offset arithmetic and never materialized. Records spanning
 //! BGZF block boundaries are handled by the BGZF reader.
 //!
-//! Backend: `noodles-bgzf` 0.53.0 decompression plus `noodles-bam` 0.99.0
+//! Backend: `noodles-bgzf` 0.55.0 decompression plus `noodles-bam` 0.101.0
 //! magic verification and SAM-header parsing, with manual little-endian
 //! record-field decoding. Deviation note: the noodles record buffers
 //! materialize SEQ/QUAL for every record, which this crate deliberately

@@ -83,6 +83,7 @@ pub fn filter_overlaps(intervals: &[Interval], q: Interval, out: &mut Vec<u32>) 
 /// Whether every coordinate involved fits the SIGNED 64-bit compares the
 /// AVX2 path performs. Coordinates at or above `i64::MAX` would wrap to
 /// negative when reinterpreted as `i64` and compare incorrectly.
+#[cfg(target_arch = "x86_64")]
 fn signed_comparable(intervals: &[Interval], q: &Interval) -> bool {
     let fits = |value: u64| value < i64::MAX as u64;
     fits(q.start)
@@ -171,8 +172,9 @@ unsafe fn filter_overlaps_neon(intervals: &[Interval], q: Interval, out: &mut Ve
             let end_lanes = vld1q_u64(ends.as_ptr());
             // start < q.end AND end > q.start (unsigned compares).
             let mask = vandq_u64(vcltq_u64(start_lanes, q_end), vcgtq_u64(end_lanes, q_start));
-            for lane in 0..2 {
-                if vgetq_lane_u64(mask, lane) & 1 == 1 {
+            let lanes = [vgetq_lane_u64::<0>(mask), vgetq_lane_u64::<1>(mask)];
+            for (lane, bits) in lanes.into_iter().enumerate() {
+                if bits & 1 == 1 {
                     out.push((chunk_index * 2 + lane) as u32);
                 }
             }

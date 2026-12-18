@@ -25,7 +25,7 @@ kind exists.
 |---|---|---|
 | HTSeq-count | 2.0.5 documentation | latest at time of writing is 2.1.2; 2.0.5 is what the `htseq` profile mirrors |
 | Subread / featureCounts | 2.1.1 | `featurecounts` subcommand mirrors its documented defaults |
-| noodles-bam / noodles-bgzf / noodles-sam | 0.99.0 / 0.53.0 / 0.94.0 | pinned in `Cargo.toml`, exact (`=`) |
+| noodles-bam / noodles-bgzf / noodles-sam | 0.101.0 / 0.55.0 / 0.96.0 | pinned in `Cargo.toml`, exact (`=`) |
 | SAM/BAM specification | samtools.github.io/hts-specs | FLAG, CIGAR, BGZF, `NH` semantics |
 | GenSum, RustQC, summarizeOverlaps, STAR GeneCounts, bedtools, alevin-fry, UMI-tools, nf-core | documentation only | no code was run |
 
@@ -128,15 +128,15 @@ assignment only.
 | BAI/CSI indexed region queries | UNSUPPORTED | | alignment input is always read end-to-end |
 | CRAM | UNSUPPORTED | | |
 | `samtools view`-style filtering flags | the same FLAG bits (0x100/0x200/0x400/0x800/0x2) are filterable in `count` | PARTIAL | different CLI surface |
-| BGZF block structure | handled via noodles-bgzf 0.53.0 | EXACT semantic | decoding is single-threaded (see `KNOWN_LIMITATIONS.md`) |
+| BGZF block structure | handled via noodles-bgzf 0.55.0 | EXACT semantic | decoding is single-threaded (see `KNOWN_LIMITATIONS.md`) |
 
 ## noodles (Rust crates)
 
 | Feature | kira-count | Category | Notes |
 |---|---|---|---|
-| BAM record decoding | noodles-bam 0.99.0, pinned exact | EXACT semantic | |
-| BGZF stream handling | noodles-bgzf 0.53.0, pinned exact | EXACT semantic | |
-| SAM header/record model | noodles-sam 0.94.0, pinned exact | EXACT semantic | |
+| BAM record decoding | noodles-bam 0.101.0, pinned exact | EXACT semantic | |
+| BGZF stream handling | noodles-bgzf 0.55.0, pinned exact | EXACT semantic | |
+| SAM header/record model | noodles-sam 0.96.0, pinned exact | EXACT semantic | |
 
 ## coitrees / interval-tree crates
 

@@ -8,7 +8,7 @@ edition = "2024"
 note = "cargo-fuzz style example targets; NOT built here (nightly unavailable)"
 
 [dependencies]
-libfuzzer-sys = "0.4"
+libfuzzer-sys = "=0.4.13"
 
 [dependencies.kira-count]
 path = ".."

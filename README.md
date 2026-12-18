@@ -167,8 +167,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 * Rust edition 2024, `rust-version = 1.100.0`. The spec targeted Rust 1.100.1, which is not
   installed in this environment; CI should target the full 1.100.x matrix.
-* Pinned dependencies: noodles-bam 0.99.0, noodles-bgzf 0.53.0, noodles-sam 0.94.0,
-  flate2 1.1.11, clap 4.6.9.
+* Pinned dependencies: noodles-bam 0.101.0, noodles-bgzf 0.55.0, noodles-sam 0.96.0,
+  flate2 1.1.11, clap 4.6.10.
 * SIMD (AVX2/NEON) is selected at runtime only; no compile-time target features are enabled,
   so the portable binary runs on any x86-64 or aarch64 host.
 * The `mmap` feature (memmap2) is optional and off by default.
@@ -202,7 +202,7 @@ No Cell Ranger, velocyto, STARsolo or alevin-fry equivalence is claimed. `kira-c
 an equivalent of Salmon, kallisto or RSEM: it does exactly alignment-to-feature assignment.
 
 Consulted reference versions: HTSeq-count 2.0.5 documentation (latest 2.1.2), Subread /
-featureCounts 2.1.1, noodles-bam 0.99.0 / noodles-bgzf 0.53.0 / noodles-sam 0.94.0, and the
+featureCounts 2.1.1, noodles-bam 0.101.0 / noodles-bgzf 0.55.0 / noodles-sam 0.96.0, and the
 SAM/BAM specification (samtools.github.io/hts-specs). Compatibility means mirroring the
 documented defaults of those versions; it does not assert observed output equality.
 

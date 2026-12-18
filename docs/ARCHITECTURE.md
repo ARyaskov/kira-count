@@ -23,7 +23,7 @@ reports.
 
 | Module | Owns |
 |---|---|
-| `alignment` | SAM text and BAM (BGZF) readers producing normalized `AlignmentRecord`s. Lazy BAM decoding: only refID, POS, FLAG, MAPQ, CIGAR, mate fields, TLEN and `NH`/`CB`/`UB` are decoded, with long CIGARs reconstructed from `CG`; SEQ/QUAL are skipped by offset arithmetic. Uses noodles-bgzf 0.53.0 for decompression and noodles-bam 0.99.0 for magic/header checks, with manual little-endian record-field decoding (deliberate deviation: noodles record buffers would materialize SEQ/QUAL). |
+| `alignment` | SAM text and BAM (BGZF) readers producing normalized `AlignmentRecord`s. Lazy BAM decoding: only refID, POS, FLAG, MAPQ, CIGAR, mate fields, TLEN and `NH`/`CB`/`UB` are decoded, with long CIGARs reconstructed from `CG`; SEQ/QUAL are skipped by offset arithmetic. Uses noodles-bgzf 0.55.0 for decompression and noodles-bam 0.101.0 for magic/header checks, with manual little-endian record-field decoding (deliberate deviation: noodles record buffers would materialize SEQ/QUAL). |
 | `cigar` | CIGAR parsing and aligned-block derivation. Only `M`/`=`/`X` cover reference bases; `D`/`N` split blocks; `N` additionally yields a splice junction. |
 | `annotation` | Parsing GTF, GFF3, BED (3/6/12) and SAF into normalized `FeatureRecord`s, coordinate conversion to 0-based half-open, chromosome alias maps. Malformed attributes are errors. |
 | `index` | `FeatureIndex`: deterministic interning of chromosome and feature (group) names, per-chromosome block entries sorted by `(start, end, feature_id)` with a prefix maximum of `end` for pruned binary-search queries, merged per-feature segments and strands. |
