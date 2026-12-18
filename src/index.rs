@@ -190,6 +190,18 @@ impl FeatureIndex {
         fids
     }
 
+    /// Queries only read-covered blocks, excluding introns and mate gaps.
+    /// Returns sorted, unique feature IDs.
+    pub fn query_blocks(&self, chr_id: u32, blocks: &[Interval]) -> Vec<u32> {
+        let mut hits = Vec::new();
+        for block in blocks {
+            hits.extend(self.query(chr_id, block));
+        }
+        hits.sort_unstable();
+        hits.dedup();
+        hits
+    }
+
     /// Merged segments of a feature on one chromosome.
     pub fn segments(&self, chr_id: u32, fid: u32) -> &[Interval] {
         self.feature_segments
@@ -261,6 +273,19 @@ mod tests {
         assert_eq!(index.feature_length(0), 50);
         assert_eq!(index.feature_length(1), 50);
         assert_eq!(index.feature_length(2), 0);
+    }
+
+    #[test]
+    fn block_query_excludes_intronic_candidates() {
+        let index = FeatureIndex::build(&[
+            record("A", "chr1", vec![iv(100, 200), iv(400, 500)]),
+            record("B", "chr1", vec![iv(250, 350)]),
+        ])
+        .expect("index");
+        assert_eq!(
+            index.query_blocks(0, &[iv(100, 110), iv(450, 460)]),
+            vec![0]
+        );
     }
 
     /// Deterministic LCG for fixed-seed randomized fixtures.

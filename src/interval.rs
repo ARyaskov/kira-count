@@ -174,6 +174,21 @@ pub fn resolve_mode(
         return Vec::new();
     }
 
+    if mode == OverlapMode::Union {
+        let mut hits: Vec<u32> = features
+            .iter()
+            .filter(|(_, segments)| {
+                segments
+                    .iter()
+                    .any(|segment| read_blocks.iter().any(|block| block.overlaps(segment)))
+            })
+            .map(|(fid, _)| *fid)
+            .collect();
+        hits.sort_unstable();
+        hits.dedup();
+        return hits;
+    }
+
     // Elementary-interval boundaries: every read-block and feature-segment
     // endpoint, sorted and deduplicated.
     let mut bounds: Vec<u64> = Vec::with_capacity(
@@ -192,7 +207,6 @@ pub fn resolve_mode(
     bounds.sort_unstable();
     bounds.dedup();
 
-    let mut union: Vec<u32> = Vec::new();
     let mut intersection: Option<Vec<u32>> = None;
 
     for window in bounds.windows(2) {
@@ -211,52 +225,21 @@ pub fn resolve_mode(
         covered.sort_unstable();
         covered.dedup();
 
-        match mode {
-            OverlapMode::Union => {
-                let mut merged = Vec::with_capacity(union.len() + covered.len());
-                let (mut i, mut j) = (0usize, 0usize);
-                while i < union.len() && j < covered.len() {
-                    match union[i].cmp(&covered[j]) {
-                        std::cmp::Ordering::Less => {
-                            merged.push(union[i]);
-                            i += 1;
-                        }
-                        std::cmp::Ordering::Greater => {
-                            merged.push(covered[j]);
-                            j += 1;
-                        }
-                        std::cmp::Ordering::Equal => {
-                            merged.push(union[i]);
-                            i += 1;
-                            j += 1;
-                        }
-                    }
-                }
-                merged.extend_from_slice(&union[i..]);
-                merged.extend_from_slice(&covered[j..]);
-                union = merged;
-            }
-            OverlapMode::IntersectionStrict | OverlapMode::IntersectionNonempty => {
-                if mode == OverlapMode::IntersectionNonempty && covered.is_empty() {
-                    continue;
-                }
-                intersection = Some(match intersection.take() {
-                    None => covered,
-                    Some(previous) => previous
-                        .into_iter()
-                        .filter(|fid| covered.binary_search(fid).is_ok())
-                        .collect(),
-                });
-            }
+        if mode == OverlapMode::IntersectionNonempty && covered.is_empty() {
+            continue;
+        }
+        intersection = Some(match intersection.take() {
+            None => covered,
+            Some(previous) => previous
+                .into_iter()
+                .filter(|fid| covered.binary_search(fid).is_ok())
+                .collect(),
+        });
+        if intersection.as_ref().is_some_and(Vec::is_empty) {
+            break;
         }
     }
-
-    match mode {
-        OverlapMode::Union => union,
-        OverlapMode::IntersectionStrict | OverlapMode::IntersectionNonempty => {
-            intersection.unwrap_or_default()
-        }
-    }
+    intersection.unwrap_or_default()
 }
 
 /// Bounded proptest strategies shared by interval and downstream tests.
