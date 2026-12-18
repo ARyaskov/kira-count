@@ -46,9 +46,8 @@ pub struct FeatureIndex {
     /// touch neither exon.
     pub(crate) feature_segments: BTreeMap<(u32, u32), Vec<Interval>>,
     feature_lengths: Vec<u64>,
-    /// Strand per feature id; conflicting records for one feature degrade
-    /// to `Unknown` (stranded counting then treats the feature as
-    /// unstranded).
+    /// Strand per feature ID. Contradictory known strands are rejected
+    /// during index construction, while unknown strands adopt a known strand.
     pub feature_strands: Vec<Strand>,
     /// Per-chromosome block entries, private query state.
     entries: IndexEntries,
@@ -82,7 +81,13 @@ impl IndexData {
             let slot = &mut strands[fid];
             match (*slot, record.strand) {
                 (None, s) => *slot = Some(s),
-                (Some(existing), s) if existing != s => *slot = Some(Strand::Unknown),
+                (Some(Strand::Unknown), s) => *slot = Some(s),
+                (Some(existing), s) if s != Strand::Unknown && existing != s => {
+                    return Err(Error::Format(format!(
+                        "feature `{}` has conflicting strands",
+                        record.group_id
+                    )));
+                }
                 _ => {}
             }
         }

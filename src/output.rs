@@ -844,7 +844,42 @@ pub(crate) fn publish_run(
     stage.render(RUN_OUTPUTS[2], |w| {
         write_pipeline_step_json(w, "count", &meta.tool_version, "ok", &meta.output_paths)
     })?;
-    stage.publish(out_dir)
+    stage.publish(out_dir, &RUN_OUTPUTS)
+}
+
+/// Prepares both featureCounts artifacts before replacing the previous
+/// generation, using the same publication lock and rollback protocol as run.
+pub(crate) fn publish_featurecounts(
+    output: &Path,
+    counts: impl FnOnce(&mut dyn Write) -> Result<()>,
+    summary: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::Config("invalid featureCounts output file name".into()))?;
+    if name == ".kira-count.lock" {
+        return Err(Error::Config(
+            "output cannot use the publication lock name".into(),
+        ));
+    }
+    let dir = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".kira-count.lock"))?;
+    lock.lock()?;
+    let mut stage = RunStage::create(dir)?;
+    let summary_name = format!("{name}.summary");
+    stage.render(name, counts)?;
+    stage.render(&summary_name, summary)?;
+    stage.publish(dir, &[name, &summary_name])
 }
 
 struct RunStage {
@@ -877,8 +912,8 @@ impl RunStage {
         Ok(())
     }
 
-    fn publish(&mut self, out_dir: &Path) -> Result<()> {
-        for name in RUN_OUTPUTS {
+    fn publish(&mut self, out_dir: &Path, names: &[&str]) -> Result<()> {
+        for &name in names {
             match fs::symlink_metadata(out_dir.join(name)) {
                 Ok(metadata) if metadata.is_file() || metadata.is_symlink() => {}
                 Ok(_) => {
@@ -892,20 +927,27 @@ impl RunStage {
             }
         }
 
-        let backup = self.path.join("previous");
-        fs::create_dir(&backup)?;
+        let backup = loop {
+            let id = NEXT_RUN_STAGE.fetch_add(1, Ordering::Relaxed);
+            let path = self.path.join(format!(".previous-{id}"));
+            match fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
         let mut backed_up = Vec::new();
         let mut published = Vec::new();
         let result = (|| -> io::Result<()> {
             // Remove the old success marker first. Restore or publish it last.
-            for name in RUN_OUTPUTS.into_iter().rev() {
+            for &name in names.iter().rev() {
                 match fs::rename(out_dir.join(name), backup.join(name)) {
                     Ok(()) => backed_up.push(name),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 }
             }
-            for name in RUN_OUTPUTS {
+            for &name in names {
                 fs::rename(self.path.join(name), out_dir.join(name))?;
                 published.push(name);
             }
@@ -962,7 +1004,7 @@ mod tests {
         }
         // Only the first rename of the new generation can succeed.
         fs::write(stage.path.join(RUN_OUTPUTS[0]), "new counts").expect("stage counts");
-        assert!(stage.publish(&dir).is_err());
+        assert!(stage.publish(&dir, &RUN_OUTPUTS).is_err());
         for name in RUN_OUTPUTS {
             assert_eq!(
                 fs::read_to_string(dir.join(name)).expect("restored file"),

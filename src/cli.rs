@@ -22,9 +22,10 @@ use crate::index::FeatureIndex;
 use crate::interval::{Interval, OverlapMode};
 use crate::kci::{self, BuildParams};
 use crate::output::{
-    RUN_OUTPUTS, SummaryMeta, TableFormat, atomic_write, build_featurecounts_rows, publish_run,
-    write_bulk_bundle, write_featurecounts, write_featurecounts_summary, write_htseq,
-    write_htseq_multi, write_mtx_multi, write_native, write_native_multi,
+    RUN_OUTPUTS, SummaryMeta, TableFormat, atomic_write, build_featurecounts_rows,
+    publish_featurecounts, publish_run, write_bulk_bundle, write_featurecounts,
+    write_featurecounts_summary, write_htseq, write_htseq_multi, write_mtx_multi, write_native,
+    write_native_multi,
 };
 use crate::pairing::InputOrder;
 use crate::pipeline::{annotation_format_name, count_reader, parse_annotation_format};
@@ -777,12 +778,14 @@ fn cmd_benchmark(records: u64, globals: &Globals) -> Result<()> {
 /// the synthetic gene loci of [`synthetic_annotation`].
 fn synthetic_sam(records: u64) -> Vec<u8> {
     let mut text = String::from("@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:100000000\n");
+    let seq = "A".repeat(50);
+    let qual = "I".repeat(50);
     for i in 0..records {
         // Prime stride: a deterministic spread where roughly 30% of the
         // reads land inside a gene and the rest are no-feature.
         let pos = 1 + (i.wrapping_mul(7_919) % 900_000);
         text.push_str(&format!(
-            "r{i}\t0\tchr1\t{pos}\t30\t50M\t*\t0\t0\tACGT\tIIII\tNH:i:1\n"
+            "r{i}\t0\tchr1\t{pos}\t30\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n"
         ));
     }
     text.into_bytes()
@@ -995,20 +998,20 @@ fn cmd_featurecounts(
         "kira-count.v{VERSION}; {}",
         std::env::args().skip(1).collect::<Vec<_>>().join(" ")
     );
-    atomic_write(output, |buffer| {
-        write_featurecounts(
-            buffer,
-            &rows,
-            &sample_names,
-            &counters,
-            fractional,
-            &program,
-        )
-    })?;
-    let summary_path = PathBuf::from(format!("{}.summary", output.display()));
-    atomic_write(&summary_path, |buffer| {
-        write_featurecounts_summary(buffer, &sample_names, &stats)
-    })
+    publish_featurecounts(
+        output,
+        |buffer| {
+            write_featurecounts(
+                buffer,
+                &rows,
+                &sample_names,
+                &counters,
+                fractional,
+                &program,
+            )
+        },
+        |buffer| write_featurecounts_summary(buffer, &sample_names, &stats),
+    )
 }
 
 // ---------------------------------------------------------------------------

@@ -146,14 +146,28 @@ pub fn parse(
     alias: Option<&AliasMap>,
 ) -> Result<Vec<FeatureRecord>> {
     let lines = read_lines(path)?;
-    match format {
+    let records = match format {
         AnnotationFormat::Gtf => parse_gtf(lines, feature_type, group_by, alias),
         AnnotationFormat::Gff3 => parse_gff3(lines, feature_type, group_by, alias),
         AnnotationFormat::Saf => parse_saf(lines, alias),
         AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
             parse_bed(lines, format, feature_type, alias)
         }
+    }?;
+    if records.is_empty() {
+        return Err(Error::Format(format!(
+            "annotation contains no selected features of type `{feature_type}`"
+        )));
     }
+    if records
+        .iter()
+        .any(|record| record.group_id.is_empty() || record.chr.is_empty())
+    {
+        return Err(Error::Format(
+            "annotation contains an empty feature ID or chromosome".into(),
+        ));
+    }
+    Ok(records)
 }
 
 /// Opens a possibly gzip-compressed text file with buffered line reading.
@@ -214,53 +228,84 @@ fn tab_fields<'a>(line: &'a str, expected: usize, context: &str) -> Result<Vec<&
     Ok(fields)
 }
 
-/// GTF attribute parser: `key "value";` fields separated by `;`.
-///
-/// Unquoted values, as written by common producers, are accepted.
-/// shortcut: GTF attribute values keep backslash escapes as-is; upgrade
-/// when escaped quotes or tabs appear in real inputs.
-fn parse_gtf_attributes(text: &str) -> Result<BTreeMap<String, String>> {
+/// Parses quoted GTF attributes, including delimiters inside quoted values.
+/// Unquoted single-token values are accepted for common producers.
+fn parse_gtf_attributes(mut text: &str) -> Result<BTreeMap<String, String>> {
     let mut attrs = BTreeMap::new();
-    for field in text.split(';') {
-        let field = field.trim();
-        if field.is_empty() {
-            continue;
+    loop {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
+        if text.is_empty() {
+            break;
         }
-        let Some((key, value)) = field.split_once(char::is_whitespace) else {
-            return Err(Error::Format(format!("malformed GTF attribute `{field}`")));
-        };
-        let key = key.trim();
-        let mut value = value.trim();
-        if value.is_empty() {
-            return Err(Error::Format(format!("GTF attribute `{key}` has no value")));
+        let key_end = text
+            .find(char::is_whitespace)
+            .ok_or_else(|| Error::Format(format!("malformed GTF attribute `{text}`")))?;
+        let key = &text[..key_end];
+        if key.is_empty() || key.contains([';', '"']) {
+            return Err(Error::Format(format!("invalid GTF attribute key `{key}`")));
         }
-        if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-            value = &value[1..value.len() - 1];
+        text = text[key_end..].trim_start();
+        let value;
+        if let Some(quoted) = text.strip_prefix('"') {
+            let mut decoded = String::new();
+            let mut escaped = false;
+            let mut closing = None;
+            for (offset, c) in quoted.char_indices() {
+                if escaped {
+                    decoded.push(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    closing = Some(offset);
+                    break;
+                } else {
+                    decoded.push(c);
+                }
+            }
+            let end = closing.ok_or_else(|| {
+                Error::Format(format!("unterminated quoted GTF attribute `{key}`"))
+            })?;
+            text = quoted[end + 1..].trim_start();
+            value = decoded;
+        } else {
+            let end = text.find(';').unwrap_or(text.len());
+            let token = text[..end].trim();
+            if token.is_empty() || token.contains(char::is_whitespace) || token.contains('"') {
+                return Err(Error::Format(format!("malformed GTF attribute `{key}`")));
+            }
+            value = token.to_string();
+            text = &text[end..];
         }
-        attrs.insert(key.to_string(), value.to_string());
+        if !text.is_empty() && !text.starts_with(';') {
+            return Err(Error::Format(format!(
+                "missing delimiter after GTF attribute `{key}`"
+            )));
+        }
+        attrs.insert(key.to_string(), value);
     }
     Ok(attrs)
 }
 
-/// Percent-decodes a GFF3 attribute component.
-fn percent_decode(text: &str) -> String {
+/// Percent-decodes a GFF3 attribute component without lossy replacement.
+fn percent_decode(text: &str) -> Result<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Some(hex) = text.get(i + 1..i + 3)
-            && let Ok(value) = u8::from_str_radix(hex, 16)
-        {
+        if bytes[i] == b'%' {
+            let value = text
+                .get(i + 1..i + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .ok_or_else(|| Error::Format("invalid GFF3 percent escape".into()))?;
             out.push(value);
             i += 3;
-            continue;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
-        out.push(bytes[i]);
-        i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|_| Error::Format("invalid UTF-8 in GFF3 attribute".into()))
 }
 
 /// GFF3 attribute parser: `key=value;` fields, percent-decoded, with
@@ -276,13 +321,16 @@ fn parse_gff3_attributes(text: &str) -> Result<(BTreeMap<String, String>, Vec<St
         let Some((key, value)) = field.split_once('=') else {
             return Err(Error::Format(format!("malformed GFF3 attribute `{field}`")));
         };
-        let key = percent_decode(key.trim());
+        let key = percent_decode(key.trim())?;
         if key.is_empty() {
             return Err(Error::Format(format!(
                 "GFF3 attribute has an empty key: `{field}`"
             )));
         }
-        let parts: Vec<String> = value.split(',').map(percent_decode).collect();
+        let parts: Vec<String> = value
+            .split(',')
+            .map(percent_decode)
+            .collect::<Result<_>>()?;
         if key == "Parent" {
             parents.extend(parts.iter().cloned());
         }
@@ -618,10 +666,15 @@ fn parse_bed(
                 "{context}: chromStart {start} is not less than chromEnd {end}"
             )));
         }
+        let chr = apply_alias(alias, fields[0].to_string());
         let group_id = fields
             .get(3)
-            .copied()
-            .ok_or_else(|| Error::Format(format!("{context}: missing name column for grouping")))?;
+            .map(|name| (*name).to_string())
+            .unwrap_or_else(|| {
+                // BED3 has no feature name. Use coordinates after name resolution
+                // for a stable identifier shared by direct and indexed runs.
+                format!("{chr}:{start}-{end}")
+            });
         let strand = match fields.get(5) {
             Some(text) => parse_strand(text, &context)?,
             None => Strand::Unknown,
@@ -643,8 +696,8 @@ fn parse_bed(
             vec![Interval::new(start, end)?]
         };
         records.push(FeatureRecord {
-            group_id: group_id.to_string(),
-            chr: apply_alias(alias, fields[0].to_string()),
+            group_id,
+            chr,
             start,
             end,
             strand,
@@ -1082,17 +1135,27 @@ mod tests {
     }
 
     #[test]
-    fn bed_requires_name_column() {
+    fn bed3_generates_coordinate_identifier() {
         let path = write_fixture("plain.bed", b"chr1\t100\t200\n");
-        let err = parse(
+        let records = parse(
             Path::new(&path),
             AnnotationFormat::Bed3,
             "exon",
             "name",
             None,
         )
-        .expect_err("BED without a name column must fail grouping");
-        assert!(matches!(err, Error::Format(_)), "{err:?}");
+        .unwrap();
+        assert_eq!(records[0].group_id, "chr1:100-200");
+        assert_eq!(records[0].strand, Strand::Unknown);
+    }
+
+    #[test]
+    fn quoted_gtf_and_gff3_attribute_validation() {
+        let attrs = parse_gtf_attributes(r#"gene_id "G1"; note "one;two";"#).unwrap();
+        assert_eq!(attrs["note"], "one;two");
+        assert!(parse_gtf_attributes(r#"gene_id "G1;"#).is_err());
+        assert!(parse_gff3_attributes("ID=bad%QX").is_err());
+        assert!(parse_gff3_attributes("ID=%FF").is_err());
     }
 
     #[test]

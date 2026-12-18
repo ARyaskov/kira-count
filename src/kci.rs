@@ -1513,7 +1513,7 @@ mod tests {
         let mut empty = record("G0", "chr0", vec![iv(5, 10)], Strand::Forward);
         empty.blocks.clear();
         let records = [
-            record("G1", "chr2", vec![iv(0, 15)], Strand::Reverse),
+            record("G1", "chr2", vec![iv(0, 15)], Strand::Forward),
             record("G1", "chr1", vec![iv(5, 10), iv(20, 25)], Strand::Forward),
             empty,
         ];
@@ -1527,7 +1527,7 @@ mod tests {
         ] {
             assert_eq!(index.chromosomes, ["chr0", "chr1", "chr2"]);
             assert_eq!(index.feature_ids, ["G0", "G1"]);
-            assert_eq!(index.feature_strands, [Strand::Forward, Strand::Unknown]);
+            assert_eq!(index.feature_strands, [Strand::Forward, Strand::Forward]);
             assert!(index.segments(0, 0).is_empty());
             assert_eq!(index.segments(1, 1), &[iv(5, 10), iv(20, 25)]);
             assert_eq!(index.segments(2, 1), &[iv(0, 15)]);

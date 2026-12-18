@@ -436,16 +436,24 @@ impl Reader {
                 let block_size =
                     u32::from_le_bytes(scratch[..4].try_into().expect("scratch holds 4 bytes"))
                         as usize;
-                if block_size == 0 {
-                    return Ok(None);
-                }
+                // Do not interpret a corrupt zero length as a clean EOF.
                 if block_size < 32 {
                     return Err(Error::Corrupt(format!(
                         "BAM record block size {block_size} is smaller than the fixed part"
                     )));
                 }
-                scratch.resize(4 + block_size, 0);
-                input.read_exact(&mut scratch[4..])?;
+                // Read only as much as is present. A forged length must not
+                // cause a multi-gigabyte allocation before truncation is found.
+                const MAX_ALIGNMENT_BYTES: usize = 64 * 1024 * 1024;
+                if block_size > MAX_ALIGNMENT_BYTES {
+                    return Err(Error::Format(format!(
+                        "BAM block size {block_size} exceeds the {MAX_ALIGNMENT_BYTES}-byte record limit"
+                    )));
+                }
+                let size = input.take(block_size as u64).read_to_end(scratch)?;
+                if size != block_size {
+                    return Err(Error::Corrupt("truncated BAM alignment block".into()));
+                }
                 Ok(Some(RawRecord::BamBlock { len: block_size }))
             }
         }
@@ -474,9 +482,7 @@ impl Reader {
                 }
                 record
             }
-            RawRecord::BamBlock { len } => {
-                decode_bam_record(&scratch[4..4 + len], &self.header)?
-            }
+            RawRecord::BamBlock { len } => decode_bam_record(&scratch[4..4 + len], &self.header)?,
         };
         if SamFlags(record.flag).paired() {
             if self.library_check == LibraryCheck::SingleEnd {
@@ -588,6 +594,25 @@ fn parse_sam_line(
     } else {
         Some(Cigar::parse_sam(fields[5])?)
     };
+    let seq = fields[9];
+    let qual = fields[10];
+    if seq != "*" {
+        if seq.is_empty() || !seq.is_ascii() {
+            return Err(Error::Format("empty or invalid SAM SEQ".into()));
+        }
+        if let Some(cigar) = &cigar
+            && cigar.query_span()? != seq.len() as u64
+        {
+            return Err(Error::Format(
+                "SAM CIGAR query span differs from SEQ length".into(),
+            ));
+        }
+    }
+    if qual != "*" && (seq == "*" || qual.len() != seq.len() || !qual.is_ascii()) {
+        return Err(Error::Format(
+            "SAM QUAL length differs from SEQ length".into(),
+        ));
+    }
     let mate_ref_id = if fields[6] == "=" {
         ref_id
     } else if fields[6] == "*" {
@@ -600,7 +625,7 @@ fn parse_sam_line(
         .parse::<i32>()
         .map_err(|_| Error::Format(format!("invalid TLEN `{}`", fields[8])))?;
 
-    // SEQ (8) and QUAL (9) are skipped without copying their contents.
+    // The lengths of SEQ (9) and QUAL (10) are checked without copying bases.
     let mut record = AlignmentRecord {
         qname: fields[0].to_string(),
         flag,
@@ -884,7 +909,13 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
     } else if cigar_words.is_empty() {
         None
     } else {
-        Some(decode_bam_cigar(cigar_words)?)
+        let cigar = decode_bam_cigar(cigar_words)?;
+        if l_seq != 0 && cigar.query_span()? != l_seq as u64 {
+            return Err(Error::Corrupt(
+                "BAM CIGAR query span differs from sequence length".into(),
+            ));
+        }
+        Some(cigar)
     };
 
     Ok(record)
@@ -1530,6 +1561,34 @@ mod tests {
     }
 
     #[test]
+    fn zero_and_unbounded_bam_block_lengths_fail() {
+        for size in [0u32, u32::MAX] {
+            let mut record = read1_record();
+            record[..4].copy_from_slice(&size.to_le_bytes());
+            assert!(collect_records(assemble_bam(vec![record], None), ReaderKind::Bam).is_err());
+        }
+    }
+
+    #[test]
+    fn bam_query_length_mismatch_fails() {
+        let record = bam_record(
+            "bad",
+            0,
+            0,
+            100,
+            60,
+            &[(10, 0)],
+            -1,
+            -1,
+            0,
+            "ACGT",
+            &[0xff; 4],
+            &[],
+        );
+        assert!(collect_records(assemble_bam(vec![record], None), ReaderKind::Bam).is_err());
+    }
+
+    #[test]
     fn corrupt_bam_block_size_returns_err() {
         // Corrupt the raw record's block_size before compression: the
         // reader must fail on the overlong read instead of panicking.
@@ -1698,5 +1757,23 @@ mod tests {
         let err = Reader::open(Some(Path::new("tests/tmp/does-not-exist.bam")), None, false)
             .expect_err("missing file");
         assert!(matches!(err, Error::Io(_)), "{err:?}");
+    }
+}
+
+#[cfg(test)]
+mod input_validation_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_query_and_quality_lengths_are_errors() {
+        let refs = HashMap::from([("chr1".into(), 0)]);
+        for fields in [
+            "r\t0\tchr1\t1\t60\t10M\t*\t0\t0\tAAAA\tIIII",
+            "r\t0\tchr1\t1\t60\t4M\t*\t0\t0\tAAAA\tIII",
+            "r\t0\tchr1\t1\t60\t4M\t*\t0\t0\t*\tIIII",
+        ] {
+            assert!(parse_sam_line(fields, &refs).is_err());
+        }
+        assert!(parse_sam_line("r\t0\tchr1\t1\t60\t10M\t*\t0\t0\t*\t*", &refs).is_ok());
     }
 }

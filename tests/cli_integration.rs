@@ -665,7 +665,7 @@ fn nonunique_fraction_counts_fractionally_across_multi_feature_overlap() {
             "@SQ\tSN:chr1\tLN:4000\n",
             // No NH tag: a unique alignment covering 200-259, inside the
             // G1/G2 overlap; hand calc 1/len(fs) = 1/2 = 0.5 per gene.
-            "q1\t0\tchr1\t200\t30\t60M\t*\t0\t0\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n",
+            "q1\t0\tchr1\t200\t30\t60M\t*\t0\t0\tAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\tIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII\n",
         ),
     )
     .expect("write sam");
@@ -1911,8 +1911,8 @@ fn saf_header_row_is_accepted() {
                 "@HD\tVN:1.6\tSO:queryname\n",
                 "@SQ\tSN:chr1\tLN:2000\n",
                 "a_inside\t0\tchr1\t101\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
-                "b_spliced\t0\tchr1\t251\t60\t50M200N50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
-                "c_ambig\t0\tchr1\t651\t60\t50M200N50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
+                "b_spliced\t0\tchr1\t251\t60\t50M200N50M\t*\t0\t0\t*\t*\tNH:i:1\n",
+                "c_ambig\t0\tchr1\t651\t60\t50M200N50M\t*\t0\t0\t*\t*\tNH:i:1\n",
                 "d_left_edge\t0\tchr1\t51\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
                 "e_right_edge\t0\tchr1\t301\t60\t50M\t*\t0\t0\t{seq}\t{qual}\tNH:i:1\n",
                 "f_at_start\t0\tchr1\t101\t60\t1M\t*\t0\t0\tA\tI\tNH:i:1\n",
@@ -3212,4 +3212,80 @@ fn multi_sample_mtx_and_bundle_preserve_axes() {
     let (code, _, _) = run_cli(&bundle_args);
     assert_ne!(code, 0, "existing outputs must be preserved");
     assert_eq!(decode("matrix.mtx.gz"), expected);
+}
+
+#[test]
+fn input_validation_and_output_pair_transaction() {
+    let tmp = TempDir::new("input-validation");
+    let sam = tmp.path().join("reads.sam");
+    let ann = tmp.path().join("genes.gtf");
+    let sam_name = path_text(&sam);
+    let ann_name = path_text(&ann);
+    let args = ["count", "--bam", &sam_name, "--annotation", &ann_name];
+    let valid = "chr1\ts\texon\t1\t50\t.\t+\t.\tgene_id \"G\";\n";
+    fs::write(&ann, valid).unwrap();
+    fs::write(
+        &sam,
+        "@SQ\tSN:chr1\tLN:1000\nr\t0\tchr1\t1\t60\t10M\t*\t0\t0\tAAAA\t*\n",
+    )
+    .unwrap();
+    let (code, _, stderr) = run_cli(&args);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("SEQ length"), "{stderr}");
+    fs::write(
+        &sam,
+        "@SQ\tSN:chr1\tLN:1000\nr\t0\tchr1\t1\t60\t10M\t*\t0\t0\tAAAAAAAAAA\t*\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_cli(&args);
+    assert_success(code, &stderr, "valid input");
+    assert_eq!(stdout, "G\t1\n");
+    for (text, why) in [
+        (
+            "chr1\ts\tCDS\t1\t50\t.\t+\t0\tgene_id \"G\";\n".into(),
+            "no selected features",
+        ),
+        (
+            format!("{valid}chr1\ts\texon\t11\t50\t.\t-\t.\tgene_id \"G\";\n"),
+            "conflicting strands",
+        ),
+    ] {
+        fs::write(&ann, text).unwrap();
+        let (code, _, stderr) = run_cli(&args);
+        assert_ne!(code, 0);
+        assert!(stderr.contains(why), "{stderr}");
+    }
+    fs::write(&ann, valid).unwrap();
+    let out = tmp.path().join("previous");
+    let summary = tmp.path().join("previous.summary");
+    fs::write(&out, "old counts").unwrap();
+    fs::create_dir(&summary).unwrap();
+    let out_name = path_text(&out);
+    let fc = ["featurecounts", "-a", &ann_name, "-o", &out_name, &sam_name];
+    let (code, _, _) = run_cli(&fc);
+    assert_ne!(code, 0);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "old counts");
+    fs::remove_dir(&summary).unwrap();
+    let (code, _, stderr) = run_cli(&fc);
+    assert_success(code, &stderr, "publication pair");
+    assert!(fs::read_to_string(&out).unwrap().contains("G\tchr1"));
+    assert!(
+        fs::read_to_string(&summary)
+            .unwrap()
+            .contains("Assigned\t1")
+    );
+    let bed = tmp.path().join("genes.bed");
+    fs::write(&bed, "chr1\t0\t50\n").unwrap();
+    let bed_name = path_text(&bed);
+    let (code, stdout, stderr) = run_cli(&[
+        "count",
+        "--bam",
+        &sam_name,
+        "--annotation",
+        &bed_name,
+        "--format",
+        "bed3",
+    ]);
+    assert_success(code, &stderr, "true BED3");
+    assert_eq!(stdout, "chr1:0-50\t1\n");
 }
