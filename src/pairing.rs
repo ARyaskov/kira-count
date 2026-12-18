@@ -254,8 +254,10 @@ pub fn decode_record(payload: &[u8]) -> Result<AlignmentRecord> {
         0 => None,
         1 => {
             let n = cursor.u32("cigar op count")? as usize;
-            if n > 1 << 16 {
-                return Err(Error::Corrupt(format!("implausible CIGAR op count {n}")));
+            if n > (cursor.data.len() - cursor.off) / 4 {
+                return Err(Error::Corrupt(format!(
+                    "CIGAR operation count {n} exceeds the record payload"
+                )));
             }
             let mut ops = Vec::with_capacity(n);
             for _ in 0..n {
@@ -1477,6 +1479,26 @@ mod tests {
     /// MAPQ 0 is a valid SAM 1.6 score and must survive the external
     /// partition round-trip; MAPQ 255 is parsed as unavailable (`None`)
     /// and stays `None`.
+    #[test]
+    fn long_cigar_spill_round_trip() {
+        let cigar = "1M1I".repeat(32_769);
+        let lines = vec![
+            line("long", 0, "chr1", 101, &cigar, "*", 0, 0),
+            line("control", 0, "chr1", 101, &cigar, "*", 0, 0),
+        ];
+        let mut source = fragment_source(reader(&lines), InputOrder::Unsorted, 400_000, None)
+            .expect("partitioned source");
+        let group = source
+            .next_fragment()
+            .expect("read group")
+            .expect("one group");
+        let restored = group.records[0].cigar.as_ref().expect("CIGAR");
+        assert_eq!(restored.0.len(), 65_538);
+        assert_eq!(restored.reference_span().expect("span"), 32_769);
+        assert!(source.next_fragment().expect("control").is_some());
+        assert!(source.next_fragment().expect("end").is_none());
+    }
+
     #[test]
     fn mapq_zero_round_trips_through_partition_encoding() {
         let zero = AlignmentRecord {
