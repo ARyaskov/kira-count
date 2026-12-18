@@ -37,7 +37,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::alignment::{AlignmentRecord, Reader, SamFlags};
 use crate::cigar::{Cigar, CigarOp};
-use crate::counting::{CountingConfig, CountingUnit, Fragment};
+use crate::counting::{
+    CountingConfig, CountingUnit, Fragment, MissingNhPolicy, MultimappingPolicy, NonUnique,
+};
 use crate::error::{Error, Result};
 
 /// Number of external hash partitions.
@@ -416,6 +418,32 @@ pub struct FragmentSource {
 /// Expand a QNAME bucket into independently countable units. A read group
 /// scopes the template, and paired ends remain distinct in native read mode.
 pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Result<Vec<Fragment>> {
+    if config.filters.missing_nh == MissingNhPolicy::Error
+        || config.filters.multimapping_policy == Some(MultimappingPolicy::Loci)
+    {
+        for record in &fragment.records {
+            let flags = SamFlags(record.flag);
+            if !flags.unmapped() && !flags.supplementary() && record.nh.is_none_or(|nh| nh == 0) {
+                return Err(Error::Format(format!(
+                    "read `{}`: a positive NH tag is required",
+                    record.qname
+                )));
+            }
+        }
+    }
+    if config.filters.multimapping_policy == Some(MultimappingPolicy::Loci) {
+        for record in &fragment.records {
+            if !SamFlags(record.flag).supplementary()
+                && record.nh.is_some_and(|nh| nh > 1)
+                && record.hi.is_none_or(|hi| hi == 0)
+            {
+                return Err(Error::Format(format!(
+                    "read `{}`: a positive HI tag is required for multiple loci",
+                    record.qname
+                )));
+            }
+        }
+    }
     if config.unit == CountingUnit::Alignment {
         return Ok(vec![fragment]);
     }
@@ -448,10 +476,90 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
             .push(record);
     }
     for (_, records) in buckets {
-        units.push(Fragment {
-            qname: qname.clone(),
-            records,
-        });
+        let split_loci = config.filters.multimapping_policy.is_some()
+            || config.nonunique != NonUnique::None
+            || records
+                .iter()
+                .any(|record| record.hi.is_some() || SamFlags(record.flag).secondary());
+        if !split_loci {
+            units.push(Fragment {
+                qname: qname.clone(),
+                records,
+            });
+            continue;
+        }
+        let is_paired = records.iter().any(|record| SamFlags(record.flag).paired());
+        if config.filters.multimapping_policy == Some(MultimappingPolicy::Loci) {
+            let nhs: HashSet<u32> = records
+                .iter()
+                .filter(|r| !SamFlags(r.flag).supplementary())
+                .filter_map(|r| r.nh)
+                .collect();
+            let hits: HashSet<u32> = records
+                .iter()
+                .filter(|r| !SamFlags(r.flag).supplementary())
+                .filter_map(|r| r.hi)
+                .collect();
+            if nhs.len() > 1
+                || nhs
+                    .iter()
+                    .next()
+                    .is_some_and(|nh| hits.len() > *nh as usize)
+            {
+                return Err(Error::Format(format!(
+                    "read `{qname}`: inconsistent NH or HI across loci"
+                )));
+            }
+        }
+        if !is_paired
+            && config.filters.multimapping_policy != Some(MultimappingPolicy::Loci)
+            && records
+                .iter()
+                .any(|record| record.nh.is_some_and(|nh| nh > 1))
+        {
+            // Each reported single-end alignment is a separate locus.
+            units.extend(records.into_iter().map(|record| Fragment {
+                qname: qname.clone(),
+                records: vec![record],
+            }));
+            continue;
+        }
+        let mut loci: BTreeMap<(Option<u32>, bool), Vec<AlignmentRecord>> = BTreeMap::new();
+        let explicit_loci = config.filters.multimapping_policy == Some(MultimappingPolicy::Loci);
+        for record in records {
+            let flags = SamFlags(record.flag);
+            if explicit_loci && flags.supplementary() {
+                // Supplementary segments are not independent alignment loci.
+                // Keep an excluded record separate for filter accounting.
+                units.push(Fragment {
+                    qname: qname.clone(),
+                    records: vec![record],
+                });
+                continue;
+            }
+            let key = (record.hi, record.hi.is_none() && flags.secondary());
+            let group = loci.entry(key).or_default();
+            if (is_paired || explicit_loci)
+                && !flags.supplementary()
+                && group.iter().any(|other| {
+                    let other = SamFlags(other.flag);
+                    !other.supplementary()
+                        && other.read1() == flags.read1()
+                        && other.read2() == flags.read2()
+                })
+            {
+                return Err(Error::Format(format!(
+                    "read `{qname}`: multiple alignments share one end without an unambiguous locus"
+                )));
+            }
+            group.push(record);
+        }
+        for (_, records) in loci {
+            units.push(Fragment {
+                qname: qname.clone(),
+                records,
+            });
+        }
     }
     Ok(units)
 }

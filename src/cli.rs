@@ -13,7 +13,10 @@ use crate::aggregate::Counter;
 use crate::alignment::{Reader, ReaderKind, SamFlags};
 use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
 use crate::compatibility::{featurecounts_config, htseq_config, htseq_mode, htseq_stranded};
-use crate::counting::{CountingConfig, CountingUnit, Filters, NonUnique, Stats, Strandedness};
+use crate::counting::{
+    CountingConfig, CountingUnit, FeatureAssignmentPolicy, Filters, MissingNhPolicy,
+    MultimappingPolicy, NonUnique, RecordPolicy, Stats, Strandedness,
+};
 use crate::error::{Error, Result};
 use crate::index::FeatureIndex;
 use crate::interval::{Interval, OverlapMode};
@@ -273,6 +276,21 @@ struct CountArgs {
     /// Multimapping policy
     #[arg(long, value_enum, default_value_t = NonUniqueArg::None)]
     nonunique: NonUniqueArg,
+    /// Policy for multiple alignment loci, independent of feature assignment.
+    #[arg(long, value_enum)]
+    multimapping: Option<MultimappingPolicy>,
+    /// Policy for one locus overlapping several features.
+    #[arg(long, value_enum)]
+    assignment: Option<FeatureAssignmentPolicy>,
+    /// Policy for an alignment with no NH tag.
+    #[arg(long, value_enum, default_value_t = MissingNhPolicy::Include)]
+    missing_nh: MissingNhPolicy,
+    /// Secondary alignment policy (overrides --skip-secondary).
+    #[arg(long, value_enum)]
+    secondary: Option<RecordPolicy>,
+    /// Supplementary alignment policy (overrides --skip-supplementary).
+    #[arg(long, value_enum)]
+    supplementary: Option<RecordPolicy>,
     /// Grouping order of the alignment input
     #[arg(long, value_enum, default_value_t = OrderArg::Unsorted)]
     order: OrderArg,
@@ -1036,8 +1054,16 @@ fn count_params(
         largest_overlap: args.largest_overlap,
         assign_to_all: args.assign_all,
         fractional: args.fractional,
-        skip_secondary: args.skip_secondary,
-        skip_supplementary: args.skip_supplementary,
+        multimapping_policy: args.multimapping,
+        assignment_policy: args.assignment,
+        missing_nh: args.missing_nh,
+        skip_secondary: args
+            .secondary
+            .map_or(args.skip_secondary, |policy| policy == RecordPolicy::Ignore),
+        skip_supplementary: args.supplementary.map_or(
+            args.skip_supplementary || args.multimapping == Some(MultimappingPolicy::Loci),
+            |policy| policy == RecordPolicy::Ignore,
+        ),
         skip_duplicate: args.skip_duplicate,
         skip_qc_fail: args.skip_qc_fail,
         require_proper_pair: args.require_proper_pair,
@@ -1135,7 +1161,13 @@ fn nonunique_from_arg(nonunique: NonUniqueArg) -> NonUnique {
 /// feature without dividing by NH; the featureCounts `--fraction` filter
 /// (`filters.fractional`) keeps `1/(n*nh)`.
 fn output_fractional(filters: &Filters, nonunique: NonUnique) -> bool {
-    filters.fractional || nonunique == NonUnique::Fraction
+    filters.fractional
+        || nonunique == NonUnique::Fraction
+        || filters.assignment_policy == Some(FeatureAssignmentPolicy::Fractional)
+        || matches!(
+            filters.multimapping_policy,
+            Some(MultimappingPolicy::Fractional | MultimappingPolicy::Loci)
+        )
 }
 
 fn order_from_arg(order: OrderArg) -> InputOrder {

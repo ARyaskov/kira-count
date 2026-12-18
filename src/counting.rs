@@ -95,6 +95,41 @@ pub enum NonUnique {
     Random,
 }
 
+/// Independent policy for reads reporting multiple alignment loci.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum MultimappingPolicy {
+    None,
+    All,
+    Fractional,
+    /// Weight each explicitly identified locus by 1/NH.
+    Loci,
+}
+
+/// Independent policy for a locus overlapping multiple feature groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum FeatureAssignmentPolicy {
+    None,
+    All,
+    Fractional,
+    Random,
+}
+
+/// Behavior when an eligible alignment lacks an NH tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum MissingNhPolicy {
+    #[default]
+    Include,
+    Exclude,
+    Error,
+}
+
+/// Explicit handling of alternative and supplementary records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum RecordPolicy {
+    Ignore,
+    Score,
+}
+
 /// Record filters; `Default` is the NATIVE profile (nothing filtered).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Filters {
@@ -132,6 +167,12 @@ pub struct Filters {
     pub largest_overlap: bool,
     /// Assign to every overlapping feature (featureCounts `-O`).
     pub assign_to_all: bool,
+    /// Optional independent mapping policy, overriding legacy NonUnique.
+    pub multimapping_policy: Option<MultimappingPolicy>,
+    /// Optional independent feature policy, overriding legacy NonUnique.
+    pub assignment_policy: Option<FeatureAssignmentPolicy>,
+    /// Explicit missing-NH behavior.
+    pub missing_nh: MissingNhPolicy,
     /// Weight each assigned feature by `1/(n * nh)`.
     pub fractional: bool,
 }
@@ -361,7 +402,7 @@ pub fn assign(
         if multimapping {
             stats.multimapping += 1;
             stats.alignment_not_unique += 1;
-            if cfg.nonunique == NonUnique::None {
+            if mapping_rejected(cfg) {
                 return Assignment {
                     status: AssignmentStatus::AlignmentNotUnique,
                     contributions: Vec::new(),
@@ -403,7 +444,7 @@ pub fn assign(
             // `Unassigned_MultiMapping` even when nothing overlaps it, so
             // classify it here instead of falling through to the
             // no-feature early return.
-            if cfg.nonunique == NonUnique::None {
+            if mapping_rejected(cfg) {
                 stats.alignment_not_unique += 1;
                 return Assignment {
                     status: AssignmentStatus::AlignmentNotUnique,
@@ -412,6 +453,14 @@ pub fn assign(
                 };
             }
         }
+    }
+    if any_missing_nh && filters.missing_nh == MissingNhPolicy::Exclude {
+        stats.alignment_not_unique += 1;
+        return Assignment {
+            status: AssignmentStatus::AlignmentNotUnique,
+            contributions: Vec::new(),
+            multimapped: false,
+        };
     }
     let nh_effective = i128::from(nh_max.unwrap_or(1).max(1));
 
@@ -606,12 +655,72 @@ pub fn assign(
 
     // 10. NonUnique policy.
     let n_features = candidates.len() as i128;
-    if multimapping && cfg.nonunique == NonUnique::None {
+    if multimapping && mapping_rejected(cfg) {
         stats.alignment_not_unique += 1;
         return Assignment {
             status: AssignmentStatus::AlignmentNotUnique,
             contributions: Vec::new(),
             multimapped: false,
+        };
+    }
+    if filters.multimapping_policy.is_some() || filters.assignment_policy.is_some() {
+        let assignment = filters.assignment_policy.unwrap_or({
+            if filters.assign_to_all {
+                if filters.fractional {
+                    FeatureAssignmentPolicy::Fractional
+                } else {
+                    FeatureAssignmentPolicy::All
+                }
+            } else {
+                match cfg.nonunique {
+                    NonUnique::None => FeatureAssignmentPolicy::None,
+                    NonUnique::All => FeatureAssignmentPolicy::All,
+                    NonUnique::Fraction => FeatureAssignmentPolicy::Fractional,
+                    NonUnique::Random => FeatureAssignmentPolicy::Random,
+                }
+            }
+        });
+        let ambiguous = n_features > 1;
+        if ambiguous {
+            stats.ambiguous += 1;
+        }
+        let mapping_divisor = if matches!(
+            filters.multimapping_policy,
+            Some(MultimappingPolicy::Fractional | MultimappingPolicy::Loci)
+        ) {
+            nh_effective
+        } else {
+            1
+        };
+        let contributions = match assignment {
+            FeatureAssignmentPolicy::None if ambiguous => Vec::new(),
+            FeatureAssignmentPolicy::Random => {
+                let picked = random_pick(&fragment.qname, cfg.seed, candidates.len());
+                vec![(candidates[picked].0, SCALE / mapping_divisor)]
+            }
+            other => {
+                let divisor = mapping_divisor
+                    * if other == FeatureAssignmentPolicy::Fractional {
+                        n_features
+                    } else {
+                        1
+                    };
+                candidates
+                    .iter()
+                    .map(|(fid, _)| (*fid, SCALE / divisor))
+                    .collect()
+            }
+        };
+        let status = if contributions.is_empty() {
+            AssignmentStatus::Ambiguous
+        } else {
+            stats.assigned += 1;
+            AssignmentStatus::Assigned
+        };
+        return Assignment {
+            status,
+            contributions,
+            multimapped: htseq_multimapped,
         };
     }
     // HTSeq 2.0.5 `_update_feature_set_counts` counts a multi-feature
@@ -676,6 +785,14 @@ pub fn assign(
         contributions,
         multimapped: htseq_multimapped,
     }
+}
+
+fn mapping_rejected(cfg: &CountingConfig) -> bool {
+    cfg.filters
+        .multimapping_policy
+        .map_or(cfg.nonunique == NonUnique::None, |policy| {
+            policy == MultimappingPolicy::None
+        })
 }
 
 /// Whether one record's strand is consistent with a feature under a
