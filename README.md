@@ -1,6 +1,6 @@
 # kira-count
 
-`kira-count` counts alignment records (SAM/BAM reads, reads, or fragments) against genomic
+`kira-count` counts alignment records (SAM/BAM/CRAM alignments, reads or fragments) against genomic
 annotations (GTF, GFF3, BED, SAF). It assigns each counting unit to annotated features using
 exact interval set operations, with HTSeq-count- and featureCounts-compatible interfaces and a
 versioned binary annotation index (KCI).
@@ -15,12 +15,12 @@ them.
 ## Scope
 
 * Alignment input: SAM text and BAM (BGZF), including stdin (`-`). BAM decoding is lazy —
-  only refID, POS, FLAG, MAPQ, CIGAR, mate fields, TLEN and the `NH`/`CB`/`UB` tags and long CIGARs in `CG` are
+  only refID, POS, FLAG, MAPQ, CIGAR, mate fields, TLEN and the `NH`/`HI`/`RG`/`CB`/`UB` tags and long CIGARs in `CG` are
   decoded; SEQ/QUAL bytes are never materialized.
 * Annotation input: GTF, GFF3, BED (3/6/12 columns), Subread SAF; gzip-decompressed
   transparently; chromosome-name alias tables apply to every annotation format, including
   BED, and to `index` (`--alias-map` is baked into the KCI).
-* Counting units: alignment, read (all records with a QNAME), or fragment (paired records;
+* Counting units: alignment, read (template and mate end), or fragment (paired records;
   the default).
 * Overlap resolution: `union`, `intersection-strict`, `intersection-nonempty` (HTSeq-count
   modes), computed with elementary-interval set arithmetic over annotated segments, not
@@ -37,7 +37,7 @@ them.
 * Determinism: results are identical across thread counts; multimapping picks are seeded;
   counters merge in a fixed worker order; fixed-point arithmetic is exact.
 
-Out of scope (not implemented): CRAM, indexed BAM/BAI/CSI region queries, single-cell/UMI
+Out of scope: single-cell/UMI
 deduplication (`CB`/`UB` are parsed but unused), HDF5/H5AD output, transcript-level
 quantification.
 
@@ -126,7 +126,7 @@ kira-count benchmark --records 1000000
 
 Runs the counting pipeline on synthetic data and reports throughput. This measures this
 machine's synthetic pipeline only; it is not a comparative benchmark against any other tool
-(no such comparison has been executed, see Status).
+(see Validation).
 
 ## Formats
 
@@ -140,7 +140,7 @@ machine's synthetic pipeline only; it is not a comparative benchmark against any
 * **GTF/GFF3**: 9-column text, 1-based inclusive, attributes parsed as `key "value";` (GTF)
   or `key=value;` (GFF3). Malformed attribute text is an error, never silently dropped.
 * **BED**: 3, 6 or 12 columns, already 0-based half-open. BED12 block structure becomes the
-  feature's covered blocks. `.bed` file names map to BED6 (with required name/score/strand).
+  feature's covered blocks. `.bed` files accept BED3 with generated coordinate identifiers.
 * **SAF**: Subread SAF `GeneID Chr Start End Strand`, 1-based inclusive.
 * **KCI**: versioned binary annotation index, little-endian with an endianness mark, section
   directory with per-section CRC32, content and parameter FNV-1a fingerprints, and a bin
@@ -173,38 +173,31 @@ cargo clippy --all-targets --all-features -- -D warnings
   so the portable binary runs on any x86-64 or aarch64 host.
 * The `mmap` feature (memmap2) is optional and off by default.
 
-## Status / deferred (honesty contract)
+## Input selection and interoperability
 
-This README and the docs describe **implemented behavior of the source code**, not validated
-results. The following have **NOT been executed or verified** in this repository and are
-explicitly deferred:
+Native `count` and `run` accept named CRAM files via the default `hts` feature
+and kira-bam. Provide the matching FASTA with `--reference`. A BAM query
+requires its BAI or CSI index and alignment units. Records are selected by
+overlap with the inclusive region and assigned using their complete CIGAR.
 
-* Differential correctness tests against HTSeq-count, featureCounts, GenSum, RustQC,
-  summarizeOverlaps or STAR on real or synthetic shared inputs.
-* Real public RNA-seq datasets.
-* Comparative benchmarks, throughput or speedup claims against any other tool.
-* MultiQC / DESeq2 / edgeR / Scanpy / Seurat smoke tests.
-* Fuzz execution beyond the proptest suite checked in.
-* aarch64/NEON runtime verification (developed and tested on x86-64 only).
-* AVX-512 (not implemented).
-* CRAM, single-cell/UMI counting, `expr.bin`, HDF5/H5AD.
-* BAI/CSI indexed queries (alignment input is read end-to-end, not by region).
-* Single-pass multi-feature counting (`--count gene,exon` in one pass; only one feature
-  family is supported).
-* Persistent Genomic Maps (PGM) indices.
-* `RUSTFLAGS=-Ctarget-cpu=native` builds.
-* Official nf-core pipeline acceptance.
-* Published Docker image or Bioconda package.
-* Spec's Rust 1.100.1 toolchain (effective stable is 1.100.0; treat 1.100.1 as a CI-matrix
-  target only).
+```sh
+kira-count count --bam reads.cram --reference genome.fa --annotation genes.gtf
+kira-count count --bam reads.bam --region chr1:100-200 --unit alignment --annotation genes.gtf
+kira-count count --bam a.bam --bam b.bam --annotation genes.gtf --out-format mtx-bundle --output counts-dir
+```
 
-No Cell Ranger, velocyto, STARsolo or alevin-fry equivalence is claimed. `kira-count` is not
-an equivalent of Salmon, kallisto or RSEM: it does exactly alignment-to-feature assignment.
+See [matrix export](docs/MATRIX_EXPORT.md) for sample and barcode axes and
+[workflow examples](docs/COUNT_WORKFLOW_EXAMPLES.md) for validated sample identities.
+Use `--multimapping` and `--assignment` to control the two sources of ambiguity
+separately. Missing NH, secondary records and discordant pairs have explicit policies.
 
-Consulted reference versions: HTSeq-count 2.0.5 documentation (latest 2.1.2), Subread /
-featureCounts 2.1.1, noodles-bam 0.101.0 / noodles-bgzf 0.55.0 / noodles-sam 0.96.0, and the
-SAM/BAM specification (samtools.github.io/hts-specs). Compatibility means mirroring the
-documented defaults of those versions; it does not assert observed output equality.
+## Validation
+
+[Reference comparisons](docs/COMPATIBILITY.md) cover shared synthetic inputs,
+including splice junctions, secondary alignments, paired fragments and fractional
+weights. The suite checks named counts and complete summary tables. Biological
+accuracy on a new dataset depends on library layout, the reference, annotation
+and alignment tags. See [limitations](docs/KNOWN_LIMITATIONS.md).
 
 ## License
 

@@ -1,19 +1,9 @@
-"""Run the kira-count `htseq` profile on the bundled fixtures.
+"""Run the htseq profile on the bundled single-end SAM fixture.
 
-REQUIRED external tool: `kira-count` itself (default: the
-``target/release/kira-count`` binary built from this repository). The
-reference tool HTSeq-count 2.0.5 is also REQUIRED for a true differential
-run (override with ``--htseq-command``) but was NOT available in this
-environment, so this script was NOT executed and no comparison result is
-recorded here.
-
-The script is deterministic: it reads only ``tests/fixtures/reads.sam`` and
-``tests/fixtures/genes.gtf``, runs the mirror of HTSeq-count 2.0.5 defaults
-(``-r pos -s yes -m union -a 10 -t exon -i gene_id``), and writes the count
-table to a scratch directory. No network access is needed.
-
-Usage (NOT run here):
-    python scripts/differential/run_htseq.py --out-dir bench-out/htseq
+Use --htseq-command to supply a trusted local reference command.
+The featureCounts command must create reference_counts.tsv and its summary
+in --out-dir. HTSeq writes its reference table to standard output.
+Use reference_suite.py for the complete pinned comparison suite.
 """
 
 from __future__ import annotations
@@ -57,6 +47,8 @@ def main() -> int:
         help="after both tables exist, compare them with compare_counts.py",
     )
     args = parser.parse_args()
+    if args.compare and not args.htseq_command:
+        parser.error("--compare requires --htseq-command")
 
     if not READS.is_file() or not ANNOTATION.is_file():
         print(f"missing fixtures under {REPO_ROOT / 'tests' / 'fixtures'}", file=sys.stderr)

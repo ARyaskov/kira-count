@@ -74,3 +74,56 @@ jobs:
           cargo +"$RUST_VERSION" install cargo-audit --version 0.23.0 --locked
       - name: Check Cargo.lock against RustSec
         run: cargo +"$RUST_VERSION" audit --file Cargo.lock
+
+  differential:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.11'
+      - name: Install pinned reference implementations
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The reference profile targets the HTSeq 2.0.5 NumPy 1.x ABI.
+          python -m pip install --only-binary=:all: HTSeq==2.0.5 numpy==1.26.4 pysam==0.24.1
+          mkdir -p "$RUNNER_TEMP/ref"
+          cd "$RUNNER_TEMP/ref"
+          for package in subread-2.1.1-h577a1d6_0 bedtools-2.31.1-h13024bc_3; do
+            curl --retry 3 -fsSLO "https://conda.anaconda.org/bioconda/linux-64/$package.tar.bz2"
+          done
+          echo 'e1a558c1d213e670b37b45200522e98c56103616f05cef728d38f6e303e5cad9  subread-2.1.1-h577a1d6_0.tar.bz2' | sha256sum -c -
+          echo 'd8b7aef31be37da761a87e1263ea00d62b67134b546f018067786aa6d3dccfac  bedtools-2.31.1-h13024bc_3.tar.bz2' | sha256sum -c -
+          tar xjf subread-*.tar.bz2 bin/featureCounts
+          tar xjf bedtools-*.tar.bz2 bin/bedtools
+          echo "$RUNNER_TEMP/ref/bin" >> "$GITHUB_PATH"
+      - name: Compare labeled counts and assignment summaries
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          cargo +"$RUST_VERSION" build --locked
+          python -m unittest discover -s scripts/differential
+          python scripts/differential/reference_suite.py --kira-bin target/debug/kira-count
+
+  downstream:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Check matrix imports and report discovery
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python -m pip install scanpy==1.13.1 multiqc==1.35
+          cargo +"$RUST_VERSION" run --locked --example export_mex -- "$RUNNER_TEMP/mex"
+          python scripts/smoke/scanpy_seurat.py "$RUNNER_TEMP/mex" --consumer scanpy
+          cargo +"$RUST_VERSION" run --locked --bin kira-count -- featurecounts \
+            -a tests/fixtures/genes.gtf -o "$RUNNER_TEMP/genes.tsv" \
+            tests/fixtures/reads.sam tests/fixtures/workflow_second.sam
+          multiqc "$RUNNER_TEMP/genes.tsv.summary" -o "$RUNNER_TEMP/report"
+          test -s "$RUNNER_TEMP/report/multiqc_data/multiqc_featurecounts.txt"

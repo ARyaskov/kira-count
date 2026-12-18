@@ -1,121 +1,56 @@
 # Known limitations
 
-Every gap in the honesty contract plus observed limitations of the
-implementation. Each item states what happens today, not what might be
-added later. Items marked **Deferred** are listed in `docs/ROADMAP.md`
-and `README.md` as explicitly not executed or not implemented.
+## Evidence and scope
 
-## Honesty-contract gaps (unverified or absent)
+The [reference suite](COMPATIBILITY.md) checks synthetic alignments and
+annotations. It does not estimate accuracy on a cohort, validate a reference
+assembly or establish equivalence to every version of the reference tools.
+The GenSum, RustQC, summarizeOverlaps, STAR, UMI-tools and alevin-fry
+interfaces have no corresponding differential result here. There is no
+official nf-core acceptance or published package implied by the examples.
 
-1. **No differential tests were executed.** Not against HTSeq-count 2.0.5,
-   featureCounts 2.1.1, GenSum, RustQC, summarizeOverlaps, STAR
-   GeneCounts, bedtools, alevin-fry, UMI-tools or samtools. Compatibility
-   claims mean documented-default mirroring only
-   (`docs/COMPATIBILITY.md`).
-2. **No real public RNA-seq dataset was processed.** All accessions in
-   `docs/BENCHMARKS.md` are PLANNED placeholders.
-3. **No comparative benchmark, throughput or speedup claim is backed.**
-   The only measured number (~625,606 records/sec, `benchmark --records
-   2000`, single run, SYNTHETIC data) supports no comparison with
-   anything.
-4. **No MultiQC / DESeq2 / edgeR / Scanpy / Seurat smoke test.** Output
-   shapes are intended to be consumable; none was ever consumed by those
-   tools.
-5. **No fuzz execution** beyond the checked-in proptest suite.
-6. **aarch64/NEON: compile-only, never run.** Developed and tested on
-   x86-64 only; the NEON path is architecturally always-present on
-   aarch64 but has never executed on ARM hardware.
-7. **AVX-512: not implemented.**
-8. **CRAM: unsupported.** SAM text and BGZF BAM only.
-9. **Single-cell / UMI counting: unsupported.** `CB`/`UB` tags are parsed
-   but unused; no deduplication, no per-barcode matrices.
-10. **`expr.bin` and HDF5/H5AD output: not implemented.**
-11. **BAI/CSI indexed queries: unsupported.** Alignment input is always
-    read end-to-end; no region queries.
-12. **Long BAM CIGARs require the standard `CG:B,I` encoding.** Malformed placeholders, lengths, and operation lists are rejected.
-13. **Single-pass multi-feature counting: unsupported.** `run --count
-    gene,exon` fails with an explicit "deferred" error (one family per
-    pass; tested behavior).
-14. **PGM indices: not implemented.**
-15. **`target-cpu=native` builds: never built or measured.** SIMD stays
-    runtime-detected; no compile-time target features.
-16. **Official nf-core acceptance: none.** Never submitted or reviewed.
-17. **Published Docker / Bioconda artifacts: none exist.**
-18. **Rust 1.100.1: not installed.** Effective stable is 1.100.0;
-    1.100.1 is a CI-matrix target only. `rust-version = 1.100.0`.
-19. **No equivalence claims** with Cell Ranger, velocyto, STARsolo,
-    alevin-fry, Salmon, kallisto or RSEM — the tool does exactly
-    alignment-to-feature assignment.
+## Inputs
 
-## Observed implementation limitations
+- Use BGZF BAM or plain SAM. A named CRAM file requires the `hts` feature.
+  Provide the same reference FASTA used for encoding. CRAM stdin, CRAM
+  region queries, uncompressed BAM and gzip SAM are outside this interface.
+- A BAI or CSI query selects whole alignments. It cannot reconstruct missing
+  mates and other loci, so it requires `--unit alignment`.
+- Headerless SAM uses the annotation dictionary. Check contig names,
+  aliases and assembly separately. Names alone cannot prove assembly identity.
+- BAM alignment blocks have a 64 MiB safety limit. Long CIGAR records
+  require standard CG encoding. Alignment geometry must agree with SEQ
+  when present. Paired records require a usable template name.
+- The KCI index keeps normalized geometry and group identity. Original GFF3
+  attributes and parent links cannot be reconstructed from that file.
+  Reading a memory-mapped file still builds owned query structures.
 
-20. **Raw uncompressed BAM is explicitly unsupported.** A stream starting
-    with `BAM\1` (not BGZF-wrapped) is rejected with "uncompressed BAM is
-    not supported; BGZF-compressed BAM required"
-    (`src/alignment.rs::from_detected`).
-21. **gzip ANNOTATION is supported, but gzip SAM alignment input is not.**
-    Annotation and alias-table files are transparently MultiGzDecoder'd;
-    on the alignment side, any `0x1f 0x8b` leading bytes are treated as
-    BAM, so a gzip of SAM text is misread as (malformed) BAM and fails.
-    Pipe SAM through `samtools view -b` or uncompress it.
-22. **BGZF decompression is single-threaded.** Record decoding and
-    counting parallelize, but the noodles-bgzf stream itself has one
-    decompression path; a dense BAM's decode stage is a serial front
-    end.
-23. **`--memory-limit` is a pairing budget.** It caps each external-memory partition
-    for `--order pos/unsorted`, or the nominal size of the QNAME validation set for
-    `--order name`. Decoded records, the index, and worker counters are outside this budget.
-24. **`--order name` requires contiguous QNAME groups.** If a name recurs or validation
-    exhausts its budget, a file input can be reopened for external grouping. Stdin cannot
-    be replayed; use `--order unsorted` to collate such a stream.
-25. **GTF attribute escaping is minimal.** Backslash escapes inside
-    quoted values are kept as-is (`shortcut:` in `src/annotation.rs`);
-    escaped quotes or tabs inside attribute values would be misparsed.
-    Malformed attribute text is an error, never silently dropped.
-26. **`write_mtx` fills a single Counter column.** One counter occupies
-    column 1 regardless of the barcode list length (`shortcut:` in
-    `src/output.rs`); per-barcode single-cell matrices need per-barcode
-    counters, and mtx output for multiple inputs is rejected with an
-    explicit error.
-27. **featureCounts `.summary` categories that our stats cannot
-    distinguish are reported as 0.** `Unassigned_FragmentLength`,
-    `Unassigned_Duplicate`, `Unassigned_Secondary` and
-    `Unassigned_NonSplit` are always 0 (folded into flag-filter
-    counters), rather than invented. A MultiQC report built from this
-    file shows those buckets empty by design.
-28. **Multi-input mtx is unsupported** (explicit error; use tsv/csv).
-29. **KCI stores no attributes or parent links.** Only group id, strand
-    and exon blocks survive; anything else must be re-derived from the
-    original annotation.
-30. **`summary.json` / `pipeline_step.json` schemas are provisional.**
-    The final KIRA schemas were unavailable; keys/shapes may change.
-31. **No separate gene-name column in MEX `features.tsv`** (name repeats
-    the id); format layout only, no Cell Ranger equivalence.
-32. **Fractional `--frac-overlap` uses the full query span** (M+I+S+=+X,
-    including soft clips) per the documented `Filters` semantics — a
-    deliberate definition, but one that other tools may define
-    differently; unverified against any of them.
-33. **No peak-memory measurement.** `summary.json`'s
-    `peak_memory_bytes` is `null` unless a caller measures it; it is
-    never invented.
-34. **SIMD kernels are unit-verified but not connected to production
-    queries.** The AVX2 overlap filter (`src/simd.rs`) passes its
-    scalar-equivalence unit tests, but `FeatureIndex::query` calls only
-    the scalar entry lists; wiring is deferred until profiling justifies
-    it, and no speedup is claimed.
-35. **KCI `bins` are stored but never consumed.** The `bins` section is
-    written, CRC-checked and structurally validated, but
-    `to_feature_index` and `FeatureIndex::query` do not read it
-    (queries use the prefix max-end ranges instead). Forward
-    compatibility only; no correctness impact.
+## Counting
 
-## `shortcut:` debt ledger
+- One annotation family is counted per pass. The program assigns reads
+  and fragments to features. It does not infer transcript abundance,
+  correct cell barcodes or collapse UMIs. CB and UB tags are carried as data.
+- Without NH and HI, alternative alignments can be ambiguous. Use strict
+  policies where the aligner promises those tags. A missing NH is reported
+  separately. No policy can reconstruct alignments omitted upstream.
+- Fractional weights are truncated to multiples of 1e-9 per contribution.
+  The summary exposes a bound on the total loss. Use integer counts when a
+  downstream method requires them.
+- The native feature fraction uses merged feature length. The featureCounts
+  compatibility flag applies to individual annotation intervals. Pair and
+  flag precedence outside the regression cases can vary by reference version.
 
-The actual `shortcut:` comments in `src/`, verbatim locations:
+## Resources and formats
 
-| Location | Limit | Upgrade trigger |
-|---|---|---|
-| `src/annotation.rs:220` | GTF attribute values keep backslash escapes as-is | when escaped quotes or tabs appear in real inputs |
-| `src/output.rs:459` | a single Counter fills column 1 only; per-barcode sc matrices need per-barcode counters | when the single-cell pipeline lands |
-
-No `ponytail:`-style older markers exist in `src/`.
+- The memory setting is a working budget, not an RSS ceiling. See the
+  [resource model](ARCHITECTURE.md). A single inseparable template can
+  exceed the grouping budget. Name-ordered input requires contiguous names.
+  Files can be replayed on validation failure but stdin cannot.
+- KCI v1 bins narrow the candidate range. SIMD kernels are tested separately
+  and do not accelerate the production index query. No AVX-512 path exists.
+- Bulk Matrix Market columns represent samples. MEX barcode columns require
+  caller-supplied per-barcode counts. HDF5, H5AD and expr.bin are not native
+  outputs. See [matrix export](MATRIX_EXPORT.md).
+- Output replacement stages related files and rolls back ordinary write
+  errors. Separate filesystem renames cannot give an atomic multi-file
+  snapshot to concurrent readers or protect against a power loss.

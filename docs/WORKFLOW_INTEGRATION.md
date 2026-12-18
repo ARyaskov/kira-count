@@ -1,10 +1,8 @@
 # Workflow integration
 
-How kira-count output plugs into pipelines. **Everything downstream in
-this document is unexecuted**: no Nextflow or Snakemake run, no MultiQC,
-DESeq2, edgeR, Scanpy or Seurat smoke test was performed. This page
-describes *shapes* of files the tool emits and how a pipeline would
-consume them.
+See [the executable examples](COUNT_WORKFLOW_EXAMPLES.md) for Nextflow,
+Snakemake and downstream validation commands. The examples use two samples
+with distinct gene counts and verify output identity after execution.
 
 ## Output files of `kira-count run`
 
@@ -18,7 +16,7 @@ Consumers should wait for a successful process exit before opening the outputs.
 | File | Content |
 |---|---|
 | `DIR/counts.tsv` | native table: `feature\t<sample>...` header row (sample labels are the input paths in CLI order), one row per feature sorted by id; fractional fixed-point totals when `--fraction` is active, plain integers otherwise |
-| `DIR/summary.json` | run summary, fixed key order: `tool_version`, `inputs`, `annotation_fingerprint`, `profile`, `counting_unit`, `total_records`, `total_units`, `assigned`, `unassigned`, `ambiguous`, `multimapping`, `output_paths`, `runtime_ms`, `peak_memory_bytes` (null when unknown, never invented), `warnings` |
+| `DIR/summary.json` | run summary, fixed key order: `tool_version`, `inputs`, `annotation_fingerprint`, `profile`, `counting_unit`, `total_records`, `total_units`, `assigned`, `unassigned`, `ambiguous`, `multimapping`, `filtered`, `missing_nh`, `assigned_weight`, `rounding_loss_upper_bound`, `output_paths`, `runtime_ms`, `peak_memory_bytes` (null when unknown, never invented), `warnings` |
 | `DIR/pipeline_step.json` | `{"step":"count","version":"<version>","status":"ok","outputs":[...]}` |
 
 **PROVISIONAL SCHEMA WARNING:** the final KIRA schemas were unavailable
@@ -37,82 +35,32 @@ parse `summary.json` leniently and treat unknown keys as ignorable.
 The binary is a plain process step: inputs = alignment file(s) +
 annotation (or a prebuilt `.kci` index), outputs = the three files above.
 
-Nextflow-style example (illustrative, never executed against nf-core):
-
-```groovy
-process KIRA_COUNT {
-    input:
-    path bam
-    path annotation
-    output:
-    path "counts/*"
-    script:
-    """
-    kira-count run --bam ${bam} --annotation ${annotation} --out-dir counts/
-    """
-}
-```
-
-Snakemake-style example (illustrative, never executed):
-
-```python
-rule kira_count:
-    input: bam="aligned/{sample}.bam", ann="genes.gtf"
-    output: counts="counts/{sample}/counts.tsv",
-            summary="counts/{sample}/summary.json",
-            step="counts/{sample}/pipeline_step.json"
-    shell:
-        "kira-count run --bam {input.bam} --annotation {input.ann} "
-        "--out-dir counts/{wildcards.sample}"
-```
-
-For a prebuilt index shared across samples:
-
-```python
-rule index_annotation:
-    input: ann="genes.gtf"
-    output: idx="genes.kci"
-    shell: "kira-count index --annotation {input} --output {output}"
-```
-
-`count --index genes.kci` is byte-equivalent to `count --annotation
-genes.gtf` on the same annotation (verified by a CLI test); the index
-path is the caching optimization for repeated runs.
+The checked-in Nextflow example supports resume. The Snakemake example
+declares all three output files per sample. Run the output verifier after
+either workflow to check the exact counts, summary and completion record.
 
 ## MultiQC
 
-The `featurecounts` subcommand writes `counts.txt` with the
-featureCounts `# Program:` header and a `counts.txt.summary` with the
-MultiQC-friendly `Status/<sample>` rows (`Assigned`,
-`Unassigned_Ambiguity`, ...). **A MultiQC smoke test has NOT been
-executed.** Additionally, four summary categories our stats cannot
-distinguish (FragmentLength, Duplicate, Secondary, NonSplit) are written
-as 0 rather than invented — see `KNOWN_LIMITATIONS.md`; a MultiQC plot
-built from those rows would show those buckets as empty-by-design.
+The featureCounts table has a companion `.summary` with 14 categories.
+The R import script checks the sample labels and requires a parsed MultiQC
+featureCounts data file for this input format. Unsupported split-only
+filter categories remain zero.
 
-## DESeq2 / edgeR
+## DESeq2 and edgeR
 
-The count tables are plain integer gene × sample matrices, which is the
-shape DESeq2/edgeR import. **Neither tool has been run against kira-count
-output.** Nothing here asserts DESeq2/edgeR compatibility beyond the file
-shape; in particular multimapping, fractional-weight and ambiguous
-accounting behavior differs between counters and has never been compared
-with HTSeq-count or featureCounts numerically.
+Use raw integer tables with explicit sample metadata. The smoke script
+checks exact values, labels and library sums. Native two-sample counts
+were imported by DESeq2 and edgeR. The checks establish import fidelity.
+They do not validate a biological design, normalization or inference.
 
-## Scanpy / Seurat
+## Scanpy and Seurat
 
-`write_mex_dir` emits a 10x-MEX-style directory (`matrix.mtx(.gz)`,
-`features.tsv` as `id\tid\tGene Expression`, `barcodes.tsv(.gz)`) —
-format layout only, features as rows, barcodes as columns, 1-based
-indices. **Caveats, all real:**
-
-- There is exactly **one** data column: the single Counter fills column 1
-  (`shortcut:` in `src/output.rs`); per-barcode single-cell matrices are
-  not supported and mtx output for multiple inputs is an explicit error.
-- The features table has no separate gene-name column (name repeats id).
-- **No Cell Ranger equivalence is claimed**, and no Scanpy/Seurat run has
-  ever read this output. Whether `scanpy.read_10x_mtx` or Seurat's
-  `Read10X` accept it is untested.
+Use `write_mex_dir_multi` for a supplied integer counter per barcode.
+The gene identifier is repeated as the feature name. Both plain and
+compressed matrices are supported. The serialization test reads back a
+nonsquare matrix with kira-scio. Seurat also imported plain and compressed
+MEX outputs. Bulk samples use a separate [labeled matrix bundle](MATRIX_EXPORT.md).
+Neither export infers cell identities from bulk samples.
 
 ## nf-core-style conventions
 

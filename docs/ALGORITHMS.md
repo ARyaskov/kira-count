@@ -2,7 +2,7 @@
 
 The data structures and algorithms actually implemented in this crate, with their costs.
 Where a cost is stated, it is the analytic bound of the implementation shown; no performance
-was measured on real workloads (see the Status section of README.md).
+was measured on real workloads (see VALIDATION.md).
 
 ## 1. Elementary-interval (breakpoint) set operations
 
@@ -10,8 +10,8 @@ was measured on real workloads (see the Status section of README.md).
 without per-base iteration.
 
 **Construction.** Let `R = {r_1..r_k}` be the read's aligned blocks and, for each feature
-`i`, `F_i = {s_1..s_m}` its annotated segments (an exon list merged across isoforms and
-chromosomes). Take the sorted, deduplicated set of all endpoints
+`i`, `F_i = {s_1..s_m}` its annotated segments (an exon list merged across isoforms on
+one reference). Take the sorted, deduplicated set of all endpoints
 
 ```
 B = sort_unique({ start(r), end(r) for r in R } ∪ { start(s), end(s) for s in F_i, all i })
@@ -47,11 +47,11 @@ elementary intervals is bounded by breakpoints, not by read/genome length.
 block entries sorted by `(start, end, feature_id)`, plus `prefix_max_end[i]` = maximum `end`
 over entries `0..=i` (nondecreasing by construction).
 
-**Query** (a candidate lookup for interval `q`): binary search for the first entry with
-`start >= q.start`; scan left while `prefix_max_end[j] >= q.start` to find the earliest entry
-that can still overlap `q`; scan right while `starts[i] < q.end`, keeping entries that
-actually overlap. The prefix maximum prunes whole prefixes whose every entry ends before
-`q.start`, so the scan visits only entries whose *ancestor range* can overlap `q`.
+**Query.** For each covered block, binary search the prefix maxima for the
+first end greater than the query start. Find the first start at or beyond
+the query end within the validated bin range. Scan between the bounds and
+retain true overlaps. Union mode avoids building elementary intervals.
+Merged lengths are cached per feature across all reference sequences.
 
 **Cost.** `O(log n)` to locate plus `O(t)` for the `t` entries in the overlap range. Memory
 is `3·n` machine words of entries + `n` words of prefix maxima per chromosome (plus the
@@ -66,28 +66,16 @@ bin.
 
 ## 3. External hash partitioning (fragment grouping)
 
-`pairing` groups records by QNAME. For `--order pos` and `--order unsorted` (mates may be far
-apart or unknown), memory is bounded by **hash partitioning**:
+The producer buffers length-prefixed QNAME frames. Inputs fitting the
+collation budget need no temporary files. Larger streams spill by hash to
+64 initial partitions. Oversized partitions split recursively. A template
+cannot be divided across leaves. Each leaf is grouped by name and sorted
+before resolving read group, mate end and locus. Initial routing costs
+O(N). Each extra level reads and writes the records it splits.
 
-1. **Pass 1 (write).** Every record is encoded as a length-prefixed frame (`u32` payload
-   length + payload, little-endian; payload sanity cap 64 MiB so a corrupt length cannot
-   trigger a huge allocation) and appended to one of **64 temporary files** selected by
-   `fnv1a(QNAME) mod 64`. All records with the same QNAME land in the same partition.
-2. **Pass 2 (read).** Each partition is loaded one at a time into a
-   `HashMap<QNAME, Vec<AlignmentRecord>>`; groups are emitted in sorted-QNAME order; the map
-   is dropped before the next partition is loaded.
-
-**Bounded memory.** Peak working set is the largest partition plus one in-memory map; the
-`--memory-limit` value caps each partition's buffer. Nothing is discarded: `record_counts()`
-reports records read vs placed into fragments and the two must be equal after a full drain,
-otherwise a warning is recorded. Orphans, cross-chromosome pairs and unmapped mates group by
-QNAME exactly like any other record; TLEN is never substituted for mate alignment blocks.
-
-**Cost.** Two sequential I/O passes (`O(N)` records written + read), `O(1)` partition
-routing per record, `O(P log P)` sort per partition for ordered emission. For
-`--order name` groups stream one at a time while an exact set checks whether a name has
-appeared before. If that set exceeds its budget or detects a reopened group, a file input
-is retried with external grouping. Alignment-unit counting streams without grouping.
+With `--order name`, a set verifies contiguity. A repeat or exhausted
+validation budget triggers a full retry for a reopenable input. Alignment
+units bypass grouping. See [resource allocation](ARCHITECTURE.md).
 
 ## 4. Fixed-point fractional accumulation (i128, SCALE = 1e9)
 
@@ -97,10 +85,10 @@ All weights are fixed-point integers: `1.0 == SCALE = 1_000_000_000` stored in `
   **multiplicative weight** `SCALE / n` under HTSeq `--nonunique fraction` (the `NH` tag
   does not divide), and `SCALE / (n · nh)` under the featureCounts-style `--fraction` path.
 * The division is exact only when `n · nh` divides `SCALE`; otherwise the remainder is
-  dropped (truncation), which biases totals downward by at most one count unit. There is no
+  dropped (truncation), which loses less than 1e-9 count per truncated contribution. There is no
   floating-point renormalization.
 * `Counter` keeps two vectors: `integer: Vec<u64>` for full-weight (`== SCALE`)
-  contributions and `fractional: Vec<i128>` for partial weights. Totals are
+  contributions and `fractional: Vec<i128>` allocated lazily for partial weights. Totals are
   `integer·SCALE + fractional`, rendered by `fmt_fixed` as an exact decimal with trailing
   zeros trimmed (no floating point anywhere in formatting).
 
@@ -153,10 +141,9 @@ per read block:
   `-C target-feature`, no feature-gated build), so one binary starts and runs on any
   x86-64 host without AVX2 and any aarch64 host.
 
-**Cost.** AVX2 processes 4 intervals per compare-pair, `O(⌈n/4⌉)` lane operations vs `O(n)`
-scalar compares, on the same asymptotics. **No speedup was measured** — the aarch64 path was
-never executed on this host (x86-64) and no comparative benchmark exists; the module states
-this explicitly and the numbers must come from future measured runs, not these docs.
+The portable scalar path is the numerical reference. The production index
+query uses the sorted interval range directly. SIMD dispatch tests exercise
+the available hardware separately.
 
 ## Cost summary
 
@@ -165,7 +152,7 @@ this explicitly and the numbers must come from future measured runs, not these d
 | Elementary-interval resolve | `O(p log p + p·(k + Σ m_i))` | `O(p)` | 1 |
 | Index query (prefix max end) | `O(log n + t)` | `4n` words/chromosome | — |
 | KCI bin narrowing | range lookup per bin | `≤ 1` u64 per entry | — |
-| Hash partitioning | `O(N)` routing, 2 I/O passes | largest partition (+map) | 2 (1 for `name`) |
+| Hash partitioning | `O(N)` routing per level | largest partition (+map) | depends on spill depth |
 | Fixed-point accumulation | `O(1)` per contribution | `n` u64 + `n` i128 | — |
 | FNV-1a fingerprint | `O(bytes)` | `O(1)` | 1 |
 | AVX2 filter | `O(⌈n/4⌉)` lane ops, guarded | `O(1)` registers | — |

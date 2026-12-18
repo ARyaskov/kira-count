@@ -1,20 +1,9 @@
-"""Run the kira-count `featurecounts` profile on the bundled fixtures.
+"""Run the featurecounts profile on the bundled single-end SAM fixture.
 
-REQUIRED external tool: `kira-count` itself (default: the
-``target/release/kira-count`` binary). A true differential run additionally
-requires featureCounts 2.1.1 (override with ``--featurecounts-command``),
-which was NOT available in this environment; therefore this script was NOT
-executed and no comparison result is recorded here.
-
-Deterministic: reads only ``tests/fixtures/reads.sam`` and
-``tests/fixtures/genes.gtf`` and runs the mirror of featureCounts 2.1.1
-defaults (``-p -s 0 -t exon -g gene_id``; primary alignments only is
-opt-in here via ``--primary``, diverging from featureCounts' on-by-default
-filter). No
-network access is needed.
-
-Usage (NOT run here):
-    python scripts/differential/run_featurecounts.py --out-dir bench-out/featurecounts
+Use --featurecounts-command to supply a trusted local reference command.
+The featureCounts command must create reference_counts.tsv and its summary
+in --out-dir. HTSeq writes its reference table to standard output.
+Use reference_suite.py for the complete pinned comparison suite.
 """
 
 from __future__ import annotations
@@ -46,6 +35,8 @@ def main() -> int:
     )
     parser.add_argument("--compare", action="store_true")
     args = parser.parse_args()
+    if args.compare and not args.featurecounts_command:
+        parser.error("--compare requires --featurecounts-command")
 
     if not READS.is_file() or not ANNOTATION.is_file():
         print(f"missing fixtures under {REPO_ROOT / 'tests' / 'fixtures'}", file=sys.stderr)
@@ -56,13 +47,11 @@ def main() -> int:
     cmd = [
         str(args.kira_bin),
         "featurecounts",
-        "-p",
         "-s", "0",
         "-t", "exon",
         "-g", "gene_id",
         "-a", str(ANNOTATION),
         "-o", str(counts_path),
-        "--countReadPairs",
         str(READS),
     ]
     subprocess.run(cmd, check=True)
@@ -70,6 +59,8 @@ def main() -> int:
 
     if args.featurecounts_command:
         reference_path = args.out_dir / "reference_counts.tsv"
+        reference_path.unlink(missing_ok=True)
+        Path(str(reference_path) + ".summary").unlink(missing_ok=True)
         subprocess.run(
             args.featurecounts_command,
             shell=True,
@@ -78,10 +69,13 @@ def main() -> int:
         )
         print(f"reference table written to {reference_path}")
         if args.compare:
-            return subprocess.call(
-                [sys.executable, str(Path(__file__).with_name("compare_counts.py")),
-                 str(counts_path), str(reference_path)]
-            )
+            for suffix in ("", ".summary"):
+                result = subprocess.call([
+                    sys.executable, str(Path(__file__).with_name("compare_counts.py")),
+                    str(counts_path) + suffix, str(reference_path) + suffix,
+                ])
+                if result:
+                    return result
     else:
         print(
             "no reference tool given (--featurecounts-command); this was a "

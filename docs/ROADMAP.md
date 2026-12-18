@@ -1,11 +1,7 @@
 # Roadmap
 
-Phases as actually delivered. "Delivered" means implemented in this
-source tree and covered by the tests in `docs/VALIDATION.md`; deferred
-items are named with their concrete next step. **No differential
-comparison, real-dataset run or comparative benchmark has ever been
-executed** (see `VALIDATION.md`), so "delivered" never implies
-"validated against reference tools".
+See [validation](VALIDATION.md) for the current checks and
+[known limitations](KNOWN_LIMITATIONS.md) for unsupported inputs.
 
 ## Phase 1 — core counting (DELIVERED)
 
@@ -15,7 +11,7 @@ executed** (see `VALIDATION.md`), so "delivered" never implies
 - GTF, GFF3, BED (3/6/12), SAF annotation parsing with 1-based→0-based
   conversion at parse time; chromosome alias tables; transparent gzip
   annotation/alias input.
-- Counting units: alignment / read (QNAME) / fragment (paired).
+- Counting units: alignment / read (template and end) / fragment (paired).
 - Overlap modes union / intersection-strict / intersection-nonempty via
   elementary-interval set arithmetic.
 - HTSeq-count 2.0.5 and featureCounts 2.1.1 profile subcommands with
@@ -31,10 +27,9 @@ executed** (see `VALIDATION.md`), so "delivered" never implies
   input order preserved).
 - HTSeq-style output with the five special counters in fixed order.
 - featureCounts-style table (`# Program:` header, 1-based back-converted
-  spans, merged-exon Length) plus `.summary` (four indistinguishable
-  categories written as 0 — see `KNOWN_LIMITATIONS.md`).
+  spans, merged-exon Length) plus a 14-category `.summary`.
 - MatrixMarket coordinate output and 10x-MEX-style directory layout
-  (single-counter column; no Cell Ranger equivalence claim).
+  with separate sample and barcode interfaces.
 - gzip-compressed output variants; atomic writes everywhere.
 - `run` publishing `counts.tsv` + `summary.json` + `pipeline_step.json`
   (provisional KIRA schemas).
@@ -43,7 +38,7 @@ executed** (see `VALIDATION.md`), so "delivered" never implies
 
 ## Phase 3 — validation and packaging (DELIVERED)
 
-- 157 tests (148 lib + 9 CLI integration) passing under
+- Unit and integration tests under
   `cargo test --locked --all-features`, including the internal slow
   per-base oracle, proptest properties, SAM≡BAM, corrupted-input
   controlled errors, atomic-output behavior and KCI round-trip.
@@ -72,63 +67,25 @@ Delivered:
 - Corrupt-input hardening in the KCI parser (bounded counts before
   allocation).
 
-Deferred within phase 4 (next steps in parentheses):
+- Block-wise interval pruning, cached feature lengths and validated KCI bin
+  offsets. The production query remains scalar.
+- Buffered small inputs, recursively split spill partitions, batch assignment,
+  lazy fractional counters and parallel BGZF decompression.
 
-- **Measured SIMD speedups** — the scalar-vs-AVX2 equivalence is tested,
-  no speedup was measured (benchmark both backends over the same
-  candidate sets; only then record numbers in `BENCHMARKS.md`).
-- **PGO / profile-guided builds** (add a profile-data workflow and
-  rebuild with `-Cprofile-generate`/`-Cprofile-use`).
-- **AVX-512 paths** (extend `simd.rs` with an AVX-512VL backend behind
-  runtime detection once an AVX-512 host is available for testing).
-- **PGM (Persistent Genomic Maps) indices** (evaluate against the bin
-  index for annotation-update-heavy workloads).
-- **`target-cpu=native` builds** (build and measure; portable default
-  stays).
+## Phase 5 — differential validation and ecosystem
 
-## Phase 5 — differential validation and ecosystem (DEFERRED)
+The reference suite exercises featureCounts, HTSeq, bedtools and htslib on
+synthetic data. The next step is a versioned public dataset with a matched
+reference and annotation, stratified by read layout and ambiguity class.
+Track runtime, peak memory, temporary bytes and result hashes separately.
+Keep smoke checks for workflow engines and downstream matrix readers distinct
+from biological validation.
 
-Not started. Concrete next steps:
+## Phase 6 — expanded formats
 
-1. Commit the comparison harness scripts under `scripts/` (DONE: the
-   differential runners, `compare_counts.py`, benchmark and smoke
-   examples, plus the `fuzz/` targets, are committed but still
-   UNEXECUTED — no harness run or fuzz campaign has happened). Pin
-   HTSeq-count 2.0.5 and featureCounts 2.1.1, then run synthetic
-   shared-input differential tests first, then real datasets.
-2. Fill the `PLANNED-1..5` dataset slots in `docs/BENCHMARKS.md` with
-   real accessions and checksums; record repeats and variance.
-3. MultiQC smoke test on the `.summary` output; DESeq2/edgeR round-trip
-   on the count matrix.
-4. Scanpy/Seurat smoke test only if per-barcode MEX becomes a real
-   target (requires per-counter mtx first).
-5. Fuzz campaign (`cargo-fuzz`) over the KCI parser and annotation
-   parsers, beyond the proptest suite.
-6. aarch64/NEON runtime verification on real ARM hardware; scalar≡NEON
-   tests there.
-7. nf-core submission attempt (rnaseq module proposal) and
-   Docker/Bioconda packaging with versioned releases.
-8. Once the real KIRA schemas are published, freeze `summary.json` /
-   `pipeline_step.json` and remove the provisional-schema caveat.
-
-## Phase 6 — expanded feature scope (DEFERRED)
-
-Not started. Concrete next steps, in rough order of leverage:
-
-1. **CRAM input** (noodles-crate evaluation; keep the lazy-decode
-   discipline).
-2. **BAI/CSI indexed region queries** (noodles-csi/bam indexed reader;
-   requires deciding region-query semantics for fragment grouping).
-3. **Single-pass multi-feature counting** (`--count gene,exon`): one
-   index per family and one aggregation pass per family; currently a
-   multi-family request is an explicit "deferred" error (tested).
-4. **UMI-aware counting**: CB/UB parsing already happens; add
-   deduplication policies and per-barcode counters (unblocks real per-
-   barcode MEX output).
-5. **HDF5/H5AD and `expr.bin` outputs** (add `hdf5` writer behind a
-   feature flag; keep the atomic-write contract).
-6. **PGM indices** (if phase 4 evaluation favors them).
-
-Deliberately out of scope, permanently: probabilistic transcript
-quantification (Salmon/kallisto/RSEM territory) and any Cell Ranger /
-velocyto / STARsolo / alevin-fry equivalence.
+Native count and run support indexed BAM alignment queries and reference-backed
+CRAM files. Remaining possibilities include CRAM region access, multi-family
+counting, a mapped index layout and additional matrix encodings. A new index
+version should have a migration test and a demonstrated workload benefit.
+Single-cell quantification would require independent definitions of barcode
+correction, UMI deduplication and cell calling.

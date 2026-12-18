@@ -1,9 +1,4 @@
 //! Fuzz target: feed arbitrary bytes through the annotation parsers.
-//!
-//! Provided as a cargo-fuzz style example; NOT executed (no cargo-fuzz or
-//! nightly toolchain was available in the authoring environment). The
-//! invariant under test: `annotation::parse` must return `Err` on malformed
-//! bytes, never panic.
 
 #![no_main]
 

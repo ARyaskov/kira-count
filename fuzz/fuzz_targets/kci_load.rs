@@ -1,10 +1,4 @@
 //! Fuzz target: feed arbitrary bytes into the KCI index loader.
-//!
-//! Provided as a cargo-fuzz style example; NOT executed (no cargo-fuzz or
-//! nightly toolchain was available in the authoring environment). The
-//! invariant under test: `kci::load` must return `Err` on malformed bytes
-//! (magic, version, CRC32, fingerprint, bounded counts), never panic and
-//! never allocate from unvalidated lengths.
 
 #![no_main]
 

@@ -32,6 +32,22 @@ class CompareCountsTests(unittest.TestCase):
                 cmd += ["--tol", tol]
             return subprocess.run(cmd, check=False).returncode
 
+    def test_align_samples_by_name(self):
+        a = "feature\tA\tB\ng\t1\t2\n"
+        self.assertEqual(self.run_compare(a, "feature\tB\tA\ng\t2\t1\n"), 0)
+        self.assertEqual(self.run_compare(a, "feature\tB\tA\ng\t1\t2\n"), 1)
+        self.assertEqual(self.run_compare(a, a.replace("A", "X")), 1)
+
+    def test_invalid_identical_inputs_fail(self):
+        for data in ("a\tNaN", "a\tInf", "a\t-1", "a\t1\nb\t1\t2",
+                     "feature\tx\tx\na\t1\t2", "Status\ta\tb\nAssigned\t1"):
+            self.assertEqual(self.run_compare(data, data), 1)
+        for tol in ("NaN", "-1", "Inf"):
+            self.assertEqual(self.run_compare("a\t1", "a\t1", tol), 1)
+
+    def test_exact_large_integers(self):
+        self.assertEqual(self.run_compare("a\t9007199254740993", "a\t9007199254740992"), 1)
+
     def test_identical_multi_column_tables_match(self):
         table = "feature\tS1\tS2\nG1\t3\t4\nG2\t1\t2\n"
         self.assertEqual(self.run_compare(table, table), 0)

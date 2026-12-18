@@ -9,3 +9,5 @@ __pycache__/
 # cargo-fuzz scratch (targets are committed, corpora/artifacts are not)
 fuzz/corpus
 fuzz/artifacts
+
+/fuzz/target/

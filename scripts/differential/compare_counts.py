@@ -14,7 +14,7 @@ Supported table shapes:
   * featureCounts-style tables with a ``Geneid Chr Start End Strand
     Length <samples>`` header row.
 Only ``#`` comment lines and ONE header line (first cell ``Geneid`` or
-``feature``) are skipped; every other non-empty line must carry a full
+``feature`` or ``Status``) are skipped; every other non-empty line must carry a full
 numeric count vector, so malformed rows and duplicate feature ids fail
 the comparison instead of silently passing.
 
@@ -28,87 +28,96 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import csv
+from decimal import Decimal, InvalidOperation, localcontext
 import sys
 from pathlib import Path
 
 # Metadata prefix widths for header-bearing tables: featureCounts tables
 # carry six metadata columns (Geneid Chr Start End Strand Length); native
 # multi-sample tables carry one (`feature`).
-METADATA_WIDTHS = {"Geneid": 6, "feature": 1}
+METADATA_WIDTHS = {"Geneid": 6, "feature": 1, "Status": 1}
 
 
 class TableError(Exception):
     """Malformed input that must fail the comparison."""
 
 
-def read_table(path: Path) -> dict[str, list[float]]:
-    """Return feature-id -> full numeric count vector from a TSV."""
-    counts: dict[str, list[float]] = {}
-    # Width of the metadata prefix; None until a header line is seen.
-    metadata_width: int | None = None
-    with path.open("r", encoding="utf-8", newline="") as fh:
-        for line in fh:
-            stripped = line.rstrip("\n").rstrip("\r")
-            if not stripped or stripped.startswith("#"):
+def number(value: str) -> Decimal:
+    try:
+        n = Decimal(value)
+    except InvalidOperation as exc:
+        raise TableError(f"invalid number {value!r}") from exc
+    if not n.is_finite() or n < 0 or n.adjusted() > 1000 or n.as_tuple().exponent < -1000:
+        raise TableError(f"invalid count or tolerance {value!r}")
+    return n
+
+
+def read_table(path: Path) -> tuple[tuple[str, ...] | None, dict[str, tuple[Decimal, ...]]]:
+    """Keep sample identity, rejecting malformed tables even when both match."""
+    counts = {}
+    labels = None
+    start = 1
+    width = None
+    with path.open(encoding="utf-8") as fh:
+        for line_no, line in enumerate(fh, 1):
+            row = line.rstrip("\r\n")
+            if not row or row.startswith("#"):
                 continue
-            cols = next(csv.reader([stripped], delimiter="\t"))
-            if metadata_width is None and cols[0] in METADATA_WIDTHS:
-                # One header line pins the metadata prefix width.
-                metadata_width = METADATA_WIDTHS[cols[0]]
+            fields = row.split("\t")
+            feature = fields[0]
+            if width is None and feature in METADATA_WIDTHS:
+                start = METADATA_WIDTHS[feature]
+                names = fields[start:]
+                if not names or not all(names) or len(set(names)) != len(names):
+                    raise TableError(f"{path}: invalid or duplicate sample names")
+                order = sorted(range(len(names)), key=names.__getitem__)
+                labels = tuple(names[i] for i in order)
+                width = len(fields)
                 continue
-            start = metadata_width if metadata_width is not None else 1
-            cells = cols[start:]
-            if not cells:
-                raise TableError(
-                    f"{path}: feature {cols[0]!r} has no count column"
-                )
-            if cols[0] in counts:
-                raise TableError(f"{path}: duplicate feature {cols[0]!r}")
-            try:
-                counts[cols[0]] = [float(cell) for cell in cells]
-            except ValueError as error:
-                raise TableError(
-                    f"{path}: feature {cols[0]!r} has a non-numeric count: {error}"
-                ) from error
+            if width is None:
+                width = len(fields)
+                order = range(width - start)
+            if not feature or width <= start or len(fields) != width or feature in counts:
+                raise TableError(f"{path}:{line_no}: invalid row or duplicate feature {feature!r}")
+            counts[feature] = tuple(number(fields[start + i]) for i in order)
     if not counts:
         raise TableError(f"{path}: no data rows")
-    return counts
+    return labels, counts
+
+
+def compare(a: Path, b: Path, tol: str = "0") -> int:
+    labels_a, table_a = read_table(a)
+    labels_b, table_b = read_table(b)
+    if labels_a != labels_b:
+        raise TableError(f"sample names differ: {labels_a} vs {labels_b}")
+    tolerance = number(tol)
+    mismatches = 0
+    with localcontext() as context:
+        context.prec = 2010
+        for feature in sorted(set(table_a) | set(table_b)):
+            va, vb = table_a.get(feature), table_b.get(feature)
+            if (va is None or vb is None or len(va) != len(vb)
+                    or any(abs(x - y) > tolerance for x, y in zip(va, vb))):
+                print(f"MISMATCH {feature}: {a.name}={va} {b.name}={vb}")
+                mismatches += 1
+    if mismatches:
+        print(f"{mismatches} mismatching feature(s)")
+        return 1
+    print(f"OK: {len(table_a)} feature(s) identical within tolerance {tolerance}")
+    return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("a", type=Path)
     parser.add_argument("b", type=Path)
-    parser.add_argument("--tol", type=float, default=0.0,
-                        help="absolute tolerance per count (default 0)")
+    parser.add_argument("--tol", default="0", help="absolute tolerance per count")
     args = parser.parse_args()
-
     try:
-        table_a = read_table(args.a)
-        table_b = read_table(args.b)
-    except TableError as error:
+        return compare(args.a, args.b, args.tol)
+    except (OSError, TableError) as error:
         print(f"ERROR {error}", file=sys.stderr)
         return 1
-
-    mismatches = 0
-    for feature in sorted(set(table_a) | set(table_b)):
-        va = table_a.get(feature)
-        vb = table_b.get(feature)
-        differs = (
-            va is None
-            or vb is None
-            or len(va) != len(vb)
-            or any(abs(x - y) > args.tol for x, y in zip(va, vb))
-        )
-        if differs:
-            print(f"MISMATCH {feature}: {args.a.name}={va} {args.b.name}={vb}")
-            mismatches += 1
-    if mismatches:
-        print(f"{mismatches} mismatching feature(s)")
-        return 1
-    print(f"OK: {len(table_a)} feature(s) identical within tolerance {args.tol}")
-    return 0
 
 
 if __name__ == "__main__":

@@ -1994,199 +1994,333 @@ mod tests {
         assert_eq!(a.status, AssignmentStatus::NotAligned);
     }
 
-    /// Independent slow oracle: per-base feature sets, linear feature
-    /// scan. Supports union/intersection modes and unstranded counting
-    /// only; exotic filters are covered by targeted unit tests above.
+    /// Independent exhaustive oracle for small unstranded fragments. It
+    /// expands CIGARs and annotations to named reference positions,
+    /// calculates overlap by set cardinality and computes rational weights.
     mod oracle {
         use super::*;
+        use crate::cigar::CigarOp;
 
-        fn per_base_candidates(
-            read: &[Interval],
-            features: &[(u32, &[Interval])],
-            mode: OverlapMode,
-        ) -> Vec<u32> {
-            let mut merged = read.to_vec();
-            merge_segments(&mut merged);
-            let mut sets: Vec<BTreeSet<u32>> = Vec::new();
-            for block in &merged {
-                for position in block.start..block.end {
-                    let covered: BTreeSet<u32> = features
-                        .iter()
-                        .filter(|(_, segments)| {
-                            segments
-                                .iter()
-                                .any(|s| s.start <= position && position < s.end)
-                        })
-                        .map(|(fid, _)| *fid)
-                        .collect();
-                    sets.push(covered);
+        type Position<'a> = (&'a str, u64);
+        type NamedWeights = BTreeMap<String, i128>;
+
+        /// Decode reference-covered positions and query length without
+        /// invoking the production CIGAR block or span algorithms.
+        fn read_positions<'a>(
+            record: &AlignmentRecord,
+            header: &'a Header,
+        ) -> (BTreeSet<Position<'a>>, usize) {
+            let mut covered = BTreeSet::new();
+            let mut query = 0;
+            let mut position = record.pos.expect("mapped position");
+            let chr = header.ref_names[record.ref_id.expect("mapped reference") as usize].as_str();
+            for &(op, length) in &record.cigar.as_ref().expect("CIGAR").0 {
+                match op {
+                    CigarOp::M | CigarOp::Eq | CigarOp::X => {
+                        for _ in 0..length {
+                            covered.insert((chr, position));
+                            position += 1;
+                            query += 1;
+                        }
+                    }
+                    CigarOp::N | CigarOp::D => position += u64::from(length),
+                    CigarOp::I | CigarOp::S => query += length as usize,
+                    CigarOp::H | CigarOp::P => {}
                 }
             }
-            match mode {
-                OverlapMode::Union => sets
-                    .into_iter()
-                    .flatten()
-                    .collect::<BTreeSet<u32>>()
-                    .into_iter()
-                    .collect(),
-                OverlapMode::IntersectionStrict => {
-                    let mut iter = sets.into_iter();
-                    let Some(first) = iter.next() else {
-                        return Vec::new();
-                    };
-                    iter.fold(first, |acc, s| {
-                        acc.intersection(&s).copied().collect::<BTreeSet<u32>>()
-                    })
-                    .into_iter()
-                    .collect()
-                }
-                OverlapMode::IntersectionNonempty => {
-                    let mut iter = sets.into_iter().filter(|s| !s.is_empty());
-                    let Some(first) = iter.next() else {
-                        return Vec::new();
-                    };
-                    iter.fold(first, |acc, s| {
-                        acc.intersection(&s).copied().collect::<BTreeSet<u32>>()
-                    })
-                    .into_iter()
-                    .collect()
-                }
-            }
+            (covered, query)
         }
 
-        /// Oracle assignment for small synthetic data (unstranded).
-        /// Chromosome-aware: only features on the fragment's references
-        /// are considered.
-        pub fn oracle_assign(
+        pub(super) fn oracle_assign(
             frag: &Fragment,
             features: &[FeatureRecord],
-            chroms: &[String],
-            mode: OverlapMode,
-            assign_to_all: bool,
-            fractional: bool,
-        ) -> (AssignmentStatus, BTreeSet<String>) {
-            let mut blocks = Vec::new();
-            let mut chroms_seen: BTreeSet<String> = BTreeSet::new();
-            for record in &frag.records {
-                if SamFlags(record.flag).unmapped() || record.pos.is_none() {
+            header: &Header,
+            cfg: &CountingConfig,
+        ) -> (AssignmentStatus, NamedWeights, bool, u64) {
+            let mapped: Vec<_> = frag
+                .records
+                .iter()
+                .filter(|r| r.flag & 4 == 0 && r.pos.is_some())
+                .collect();
+            if mapped.is_empty() {
+                return (AssignmentStatus::NotAligned, BTreeMap::new(), false, 0);
+            }
+            let nh = mapped.iter().filter_map(|r| r.nh).max().unwrap_or(1);
+            let mapping = cfg
+                .filters
+                .multimapping_policy
+                .expect("explicit mapping policy");
+            if nh > 1 && mapping == MultimappingPolicy::None {
+                return (
+                    AssignmentStatus::AlignmentNotUnique,
+                    BTreeMap::new(),
+                    false,
+                    0,
+                );
+            }
+
+            // Annotation ID is the feature identity, even if a group has
+            // multiple overlapping records or spans different references.
+            let mut feature_bases: BTreeMap<&str, BTreeSet<Position<'_>>> = BTreeMap::new();
+            for feature in features {
+                let positions = feature_bases.entry(feature.group_id.as_str()).or_default();
+                for block in &feature.blocks {
+                    positions
+                        .extend((block.start..block.end).map(|pos| (feature.chr.as_str(), pos)));
+                }
+            }
+            let mut read_bases: BTreeSet<Position<'_>> = BTreeSet::new();
+            let reads: Vec<_> = mapped.iter().map(|r| read_positions(r, header)).collect();
+            for (positions, _) in &reads {
+                read_bases.extend(positions.iter().copied());
+            }
+            let query_bases: usize = reads.iter().map(|(_, length)| length).sum();
+            let mut union = BTreeSet::new();
+            let mut intersection: Option<BTreeSet<&str>> = None;
+            for position in &read_bases {
+                let covered: BTreeSet<_> = feature_bases
+                    .iter()
+                    .filter(|(_, bases)| bases.contains(position))
+                    .map(|(id, _)| *id)
+                    .collect();
+                union.extend(covered.iter().copied());
+                if cfg.mode == OverlapMode::IntersectionNonempty && covered.is_empty() {
                     continue;
                 }
-                if let Some(cigar) = &record.cigar {
-                    blocks.extend(
-                        cigar
-                            .aligned_blocks(record.pos.expect("checked"))
-                            .expect("blocks"),
-                    );
-                }
-                if let Some(ref_id) = record.ref_id
-                    && let Some(name) = chroms.get(ref_id as usize)
+                intersection = Some(match intersection.take() {
+                    Some(current) => current.intersection(&covered).copied().collect(),
+                    None => covered,
+                });
+            }
+            let hits = if cfg.mode == OverlapMode::Union {
+                union
+            } else {
+                intersection.unwrap_or_default()
+            };
+            let mut eligible = BTreeMap::new();
+            for id in hits {
+                let feature = &feature_bases[id];
+                let covered = read_bases.intersection(feature).count();
+                let read_covered: usize = reads
+                    .iter()
+                    .map(|(positions, _)| positions.intersection(feature).count())
+                    .sum();
+                if covered < cfg.filters.min_overlap_bases as usize
+                    || (read_covered as f64)
+                        < cfg.filters.min_read_overlap_fraction * query_bases as f64
+                    || (covered as f64)
+                        < cfg.filters.min_feature_overlap_fraction * feature.len() as f64
                 {
-                    chroms_seen.insert(name.clone());
+                    continue;
                 }
+                eligible.insert(id.to_string(), covered);
             }
-            if blocks.is_empty() {
-                return (AssignmentStatus::NotAligned, BTreeSet::new());
+            if cfg.filters.largest_overlap
+                && let Some(largest) = eligible.values().copied().max()
+            {
+                eligible.retain(|_, overlap| *overlap == largest);
             }
-            merge_segments(&mut blocks);
-            let named: Vec<(u32, Vec<Interval>)> = features
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| chroms_seen.contains(&f.chr))
-                .map(|(i, f)| (i as u32, f.blocks.clone()))
+            if eligible.is_empty() {
+                return (AssignmentStatus::NoFeature, BTreeMap::new(), false, 0);
+            }
+            let assignment = cfg
+                .filters
+                .assignment_policy
+                .expect("explicit assignment policy");
+            let ambiguous = eligible.len() > 1;
+            if ambiguous && assignment == FeatureAssignmentPolicy::None {
+                return (AssignmentStatus::Ambiguous, BTreeMap::new(), true, 0);
+            }
+            let denominator = match mapping {
+                MultimappingPolicy::Fractional | MultimappingPolicy::Loci => i128::from(nh),
+                _ => 1,
+            } * match assignment {
+                FeatureAssignmentPolicy::Fractional => eligible.len() as i128,
+                FeatureAssignmentPolicy::All | FeatureAssignmentPolicy::None => 1,
+                FeatureAssignmentPolicy::Random => unreachable!("random is tested separately"),
+            };
+            let loss = if SCALE % denominator == 0 {
+                0
+            } else {
+                eligible.len() as u64
+            };
+            let weights = eligible
+                .into_keys()
+                .map(|id| (id, SCALE / denominator))
                 .collect();
-            let refs: Vec<(u32, &[Interval])> =
-                named.iter().map(|(fid, v)| (*fid, v.as_slice())).collect();
-            let hits = per_base_candidates(&blocks, &refs, mode);
-            if hits.is_empty() {
-                return (AssignmentStatus::NoFeature, BTreeSet::new());
-            }
-            if hits.len() > 1 && !assign_to_all {
-                return (AssignmentStatus::Ambiguous, BTreeSet::new());
-            }
-            let groups: BTreeSet<String> = hits
-                .iter()
-                .map(|fid| features[*fid as usize].group_id.clone())
-                .collect();
-            let _ = fractional;
-            (AssignmentStatus::Assigned, groups)
+            (AssignmentStatus::Assigned, weights, ambiguous, loss)
         }
+    }
+
+    fn assert_matches_oracle(
+        records: &[FeatureRecord],
+        index: &FeatureIndex,
+        header: &Header,
+        frag: &Fragment,
+        cfg: &CountingConfig,
+    ) {
+        let (status, weights, ambiguous, loss) = oracle::oracle_assign(frag, records, header, cfg);
+        let mut stats = Stats::default();
+        let actual = assign(frag, index, header, cfg, &mut stats);
+        let actual_weights: BTreeMap<_, _> = actual
+            .contributions
+            .iter()
+            .map(|(fid, weight)| (index.feature_ids[*fid as usize].clone(), *weight))
+            .collect();
+        assert_eq!(actual.status, status, "fragment {frag:?}, config {cfg:?}");
+        assert_eq!(actual_weights, weights, "fragment {frag:?}, config {cfg:?}");
+        assert_eq!(stats.total_units, 1);
+        assert_eq!(stats.total_records, frag.records.len() as u64);
+        assert_eq!(stats.assigned, u64::from(!weights.is_empty()));
+        assert_eq!(stats.ambiguous, u64::from(ambiguous));
+        assert_eq!(
+            stats.no_feature,
+            u64::from(status == AssignmentStatus::NoFeature)
+        );
+        assert_eq!(
+            stats.alignment_not_unique,
+            u64::from(status == AssignmentStatus::AlignmentNotUnique)
+        );
+        assert_eq!(stats.rounding_loss_upper_bound, loss);
     }
 
     #[test]
     fn slow_oracle_agrees_with_assign() {
         let records = vec![
-            feature("A", "chr0", Strand::Unknown, vec![iv(0, 50), iv(70, 120)]),
-            feature("B", "chr0", Strand::Unknown, vec![iv(40, 90)]),
-            feature("C", "chr1", Strand::Unknown, vec![iv(0, 40)]),
+            feature("A", "chr0", Strand::Unknown, vec![iv(1, 9), iv(11, 18)]),
+            feature("B", "chr0", Strand::Unknown, vec![iv(2, 8)]),
+            feature("C", "chr0", Strand::Unknown, vec![iv(4, 10)]),
+            feature("A", "chr0", Strand::Unknown, vec![iv(5, 11)]),
+            feature("A", "chr1", Strand::Unknown, vec![iv(1, 5)]),
+            feature("D", "chr1", Strand::Unknown, vec![iv(3, 12)]),
         ];
         let index = FeatureIndex::build(&records).expect("index");
-        let header = header_for(&index);
-        let reads: Vec<Fragment> = [
-            // Inside A only.
-            (0, Some(10u64), "30M"),
-            // Spanning A's two exons through the intron.
-            (0, Some(10u64), "40M20N40M"),
-            // Overlapping A and B.
-            (0, Some(45u64), "20M"),
-            // Outside everything.
-            (0, Some(200u64), "20M"),
-            // chr1 gene.
-            (1, Some(5u64), "20M"),
-            // Adjacent to everything.
-            (0, Some(120u64), "10M"),
-            // Two-record fragment inside A.
-            (0, Some(10u64), "10M"),
+        // Header order intentionally differs from index order.
+        let header = Header {
+            ref_names: vec!["chr1".into(), "absent".into(), "chr0".into()],
+        };
+        let mut reads = [
+            (2, 4, "3M"),
+            (2, 1, "2M2I2M2N2M"),
+            (2, 9, "3S3M2D2M"),
+            (2, 20, "3M"),
+            (0, 5, "2M"),
+            (1, 4, "4M"),
         ]
         .into_iter()
-        .enumerate()
-        .map(|(i, (ref_id, pos, cigar))| {
+        .map(|(chr, start, cigar)| {
             fragment(
-                &format!("r{i}"),
-                vec![record(&format!("r{i}"), 0, Some(ref_id), pos, cigar)],
+                "read",
+                vec![record("read", 0, Some(chr), Some(start), cigar)],
             )
         })
-        .chain([fragment(
-            "pair",
-            vec![
-                record("pair", 0x1, Some(0), Some(10), "20M"),
-                record("pair", 0x1 | 0x40, Some(0), Some(75), "20M"),
-            ],
-        )])
-        .collect();
-
-        for mode in [
-            OverlapMode::Union,
-            OverlapMode::IntersectionStrict,
-            OverlapMode::IntersectionNonempty,
-        ] {
-            for assign_to_all in [false, true] {
-                for fractional in [false, true] {
-                    let mut cfg = native();
-                    cfg.mode = mode;
-                    cfg.filters.assign_to_all = assign_to_all;
-                    cfg.filters.fractional = fractional;
-                    for frag in &reads {
-                        let mut stats = Stats::default();
-                        let actual = assign(frag, &index, &header, &cfg, &mut stats);
-                        let (status, groups) = oracle::oracle_assign(
-                            frag,
-                            &records,
-                            &index.chromosomes,
-                            mode,
-                            assign_to_all,
-                            fractional,
-                        );
-                        assert_eq!(actual.status, status, "frag {frag:?} mode {mode:?}");
-                        if status == AssignmentStatus::Assigned {
-                            let actual_groups: BTreeSet<String> = actual
-                                .contributions
-                                .iter()
-                                .map(|(fid, _)| index.feature_ids[*fid as usize].clone())
-                                .collect();
-                            assert_eq!(actual_groups, groups, "frag {frag:?} mode {mode:?}");
+        .collect::<Vec<_>>();
+        // Different-feature intersection on different references, unknown
+        // reference coverage, and overlapping mates on the same reference.
+        for (left, right, a, b) in [(0, 2, 5, 4), (1, 2, 1, 4), (2, 2, 3, 5)] {
+            reads.push(fragment(
+                "pair",
+                vec![
+                    record("pair", 0x41, Some(left), Some(a), "3M"),
+                    record("pair", 0x81, Some(right), Some(b), "3M"),
+                ],
+            ));
+        }
+        let cases = [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5)];
+        for frag in reads {
+            for nh in [1, 2, 3] {
+                let mut frag = frag.clone();
+                for record in &mut frag.records {
+                    record.nh = Some(nh);
+                }
+                for mode in [
+                    OverlapMode::Union,
+                    OverlapMode::IntersectionStrict,
+                    OverlapMode::IntersectionNonempty,
+                ] {
+                    for mapping in [
+                        MultimappingPolicy::None,
+                        MultimappingPolicy::All,
+                        MultimappingPolicy::Fractional,
+                        MultimappingPolicy::Loci,
+                    ] {
+                        for assignment in [
+                            FeatureAssignmentPolicy::None,
+                            FeatureAssignmentPolicy::All,
+                            FeatureAssignmentPolicy::Fractional,
+                        ] {
+                            for (read, feature) in cases {
+                                let cfg = CountingConfig {
+                                    mode,
+                                    filters: Filters {
+                                        multimapping_policy: Some(mapping),
+                                        assignment_policy: Some(assignment),
+                                        min_read_overlap_fraction: read,
+                                        min_feature_overlap_fraction: feature,
+                                        ..Filters::default()
+                                    },
+                                    ..CountingConfig::default()
+                                };
+                                assert_matches_oracle(&records, &index, &header, &frag, &cfg);
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn randomized_two_reference_assignments_match_per_base_oracle() {
+        // Reproducible small cases with varying overlap, strand-independent
+        // feature identity, paired geometry and weighted assignment.
+        let mut state = 0x5a17_4bc3_92f1_8241u64;
+        let mut draw = |bound: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) % bound
+        };
+        for _ in 0..256 {
+            let mut records = Vec::new();
+            for i in 0..8 {
+                let chr = if draw(2) == 0 { "chr0" } else { "chr1" };
+                let start = draw(16);
+                let end = start + draw(8) + 1;
+                records.push(feature(
+                    &format!("G{}", i % 3),
+                    chr,
+                    Strand::Unknown,
+                    vec![iv(start, end)],
+                ));
+            }
+            let index = FeatureIndex::build(&records).expect("index");
+            let header = Header {
+                ref_names: vec!["chr1".into(), "chr0".into(), "absent".into()],
+            };
+            let mut left = record("pair", 0x41, Some(draw(3) as u32), Some(draw(16)), "2M1I2M");
+            let mut right = record("pair", 0x81, Some(draw(3) as u32), Some(draw(16)), "2M2N2M");
+            let nh = draw(3) as u32 + 1;
+            left.nh = Some(nh);
+            right.nh = Some(nh);
+            let frag = fragment("pair", vec![left, right]);
+            for mode in [
+                OverlapMode::Union,
+                OverlapMode::IntersectionStrict,
+                OverlapMode::IntersectionNonempty,
+            ] {
+                let cfg = CountingConfig {
+                    mode,
+                    filters: Filters {
+                        multimapping_policy: Some(MultimappingPolicy::Fractional),
+                        assignment_policy: Some(FeatureAssignmentPolicy::Fractional),
+                        min_overlap_bases: draw(5),
+                        min_read_overlap_fraction: draw(3) as f64 / 2.0,
+                        min_feature_overlap_fraction: draw(3) as f64 / 2.0,
+                        largest_overlap: draw(2) == 0,
+                        ..Filters::default()
+                    },
+                    ..CountingConfig::default()
+                };
+                assert_matches_oracle(&records, &index, &header, &frag, &cfg);
             }
         }
     }

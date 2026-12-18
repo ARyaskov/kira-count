@@ -57,13 +57,13 @@ For each alignment input (one `count_reader` call per input, sequentially):
 
 ```
 file/stdin
-  └─ Reader (SAM text or BAM/BGZF; single-threaded decode)
+  └─ Reader (SAM, BAM/BGZF, indexed BAM or CRAM)
        └─ pairing::fragment_source          (QNAME grouping; external-memory
-       │                                     64-partition spill for pos/unsorted)
+       │                                     memory buffer with recursive spill)
             └─ main thread: producer loop
                  │   Fragment (or per-record units when --unit alignment)
                  ▼
-             sync_channel::<Fragment>(1024)        (bounded backpressure)
+             sync_channel::<Vec<Fragment>>(4)        (bounded backpressure)
                  ▼
              N worker threads, each with its own Counter, assigning
              fragments against the immutably shared FeatureIndex,
@@ -77,9 +77,9 @@ file/stdin
 
 Properties:
 
-* **Bounded parallelism**: `--threads` workers each own a `Counter`; no locks are held
+* **Bounded parallelism**: workers each own a `Counter`; no locks are held
   during assignment because the index and config are immutable for the run.
-* **Bounded channel**: `sync_channel(1024)` applies backpressure; the producer blocks
+* **Bounded channel**: `sync_channel(4)` applies backpressure; the producer blocks
   rather than growing memory.
 * **Determinism**: weights are exact fixed-point integers and counters merge in a fixed
   worker-index order, so results are identical for any thread count. `--seed` fixes
@@ -87,17 +87,16 @@ Properties:
 * **Provenance**: the annotation source is fingerprinted (FNV-1a for `.kci`, file hash for
   direct annotation) and reported with the run.
 
-## What is single-threaded today
+## Resource allocation
 
-* **BGZF/BAM decoding** — the BGZF reader inflates one block stream; background
-  decompression is single-threaded, so compressed BAM input is bounded by single-stream
-  inflate throughput regardless of `--threads`.
-* **Annotation parsing and index building** — one pass, one thread.
-* **The pairing producer** — record reading, partitioning/spill and fragment emission run on
-  the main thread.
-* **Output writing** — one writer per output file, sequential.
+Regular BAM files can use parallel BGZF inflation. Decoder threads reduce
+the number of assignment workers. The producer batches up to 256 units, with
+an estimated byte threshold and a channel capacity of four batches. Workers
+reuse query buffers and header lookups. Fractional counters allocate on demand.
 
-Parallelism covers fragment assignment only. `--memory-limit` is an operational budget that
-caps each external-memory pairing partition (64 of them) or the nominal QNAME validation
-set for explicit name grouping. General heap use, memory-mapped index pages, and reader
-buffers are outside the budget.
+The working budget reserves half for encoded collation, one quarter for
+worker counters and one quarter for live batches. At least one unit and one
+counter must fit in process memory. Decoded groups, the annotation index,
+previous sample columns, reader buffers and allocator overhead are additional.
+Native and HTSeq CLI paths release the raw annotation rows after index creation.
+The public `run_count` API keeps them for callers needing feature metadata.

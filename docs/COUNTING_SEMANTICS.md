@@ -30,16 +30,17 @@ aligned blocks and `N` additionally marks a splice junction. Deletions and intro
 
 `--unit` decides which records form one counting unit:
 
-* **alignment** — every alignment record counts on its own; QNAME groups are split into
-  single-record units before assignment.
-* **read** — all records sharing a QNAME count as one unit (their covered blocks are
-  unioned).
-* **fragment** (default) — paired records count as one fragment; records grouped by QNAME
-  are counted as one unit.
+* **alignment** streams one record at a time.
+* **read** separates first and second ends within each QNAME and read group.
+* **fragment** combines mates within the same template and alignment locus.
+  Mate blocks come from CIGAR operations. TLEN is used only for length filters.
 
-Grouping is by equal QNAME only; adjacency is never evidence of pairing. TLEN is never
-substituted for mate alignment blocks — every record keeps its own CIGAR-derived blocks.
-Orphans, cross-chromosome pairs and unmapped mates group by QNAME like any other records.
+Read groups separate otherwise identical names. HI identifies alternative
+loci when available. Anonymous unpaired records remain separate. Anonymous
+paired records cannot be grouped reliably and cause an error.
+`--discordant` controls pairs on different references. Strict intersection
+requires coverage on every chromosome, whereas nonempty intersection ignores
+unannotated positions. The HTSeq profile scores single-end records independently.
 
 ## Feature grouping
 
@@ -77,11 +78,13 @@ special counter (HTSeq names):
    merged, is queried against the feature index and `resolve_mode` computes the hit set
    under `union` / `intersection-strict` / `intersection-nonempty`. Overlap bases per
    feature are summed across chromosomes.
-8. **Overlap thresholds** — `--min-overlap` (bases), `--frac-overlap` applied to both the
-   read fraction (overlap / total query span incl. soft clips and insertions, with a 1e-9
-   tolerance) and the feature fraction (overlap / feature length), `--largest-overlap`
-   (keeps **all** candidates tied at the maximum overlap — ties are not broken further),
-   `-O/--assign-all` (keep every overlapping feature). No survivor → `__no_feature`.
+8. **Overlap thresholds** use independent read and feature fractions.
+   `--frac-overlap` counts overlapping query bases per mate and divides by the
+   total query length including insertions and soft clips. The native
+   `--frac-overlap-feature` compares distinct covered positions with the merged
+   feature length across chromosomes. The featureCounts profile applies
+   `--fracOverlapFeature` to individual annotation intervals before grouping.
+   `--largest-overlap` preserves ties.
 9. **Deduplication** — multiple intervals of the same meta-feature count once (feature ids
    are already deduplicated by the index).
 10. **NonUnique / ambiguity policy** —
@@ -96,18 +99,18 @@ Otherwise the unit is assigned with the computed weight(s) (`stats.assigned`).
 
 ## Secondary and supplementary alignments
 
-There is no separate secondary-alignment mode: handling is governed **only** by
-`Filters.skip_secondary` / `Filters.skip_supplementary` (and `primary_only`,
-which drops both). With the default flags (`false`) those alignments are
-**retained** and counted like any other record — this approximates HTSeq's
-`score` behavior for secondary alignments and matches featureCounts 2.1.1,
-which has NO primary filter on by default (observed). `kira-count
-featurecounts --primary` excludes ONLY 0x100 secondary alignments (supplementary
-0x800 records are kept) and reports them in `Unassigned_Secondary`.
+Native `--secondary` and `--supplementary` accept `ignore` and `score`.
+The HTSeq profile ignores both classes by default. The corresponding
+controls are `--secondary-alignments` and `--supplementary-alignments`.
+The featureCounts profile keeps both classes by default. Its `--primary`
+excludes 0x100 secondary alignments and retains 0x800 supplementary records.
 
 ## Ambiguity vs alignment multiplicity
 
-Two independent notions, deliberately kept separate:
+Native `--multimapping` resolves loci and `--assignment` resolves features
+within a locus. `--multimapping loci` requires a positive NH and, when NH
+exceeds one, a positive HI. `--missing-nh` accepts include, exclude or error.
+The following legacy options are also supported.
 
 * **Feature ambiguity** — one unit overlaps several distinct meta-features. Default: the
   unit goes to `__ambiguous` and no feature gets it. `-O/--assign-all` (featureCounts
@@ -146,40 +149,31 @@ because similar option names do not share semantics:
 | Multimappers | `--nonunique none` | `--nonunique none`: NH>1 units are classified `Unassigned_MultiMapping` before feature assignment (observed featureCounts 2.1.1 behavior); secondary/supplementary records are kept unless `--primary` excludes 0x100 secondaries |
 | Multi-feature | `__ambiguous` | `-O` assigns to all; `--fraction` splits |
 
-Compatibility means mirroring the documented defaults of those versions; it does **not**
-assert observed output equality (no differential comparison has been executed — see
-README Status).
+The [comparison matrix](COMPATIBILITY.md) documents the specific shared
+fixtures and numerical tolerances.
 
 ## Fractional and multiplicative weights
 
-A unit assigned to `n` distinct features contributes a fixed-point weight per feature
-(`SCALE = 1e9`, `i128` arithmetic; the division is exact unless the denominator does not
-divide `SCALE`, in which case the remainder truncates — biasing downward by at most one
-count unit). Under `--nonunique fraction` (HTSeq 2.0.5 semantics) the weight is `SCALE / n`
-per overlapping feature: the alignment multiplicity `NH` never divides. Under
-featureCounts-style `--fraction` splitting the weight is `SCALE / (n · nh)`, where `nh`
-comes from the `NH` tag; missing `NH` acts as 1. Full-weight contributions
-(`weight == SCALE`) bump the integer vector; everything else the exact fixed-point vector.
+A full assignment contributes `SCALE = 1_000_000_000` fixed-point units.
+HTSeq fraction mode divides by the number of overlapping genes. In the
+featureCounts profile, `--fraction` uses NH with `-M`, the number of selected
+genes with `-O`, and their product when both flags are enabled. Missing NH
+is tracked separately and acts as one for this profile. Division truncates
+towards zero, losing less than 1e-9 count per inexact contribution.
 
-## Accounting invariants (and why sum(counts) ≠ assigned units)
+## Accounting invariants
 
-* Every record is accounted: pairing reports records read vs placed, and a mismatch warns.
-  Every unit ends in exactly one bucket: a feature contribution (integer or fractional
-  vector) or one special counter (`__no_feature`, `__ambiguous`, `__too_low_aQual`,
-  `__not_aligned`, `__alignment_not_unique`) or `stats.filtered`.
-* **Nevertheless, the sum of per-feature counts does not equal the number of assigned
-  units** when `-O` or fractional weighting is active, by design:
-  * with `-O` one unit contributes to **several** features — feature-side counts exceed the
-    number of units;
-  * with `--nonunique fraction` one unit's total weight 1 is **split** across features
-    (`SCALE / n` each); with featureCounts-style `--fraction` the weight is
-    `SCALE / (n·nh)` each — feature-side counts sum to the unit count only in exact
-    arithmetic, and truncation can shave up to one count unit overall;
-  * with `--nonunique all` one unit contributes full weight to every alignment's hit.
-  Conversely, units lost to `__ambiguous` / `__alignment_not_unique` reduce feature-side
-  sums below the unit count even in plain `-O`-free runs.
-* Fixed-point totals are exact for the weights actually granted; `fmt_fixed` renders them
-  without floating point.
+- In a run summary, `assigned + unassigned == total_units`. A positive
+  contribution qualifies as assigned. Filtered units are tracked separately.
+- Ambiguity and multiplicity describe the input or hit set. A unit can
+  contribute to several genes and still increment an ambiguity or HTSeq
+  special counter. These counters must not be added to assigned units as
+  if they were mutually exclusive categories.
+- `assigned_weight` is the sum of the fixed-point feature columns.
+  `rounding_loss_upper_bound` bounds the accumulated truncation error.
+  Multiple full assignments can increase the weight above the unit count.
+- The featureCounts summary has its own exclusive reason codes. There are
+  regression cases for duplicate, fragment length and secondary alignments.
 
 ## Set operations run over annotated segments
 

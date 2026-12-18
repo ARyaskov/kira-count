@@ -5,15 +5,28 @@ publish = false
 edition = "2024"
 
 [package.metadata]
-note = "cargo-fuzz style example targets; NOT built here (nightly unavailable)"
+cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "=0.4.13"
 
 [dependencies.kira-count]
 path = ".."
+default-features = false
 
-# Keep this crate OUT of the root workspace: it requires a nightly
-# toolchain to build with cargo-fuzz, which the root project must never
-# inherit. The empty [workspace] table below enforces that.
+# Isolate libFuzzer dependencies from the production workspace.
 [workspace]
+
+[[bin]]
+name = "annotation_parse"
+path = "fuzz_targets/annotation_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "kci_load"
+path = "fuzz_targets/kci_load.rs"
+test = false
+doc = false
+bench = false
