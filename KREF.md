@@ -25,3 +25,13 @@ alias table and source file fingerprint. Inspect these fields with `inspect`
 or read `annotation_provenance` in `run`'s `summary.json`. Builders and readers
 that predate v3 require an upgrade to use newly generated indexes. Indexes with no sequence
 identity evidence cannot satisfy strict reference checking.
+
+Use `--reference-verification sequences` with an original KREF annotation
+to verify the sequence identities for contigs carrying selected features.
+Use `--reference-verification semantic` to verify the entire KREF. Both levels
+also compare the alignment dictionary, and `--strict-reference` controls
+whether missing dictionary evidence is fatal. The default `dictionary`
+level can use a KREF-derived KCI. The enhanced levels require the sequence
+payload, which KCI does not store. The `run` command records the selected
+level, missing evidence and skipped dictionary entries in `summary.json`
+even with `--quiet`.

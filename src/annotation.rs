@@ -273,10 +273,45 @@ pub fn parse_with_group_policy(
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
 ) -> Result<Vec<FeatureRecord>> {
-    Ok(parse_with_dictionary(path, format, feature_type, group_by, alias, policy)?.records)
+    Ok(parse_with_dictionary(
+        path,
+        format,
+        feature_type,
+        group_by,
+        alias,
+        policy,
+        ReferenceVerification::Dictionary,
+    )?
+    .records)
 }
 
 pub(crate) type ReferenceDictionary = BTreeMap<String, SequenceIdentity>;
+
+/// Extent of verification performed on the KREF annotation payload.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum ReferenceVerification {
+    /// Match the stored reference dictionary against the alignment header.
+    #[default]
+    Dictionary,
+    /// Also verify sequence bytes on contigs with selected features.
+    Sequences,
+    /// Also run complete semantic verification of the KREF.
+    Semantic,
+    /// Validate available sequence identities before caching them in an index.
+    #[value(skip)]
+    IndexBuild,
+}
+
+impl ReferenceVerification {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Dictionary => "dictionary",
+            Self::Sequences => "sequences",
+            Self::Semantic => "semantic",
+            Self::IndexBuild => "index-build",
+        }
+    }
+}
 
 pub(crate) struct ParsedAnnotation {
     pub records: Vec<FeatureRecord>,
@@ -291,8 +326,9 @@ pub(crate) fn parse_with_dictionary(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
+    verify: ReferenceVerification,
 ) -> Result<ParsedAnnotation> {
-    parse_annotation(path, format, feature_type, group_by, alias, policy, false)
+    parse_annotation(path, format, feature_type, group_by, alias, policy, verify)
 }
 
 /// Validate the source sequence identities once before embedding them in an index.
@@ -304,7 +340,15 @@ pub(crate) fn parse_for_index(
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
 ) -> Result<ParsedAnnotation> {
-    parse_annotation(path, format, feature_type, group_by, alias, policy, true)
+    parse_annotation(
+        path,
+        format,
+        feature_type,
+        group_by,
+        alias,
+        policy,
+        ReferenceVerification::IndexBuild,
+    )
 }
 
 fn parse_annotation(
@@ -314,23 +358,25 @@ fn parse_annotation(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
-    _verify_identity: bool,
+    verify: ReferenceVerification,
 ) -> Result<ParsedAnnotation> {
     validate_group_policy(format, group_by, policy)?;
     let (records, dictionary) = match format {
         #[cfg(feature = "kref")]
         AnnotationFormat::Kref => {
-            let (records, dictionary) = parse_kref(
-                path,
-                feature_type,
-                group_by,
-                alias,
-                policy,
-                _verify_identity,
-            )?;
+            let (records, dictionary) =
+                parse_kref(path, feature_type, group_by, alias, policy, verify)?;
             (records, Some(dictionary))
         }
         format => {
+            if matches!(
+                verify,
+                ReferenceVerification::Sequences | ReferenceVerification::Semantic
+            ) {
+                return Err(Error::Config(
+                    "sequence or semantic verification requires a KREF annotation".into(),
+                ));
+            }
             let lines = read_lines(path)?;
             let records = match format {
                 AnnotationFormat::Gtf => parse_gtf(lines, feature_type, group_by, alias, policy),
@@ -1034,13 +1080,16 @@ fn parse_kref(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
-    verify_identity: bool,
+    verify: ReferenceVerification,
 ) -> Result<(Vec<FeatureRecord>, ReferenceDictionary)> {
     use kira_reference::annotation::Strand as RefStrand;
     let db = kira_reference::ReferenceDb::open_auto(path, 1 << 30)
         .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
     let dictionary = kref_dictionary(&db, alias)?;
-    if verify_identity && dictionary.values().any(|entry| entry.md5.is_some()) {
+    if verify == ReferenceVerification::Semantic
+        || (verify == ReferenceVerification::IndexBuild
+            && dictionary.values().any(|entry| entry.md5.is_some()))
+    {
         db.verify_with_level(kira_reference::VerificationLevel::Semantic)
             .map_err(|error| {
                 Error::Format(format!("{}: verify KREF source: {error}", path.display()))
@@ -1111,6 +1160,23 @@ fn parse_kref(
                 }
             }
         }
+    }
+    if verify == ReferenceVerification::Sequences {
+        // Counting records already use canonical alignment names. Resolve
+        // those names back to the original KREF sequence names.
+        let selected: BTreeSet<_> = records.iter().map(|row| row.chr.as_str()).collect();
+        let mut original_names = Vec::new();
+        for contig in db.contigs() {
+            let (original, _) = contig.map_err(kref_error)?;
+            let canonical = alias
+                .and_then(|table| table.get(original))
+                .unwrap_or(original);
+            if selected.contains(canonical) {
+                original_names.push(original);
+            }
+        }
+        db.verify_sequence_identities_for(&original_names)
+            .map_err(kref_error)?;
     }
     Ok((records, dictionary))
 }

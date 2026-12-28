@@ -323,3 +323,83 @@ fn repeated_tags_group_consistently_in_gtf_and_kref() {
         }
     }
 }
+
+#[test]
+fn reference_verification_can_check_selected_payload_and_report_under_quiet() {
+    let root = TestDirectory::new("kref-verification-levels");
+    let kref = root.0.join("genes.kref");
+    let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+    builder
+        .add_annotation(
+            &b"b\ttest\texon\t1\t3\t.\t+\t.\tgene_id \"geneB\";\n"[..],
+            Format::Gtf,
+        )
+        .unwrap();
+    let fasta = format!(">a\n{}\n>b\nCCCCCCCCCCCC\n", "A".repeat(65536));
+    builder.add_fasta(fasta.as_bytes()).unwrap();
+    builder.finish(&kref).unwrap();
+
+    let sam = root.0.join("reads.sam");
+    fs::write(
+        &sam,
+        "@SQ\tSN:b\tLN:12\nr\t0\tb\t1\t60\t3M\t*\t0\t0\tCCC\tIII\n",
+    )
+    .unwrap();
+    let run = |level: &str, output: &str| {
+        Command::new(env!("CARGO_BIN_EXE_kira-count"))
+            .args(["--quiet", "run", "--bam"])
+            .arg(&sam)
+            .arg("--annotation")
+            .arg(&kref)
+            .arg("--out-dir")
+            .arg(root.0.join(output))
+            .args(["--unit", "alignment", "--reference-verification", level])
+            .output()
+            .unwrap()
+    };
+    for level in ["dictionary", "sequences", "semantic"] {
+        let output = run(level, level);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let summary: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.0.join(level).join("summary.json")).unwrap())
+                .unwrap();
+        let report = &summary["reference_verification"];
+        assert_eq!(report["level"], level);
+        assert_eq!(
+            report["alignments"][0]["missing_evidence"],
+            serde_json::json!(["b"])
+        );
+        assert_eq!(
+            report["alignments"][0]["absent_from_alignment"],
+            serde_json::json!(["a"])
+        );
+        assert!(summary["warnings"].to_string().contains("lack LN or M5"));
+    }
+
+    let mut contents = fs::read(&kref).unwrap();
+    let a = contents
+        .windows(512)
+        .position(|bytes| bytes.iter().all(|&byte| byte == b'A'))
+        .unwrap();
+    contents[a] = b'T';
+    fs::write(&kref, &contents).unwrap();
+    let out = run("sequences", "selected");
+    assert!(out.status.success(), "{out:?}");
+    let out = run("semantic", "all");
+    assert!(!out.status.success(), "{out:?}");
+
+    // Corrupt the selected contig too. Header-only verification still works
+    // because it reads no bases, and selected sequence verification stops.
+    let b = contents[a..]
+        .windows(12)
+        .position(|bytes| bytes == b"CCCCCCCCCCCC")
+        .unwrap()
+        + a;
+    contents[b] = b'G';
+    fs::write(&kref, &contents).unwrap();
+    let out = run("dictionary", "header-only");
+    assert!(out.status.success(), "{out:?}");
+    let out = run("sequences", "bad-selected");
+    assert!(!out.status.success(), "{out:?}");
+}

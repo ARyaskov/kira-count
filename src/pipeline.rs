@@ -9,7 +9,7 @@ use crate::aggregate::Counter;
 use crate::alignment::{Header, LibraryCheck, Reader};
 use crate::annotation::{
     self, AliasMap, AnnotationFormat, FeatureRecord, GroupValuePolicy, ReferenceDictionary,
-    valid_m5,
+    ReferenceVerification, valid_m5,
 };
 use crate::counting::{
     AssignmentScratch, CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats,
@@ -134,6 +134,7 @@ pub struct CountRun {
     /// Content fingerprint of the annotation source.
     pub fingerprint: String,
     pub(crate) annotation_provenance: Option<kci::BuildProvenance>,
+    pub(crate) reference_report: serde_json::Value,
 }
 
 /// Runs the counting pipeline: loads features, then counts every input
@@ -147,13 +148,25 @@ pub struct CountRun {
 /// worker-index order; weights are exact fixed-point integers, so results
 /// are identical across thread counts.
 pub fn run_count(params: &CountParams) -> Result<CountRun> {
-    run_with_records(params, true, false, GroupValuePolicy::Strict)
+    run_with_records(
+        params,
+        true,
+        false,
+        GroupValuePolicy::Strict,
+        ReferenceVerification::Dictionary,
+    )
 }
 
 /// Count against a KREF annotation or KREF-derived KCI and require length and
 /// M5 agreement for the shared dictionary. At least one counted reference must match.
 pub fn run_count_strict_reference(params: &CountParams) -> Result<CountRun> {
-    run_with_records(params, true, true, GroupValuePolicy::Strict)
+    run_with_records(
+        params,
+        true,
+        true,
+        GroupValuePolicy::Strict,
+        ReferenceVerification::Dictionary,
+    )
 }
 
 /// Native and HTSeq tables need only the normalized annotation index.
@@ -161,8 +174,9 @@ pub(crate) fn run_compact(
     params: &CountParams,
     strict_reference: bool,
     group_values: GroupValuePolicy,
+    verify: ReferenceVerification,
 ) -> Result<CountRun> {
-    run_with_records(params, false, strict_reference, group_values)
+    run_with_records(params, false, strict_reference, group_values, verify)
 }
 
 fn run_with_records(
@@ -170,6 +184,7 @@ fn run_with_records(
     retain_records: bool,
     strict_reference: bool,
     group_values: GroupValuePolicy,
+    verify: ReferenceVerification,
 ) -> Result<CountRun> {
     let config = params.resolve_counting_config()?;
     let LoadedFeatures {
@@ -178,7 +193,7 @@ fn run_with_records(
         fingerprint,
         dictionary,
         provenance,
-    } = load_features(params, group_values)?;
+    } = load_features(params, group_values, verify)?;
     if strict_reference && dictionary.is_none() {
         return Err(Error::Config(
             "--strict-reference requires sequence identities from a KREF annotation or KCI index"
@@ -191,6 +206,7 @@ fn run_with_records(
         progress(params, format!("resolved counting config: {config:?}"));
     }
     let mut counters = Vec::with_capacity(params.inputs.len());
+    let mut reference_inputs = Vec::with_capacity(params.inputs.len());
     for (nth, input) in params.inputs.iter().enumerate() {
         progress(
             params,
@@ -211,18 +227,22 @@ fn run_with_records(
                 params.reference.as_deref(),
                 params.region.as_deref(),
             )?;
-            if let Some(dictionary) = &dictionary
-                && let Some(reason) = check_reference(&reader, dictionary, &index, &input.path)?
+            let check = dictionary
+                .as_ref()
+                .map(|dict| check_reference(&reader, dict, &index, &input.path))
+                .transpose()?;
+            if let Some(reason) = check.as_ref().and_then(|check| check.warning.as_ref())
+                && strict_reference
             {
-                if strict_reference {
-                    return Err(Error::Config(reason));
-                }
-                progress(params, format!("warning: {reason}"));
+                return Err(Error::Config(reason.clone()));
             }
-            Ok(reader)
+            Ok((reader, check))
         };
-        let reader = open_input()?;
-        let counter = match count_reader(reader, params, &index, &config, params.order) {
+        let (reader, check) = open_input()?;
+        if let Some(reason) = check.as_ref().and_then(|check| check.warning.as_ref()) {
+            progress(params, format!("warning: {reason}"));
+        }
+        let mut counter = match count_reader(reader, params, &index, &config, params.order) {
             Ok(counter) => counter,
             // Reopen when the name validator finds a repeat or exhausts
             // its budget. Stdin cannot be replayed for external grouping.
@@ -231,7 +251,13 @@ fn run_with_records(
                     params,
                     format!("pairing: {reason}; recounting with complete external QNAME grouping"),
                 );
-                count_reader(open_input()?, params, &index, &config, InputOrder::Unsorted)?
+                count_reader(
+                    open_input()?.0,
+                    params,
+                    &index,
+                    &config,
+                    InputOrder::Unsorted,
+                )?
             }
             Err(Error::InputOrder(reason)) => {
                 return Err(Error::Config(format!(
@@ -250,6 +276,20 @@ fn run_with_records(
                 ),
             );
         }
+        if let Some(check) = check {
+            reference_inputs.push(serde_json::json!({
+                "alignment": input.path,
+                "matched": check.matched,
+                "missing_evidence": check.missing_evidence,
+                "absent_from_annotation": check.absent_from_annotation,
+                "absent_from_alignment": check.absent_from_alignment,
+                "unknown_reference_units": counter.stats.unknown_chromosome,
+                "status": if check.warning.is_some() { "incomplete" } else { "matched" },
+            }));
+            if let Some(reason) = check.warning {
+                counter.stats.warnings.push(reason);
+            }
+        }
         counters.push(counter);
     }
     Ok(CountRun {
@@ -259,6 +299,12 @@ fn run_with_records(
         counters,
         fingerprint,
         annotation_provenance: provenance,
+        reference_report: serde_json::json!({
+            "level": if dictionary.is_some() { verify.name() } else { "none" },
+            "source": if params.index.is_some() { "index" } else { "annotation" },
+            "strict_dictionary": strict_reference,
+            "alignments": reference_inputs,
+        }),
     })
 }
 
@@ -464,18 +510,27 @@ fn count_units(
     Ok(Counter::merge_thread_counters(worker_counters))
 }
 
-/// Errors represent demonstrated incompatibilities. An optional reason reports
-/// incomplete evidence, so callers can warn or require verification.
+#[derive(Default)]
+struct ReferenceCheck {
+    matched: Vec<String>,
+    missing_evidence: Vec<String>,
+    absent_from_annotation: Vec<String>,
+    absent_from_alignment: Vec<String>,
+    warning: Option<String>,
+}
+
+/// Distinguish established agreement, incomplete evidence and conflicts.
 fn check_reference(
     reader: &Reader,
     dictionary: &ReferenceDictionary,
     index: &FeatureIndex,
     path: &str,
-) -> Result<Option<String>> {
+) -> Result<ReferenceCheck> {
     let mut shared_counted_reference = false;
-    let mut unverified = 0;
+    let mut check = ReferenceCheck::default();
     for (name, observed) in reader.reference_dictionary() {
         let Some(expected) = dictionary.get(name) else {
+            check.absent_from_annotation.push(name.to_owned());
             continue;
         };
         let location = || format!("alignment {path}, reference {name}");
@@ -501,22 +556,33 @@ fn check_reference(
             }
             (Some(_), Some(_)) if observed.length.is_some() && expected.length.is_some() => {
                 shared_counted_reference |= index.chr_id(name).is_some();
+                check.matched.push(name.to_owned());
             }
-            _ => unverified += 1,
+            _ => check.missing_evidence.push(name.to_owned()),
         }
     }
+    let alignment_names: std::collections::BTreeSet<_> = reader
+        .reference_dictionary()
+        .map(|(name, _)| name)
+        .collect();
+    check.absent_from_alignment.extend(
+        dictionary
+            .keys()
+            .filter(|name| !alignment_names.contains(name.as_str()))
+            .cloned(),
+    );
+    let unverified = check.missing_evidence.len();
     if unverified > 0 || !shared_counted_reference {
         let detail = if unverified > 0 {
             format!("{unverified} shared reference(s) lack LN or M5")
         } else {
             "no verifiable shared reference with selected annotation features".to_owned()
         };
-        Ok(Some(format!(
+        check.warning = Some(format!(
             "alignment {path}: KREF annotation reference identity unverified ({detail})"
-        )))
-    } else {
-        Ok(None)
+        ));
     }
+    Ok(check)
 }
 
 struct LoadedFeatures {
@@ -528,8 +594,17 @@ struct LoadedFeatures {
 }
 
 /// Loads annotation features from `--annotation` or `--index`.
-fn load_features(params: &CountParams, group_values: GroupValuePolicy) -> Result<LoadedFeatures> {
+fn load_features(
+    params: &CountParams,
+    group_values: GroupValuePolicy,
+    verify: ReferenceVerification,
+) -> Result<LoadedFeatures> {
     if let Some(index_path) = &params.index {
+        if verify != ReferenceVerification::Dictionary {
+            return Err(Error::Config(
+                "sequence or semantic verification requires the original KREF annotation".into(),
+            ));
+        }
         let bytes = fs::read(index_path)?;
         let kci_index = kci::load(&bytes)?;
         // The stored build parameters are authoritative: the cached
@@ -599,6 +674,7 @@ fn load_features(params: &CountParams, group_values: GroupValuePolicy) -> Result
         &params.group_by,
         alias.as_ref(),
         group_values,
+        verify,
     )?;
     let index = FeatureIndex::build(&records)?;
     let fingerprint = file_fingerprint(annotation_path)?;

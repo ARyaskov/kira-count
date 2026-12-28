@@ -11,7 +11,9 @@ use flate2::Compression;
 use crate::VERSION;
 use crate::aggregate::Counter;
 use crate::alignment::{LibraryCheck, Reader, ReaderKind};
-use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord, GroupValuePolicy};
+use crate::annotation::{
+    self, AliasMap, AnnotationFormat, FeatureRecord, GroupValuePolicy, ReferenceVerification,
+};
 use crate::compatibility::{featurecounts_config, htseq_config, htseq_mode, htseq_stranded};
 use crate::counting::{
     CountingConfig, CountingUnit, DiscordantPolicy, FeatureAssignmentPolicy, Filters,
@@ -296,6 +298,9 @@ struct CountArgs {
     /// Require matching lengths and M5 for the shared KREF or KCI reference dictionary.
     #[arg(long)]
     strict_reference: bool,
+    /// Select verification of the KREF dictionary, selected sequence payload, or full semantics.
+    #[arg(long, value_enum, default_value = "dictionary")]
+    reference_verification: ReferenceVerification,
     /// Alignment input (SAM, BAM or CRAM); repeatable; `-` reads SAM/BAM stdin
     #[arg(long = "bam", value_name = "PATH")]
     bams: Vec<String>,
@@ -639,6 +644,7 @@ fn cmd_count(
         &params,
         args.strict_reference,
         args.group_values.unwrap_or_default(),
+        args.reference_verification,
     )?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
@@ -712,6 +718,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         &params,
         args.strict_reference,
         args.group_values.unwrap_or_default(),
+        args.reference_verification,
     )?;
     let runtime = started.elapsed();
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
@@ -745,6 +752,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         out_dir,
         &meta,
         run.annotation_provenance.as_ref(),
+        &run.reference_report,
         |buffer| {
             emit_native(
                 buffer,
@@ -994,7 +1002,12 @@ fn cmd_htseq(
         quiet,
         verbose: globals.verbose,
     };
-    let run = crate::pipeline::run_compact(&params, false, GroupValuePolicy::Strict)?;
+    let run = crate::pipeline::run_compact(
+        &params,
+        false,
+        GroupValuePolicy::Strict,
+        ReferenceVerification::Dictionary,
+    )?;
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let feature_ids = &run.feature_ids;
     let fractional = output_fractional(&params.filters, params.nonunique);
