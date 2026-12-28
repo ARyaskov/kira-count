@@ -238,3 +238,62 @@ fn count_enforces_the_same_explicit_gff3_group_in_text_and_kref() {
         }
     }
 }
+
+#[test]
+fn repeated_tags_group_consistently_in_gtf_and_kref() {
+    let root = std::env::temp_dir().join(format!("kira-count-kref-tags-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let gtf = root.join("genes.gtf");
+    let kref = root.join("genes.kref");
+    let annotation = b"x\ttest\texon\t1\t3\t.\t+\t.\tgene_id \"G\"; transcript_id \"T\"; tag \"z\"; tag \"a\"; tag \"z\";\n";
+    fs::write(&gtf, annotation).unwrap();
+    let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+    builder
+        .add_annotation(&annotation[..], Format::Gtf)
+        .unwrap();
+    builder.finish(&kref).unwrap();
+    let sam = root.join("reads.sam");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:x\tLN:10\n",
+            "read\t0\tx\t1\t60\t3M\t*\t0\t0\tCCC\tIII\n",
+        ),
+    )
+    .unwrap();
+
+    for path in [&gtf, &kref] {
+        for (policy, expected) in [("first", "z\t1\n"), ("all", "a\t1\nz\t1\n"), ("strict", "")] {
+            let output = Command::new(env!("CARGO_BIN_EXE_kira-count"))
+                .args(["count", "--bam"])
+                .arg(&sam)
+                .arg("--annotation")
+                .arg(path)
+                .args([
+                    "--group-by",
+                    "tag",
+                    "--group-values",
+                    policy,
+                    "--unit",
+                    "alignment",
+                    "--assign-all",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.success(),
+                policy != "strict",
+                "policy {policy}: {}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert_eq!(output.stdout, expected.as_bytes());
+        }
+    }
+}

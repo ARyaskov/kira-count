@@ -3289,3 +3289,65 @@ fn input_validation_and_output_pair_transaction() {
     assert_success(code, &stderr, "true BED3");
     assert_eq!(stdout, "chr1:0-50\t1\n");
 }
+
+#[test]
+fn gtf_repeated_group_labels_use_an_explicit_policy() {
+    let temp = TempDir::new("gtf-group-values");
+    let sam = temp.path().join("reads.sam");
+    let gtf = temp.path().join("genes.gtf");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:x\tLN:10\n",
+            "read\t0\tx\t1\t60\t3M\t*\t0\t0\tCCC\tIII\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &gtf,
+        "x\ttest\texon\t1\t3\t.\t+\t.\tgene_id \"G\"; gene_id \"G\"; tag \"z\"; tag \"a\"; tag \"z\";\n",
+    )
+    .unwrap();
+    let sam = path_text(&sam);
+    let gtf = path_text(&gtf);
+    let count = |key, policy| {
+        run_cli(&[
+            "count",
+            "--bam",
+            &sam,
+            "--annotation",
+            &gtf,
+            "--group-by",
+            key,
+            "--group-values",
+            policy,
+            "--unit",
+            "alignment",
+            "--assign-all",
+        ])
+    };
+    let (code, got, stderr) = count("gene_id", "strict");
+    assert_success(code, &stderr, "same repeated identifier");
+    assert_eq!(got, "G\t1\n");
+
+    for (policy, expected) in [("first", "z\t1\n"), ("all", "a\t1\nz\t1\n")] {
+        let (code, got, stderr) = count("tag", policy);
+        assert_success(code, &stderr, policy);
+        assert_eq!(got, expected);
+    }
+    let (code, _, stderr) = count("tag", "strict");
+    assert_ne!(code, 0);
+    assert!(stderr.contains("conflicting `tag` values"), "{stderr}");
+
+    fs::write(
+        &gtf,
+        "x\ttest\texon\t1\t3\t.\t+\t.\tgene_id \"G\"; gene_id \"H\";\n",
+    )
+    .unwrap();
+    let (code, _, stderr) = count("gene_id", "strict");
+    assert_ne!(code, 0);
+    assert!(stderr.contains("conflicting `gene_id` values"), "{stderr}");
+    let (code, _, stderr) = count("gene_id", "all");
+    assert_ne!(code, 0);
+    assert!(stderr.contains("requires strict"), "{stderr}");
+}

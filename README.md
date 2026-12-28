@@ -49,6 +49,14 @@ For the Rust library, add `kira-count` to your dependencies and import
 
 ## Quickstart
 
+When grouping GTF or KREF annotations, repeated copies of the same group
+label are accepted. Distinct values for the selected attribute are rejected by
+default. For a multivalued attribute such as `tag`, use
+`--group-values first` to take the first source value or `--group-values all`
+to group the feature under every distinct value. Biological and structural
+identifiers always use strict resolution. Build a KCI with the desired
+grouping policy when using precomputed annotations.
+
 ### Build an optional annotation index
 
 ```sh

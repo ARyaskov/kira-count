@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use crate::aggregate::Counter;
 use crate::alignment::{Header, LibraryCheck, Reader};
 use crate::annotation::{
-    self, AliasMap, AnnotationFormat, FeatureRecord, ReferenceDictionary, valid_m5,
+    self, AliasMap, AnnotationFormat, FeatureRecord, GroupValuePolicy, ReferenceDictionary,
+    valid_m5,
 };
 use crate::counting::{
     AssignmentScratch, CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats,
@@ -145,24 +146,29 @@ pub struct CountRun {
 /// worker-index order; weights are exact fixed-point integers, so results
 /// are identical across thread counts.
 pub fn run_count(params: &CountParams) -> Result<CountRun> {
-    run_with_records(params, true, false)
+    run_with_records(params, true, false, GroupValuePolicy::Strict)
 }
 
 /// Count against a KREF annotation and require length and M5 agreement for
 /// the shared alignment dictionary. At least one counted reference must match.
 pub fn run_count_strict_reference(params: &CountParams) -> Result<CountRun> {
-    run_with_records(params, true, true)
+    run_with_records(params, true, true, GroupValuePolicy::Strict)
 }
 
 /// Native and HTSeq tables need only the normalized annotation index.
-pub(crate) fn run_compact(params: &CountParams, strict_reference: bool) -> Result<CountRun> {
-    run_with_records(params, false, strict_reference)
+pub(crate) fn run_compact(
+    params: &CountParams,
+    strict_reference: bool,
+    group_values: GroupValuePolicy,
+) -> Result<CountRun> {
+    run_with_records(params, false, strict_reference, group_values)
 }
 
 fn run_with_records(
     params: &CountParams,
     retain_records: bool,
     strict_reference: bool,
+    group_values: GroupValuePolicy,
 ) -> Result<CountRun> {
     let config = params.resolve_counting_config()?;
     let LoadedFeatures {
@@ -170,7 +176,7 @@ fn run_with_records(
         index,
         fingerprint,
         dictionary,
-    } = load_features(params)?;
+    } = load_features(params, group_values)?;
     if strict_reference && dictionary.is_none() {
         return Err(Error::Config(
             "--strict-reference requires a KREF annotation with sequence identities".into(),
@@ -517,7 +523,7 @@ struct LoadedFeatures {
 }
 
 /// Loads annotation features from `--annotation` or `--index`.
-fn load_features(params: &CountParams) -> Result<LoadedFeatures> {
+fn load_features(params: &CountParams, group_values: GroupValuePolicy) -> Result<LoadedFeatures> {
     if let Some(index_path) = &params.index {
         let bytes = fs::read(index_path)?;
         let kci_index = kci::load(&bytes)?;
@@ -585,6 +591,7 @@ fn load_features(params: &CountParams) -> Result<LoadedFeatures> {
         &params.feature_type,
         &params.group_by,
         alias.as_ref(),
+        group_values,
     )?;
     let index = FeatureIndex::build(&records)?;
     Ok(LoadedFeatures {

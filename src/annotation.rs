@@ -66,6 +66,92 @@ impl AnnotationFormat {
     }
 }
 
+/// Select how a multivalued grouping attribute contributes to a count.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum GroupValuePolicy {
+    /// Reject different values for the selected attribute.
+    #[default]
+    Strict,
+    /// Use the first value in source order.
+    First,
+    /// Emit the feature in each distinct group.
+    All,
+}
+
+fn select_group_values<'a>(
+    key: &str,
+    values: impl IntoIterator<Item = &'a str>,
+    policy: GroupValuePolicy,
+    context: &str,
+) -> Result<Vec<&'a str>> {
+    let mut values = values.into_iter();
+    let first = values
+        .next()
+        .ok_or_else(|| Error::Format(format!("{context}: missing grouping attribute `{key}`")))?;
+    let check = |value: &'a str| {
+        if value.is_empty() || value.chars().any(char::is_control) {
+            return Err(Error::Format(format!(
+                "{context}: invalid grouping value for `{key}`"
+            )));
+        }
+        Ok(value)
+    };
+    check(first)?;
+    match policy {
+        GroupValuePolicy::Strict => {
+            if values.any(|value| value != first) {
+                return Err(Error::Format(format!(
+                    "{context}: conflicting `{key}` values"
+                )));
+            }
+            Ok(vec![first])
+        }
+        GroupValuePolicy::First => Ok(vec![first]),
+        GroupValuePolicy::All => {
+            let mut distinct = BTreeSet::from([first]);
+            for value in values {
+                distinct.insert(check(value)?);
+            }
+            Ok(distinct.into_iter().collect())
+        }
+    }
+}
+
+fn validate_group_policy(
+    format: AnnotationFormat,
+    key: &str,
+    policy: GroupValuePolicy,
+) -> Result<()> {
+    if policy == GroupValuePolicy::Strict {
+        return Ok(());
+    }
+    match format {
+        AnnotationFormat::Gtf => {}
+        #[cfg(feature = "kref")]
+        AnnotationFormat::Kref => {}
+        _ => {
+            return Err(Error::Config(
+                "group value policies require GTF or KREF".into(),
+            ));
+        }
+    }
+    if matches!(
+        key,
+        "ID" | "Parent"
+            | "Derives_from"
+            | "gene_id"
+            | "gene_locus"
+            | "transcript_id"
+            | "protein_id"
+    ) || key.starts_with("kref_")
+    {
+        return Err(Error::Config(format!(
+            "grouping by `{key}` requires strict group value resolution"
+        )));
+    }
+    Ok(())
+}
+
 /// One normalized annotation feature.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureRecord {
@@ -81,7 +167,9 @@ pub struct FeatureRecord {
     pub strand: Strand,
     /// Feature type as written in the source (or supplied for BED).
     pub feature_type: String,
-    /// Parsed attributes (GTF/GFF3); empty for BED and SAF.
+    /// Legacy attribute projection (GTF/GFF3), empty for BED, SAF and KREF.
+    /// For GTF this exposes the last occurrence of a key. Grouping is resolved
+    /// separately from the complete ordered list of GTF or KREF values.
     pub attrs: BTreeMap<String, String>,
     /// Covered blocks within `[start, end)`; a single interval except BED12.
     pub blocks: Vec<Interval>,
@@ -151,7 +239,27 @@ pub fn parse(
     group_by: &str,
     alias: Option<&AliasMap>,
 ) -> Result<Vec<FeatureRecord>> {
-    Ok(parse_with_dictionary(path, format, feature_type, group_by, alias)?.records)
+    parse_with_group_policy(
+        path,
+        format,
+        feature_type,
+        group_by,
+        alias,
+        GroupValuePolicy::Strict,
+    )
+}
+
+/// Parse features with an explicit policy for GTF or KREF grouping attributes.
+/// Biological identifiers use the strict policy in all formats.
+pub fn parse_with_group_policy(
+    path: &Path,
+    format: AnnotationFormat,
+    feature_type: &str,
+    group_by: &str,
+    alias: Option<&AliasMap>,
+    policy: GroupValuePolicy,
+) -> Result<Vec<FeatureRecord>> {
+    Ok(parse_with_dictionary(path, format, feature_type, group_by, alias, policy)?.records)
 }
 
 pub(crate) type ReferenceDictionary = BTreeMap<String, SequenceIdentity>;
@@ -168,17 +276,19 @@ pub(crate) fn parse_with_dictionary(
     feature_type: &str,
     group_by: &str,
     alias: Option<&AliasMap>,
+    policy: GroupValuePolicy,
 ) -> Result<ParsedAnnotation> {
+    validate_group_policy(format, group_by, policy)?;
     let (records, dictionary) = match format {
         #[cfg(feature = "kref")]
         AnnotationFormat::Kref => {
-            let (records, dictionary) = parse_kref(path, feature_type, group_by, alias)?;
+            let (records, dictionary) = parse_kref(path, feature_type, group_by, alias, policy)?;
             (records, Some(dictionary))
         }
         format => {
             let lines = read_lines(path)?;
             let records = match format {
-                AnnotationFormat::Gtf => parse_gtf(lines, feature_type, group_by, alias),
+                AnnotationFormat::Gtf => parse_gtf(lines, feature_type, group_by, alias, policy),
                 AnnotationFormat::Gff3 => parse_gff3(lines, feature_type, group_by, alias),
                 AnnotationFormat::Saf => parse_saf(lines, alias),
                 AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
@@ -269,8 +379,8 @@ fn tab_fields<'a>(line: &'a str, expected: usize, context: &str) -> Result<Vec<&
 
 /// Parses quoted GTF attributes, including delimiters inside quoted values.
 /// Unquoted single-token values are accepted for common producers.
-fn parse_gtf_attributes(mut text: &str) -> Result<BTreeMap<String, String>> {
-    let mut attrs = BTreeMap::new();
+fn parse_gtf_attributes(mut text: &str) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut attrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     loop {
         text = text.trim_start_matches(|c: char| c.is_whitespace() || c == ';');
         if text.is_empty() {
@@ -321,7 +431,7 @@ fn parse_gtf_attributes(mut text: &str) -> Result<BTreeMap<String, String>> {
                 "missing delimiter after GTF attribute `{key}`"
             )));
         }
-        attrs.insert(key.to_string(), value);
+        attrs.entry(key.to_string()).or_default().push(value);
     }
     Ok(attrs)
 }
@@ -383,9 +493,10 @@ fn parse_gtf(
     feature_type: &str,
     group_by: &str,
     alias: Option<&AliasMap>,
+    policy: GroupValuePolicy,
 ) -> Result<Vec<FeatureRecord>> {
     let mut records = Vec::new();
-    for line in lines.lines() {
+    for (line_number, line) in lines.lines().enumerate() {
         let line = line?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() || line.starts_with('#') {
@@ -395,18 +506,29 @@ fn parse_gtf(
         if fields[2] != feature_type {
             continue;
         }
-        let context = format!("GTF record {}", records.len() + 1);
+        let context = format!("GTF line {}", line_number + 1);
         let (start, end) = one_based_span(fields[3], fields[4], &context)?;
         let strand = parse_strand(fields[6], &context)?;
-        let attrs = parse_gtf_attributes(fields[8])?;
-        let Some(group_id) = attrs.get(group_by) else {
-            return Err(Error::Format(format!(
-                "{context}: `{}` feature is missing the `{group_by}` attribute",
-                fields[2]
-            )));
-        };
-        records.push(FeatureRecord {
-            group_id: group_id.clone(),
+        let groups = parse_gtf_attributes(fields[8])?;
+        let ids = select_group_values(
+            group_by,
+            groups
+                .get(group_by)
+                .into_iter()
+                .flatten()
+                .map(String::as_str),
+            policy,
+            &context,
+        )?
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let attrs = groups
+            .into_iter()
+            .filter_map(|(key, mut values)| values.pop().map(|value| (key, value)))
+            .collect();
+        let mut record = FeatureRecord {
+            group_id: String::new(),
             chr: apply_alias(alias, fields[0].to_string()),
             start,
             end,
@@ -415,7 +537,17 @@ fn parse_gtf(
             attrs,
             blocks: vec![Interval::new(start, end)?],
             parents: Vec::new(),
-        });
+        };
+        let mut ids = ids;
+        if let Some(last) = ids.pop() {
+            for id in ids {
+                let mut projected = record.clone();
+                projected.group_id = id;
+                records.push(projected);
+            }
+            record.group_id = last;
+            records.push(record);
+        }
     }
     Ok(records)
 }
@@ -856,37 +988,78 @@ fn parse_kref(
     feature_type: &str,
     group_by: &str,
     alias: Option<&AliasMap>,
+    policy: GroupValuePolicy,
 ) -> Result<(Vec<FeatureRecord>, ReferenceDictionary)> {
     use kira_reference::annotation::Strand as RefStrand;
     let db = kira_reference::ReferenceDb::open_auto(path, 1 << 30)
         .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
     let dictionary = kref_dictionary(&db, alias)?;
     let mut records = Vec::new();
-    kira_reference::interop::visit_grouped_spans(
-        &db,
-        feature_type,
-        group_by,
-        |group, chr, span, strand| {
-            let (start, end) = (span.start(), span.end());
-            records.push(FeatureRecord {
-                group_id: group.to_owned(),
-                chr: apply_alias(alias, chr.to_owned()),
-                start,
-                end,
-                strand: match strand {
-                    RefStrand::Forward => Strand::Forward,
-                    RefStrand::Reverse => Strand::Reverse,
-                    RefStrand::Unstranded | RefStrand::Unknown => Strand::Unknown,
-                },
-                feature_type: feature_type.to_owned(),
-                attrs: BTreeMap::new(),
-                blocks: vec![Interval { start, end }],
-                parents: Vec::new(),
-            });
-            Ok(())
-        },
-    )
-    .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
+    let mut push_span = |group: &str, chr: &str, span: kira_reference::Interval, strand| {
+        let (start, end) = (span.start(), span.end());
+        records.push(FeatureRecord {
+            group_id: group.to_owned(),
+            chr: apply_alias(alias, chr.to_owned()),
+            start,
+            end,
+            strand: match strand {
+                RefStrand::Forward => Strand::Forward,
+                RefStrand::Reverse => Strand::Reverse,
+                RefStrand::Unstranded | RefStrand::Unknown => Strand::Unknown,
+            },
+            feature_type: feature_type.to_owned(),
+            attrs: BTreeMap::new(),
+            blocks: vec![Interval { start, end }],
+            parents: Vec::new(),
+        });
+    };
+    let kref_error =
+        |error: kira_reference::Error| Error::Format(format!("{}: {error}", path.display()));
+    if policy == GroupValuePolicy::Strict {
+        kira_reference::interop::visit_grouped_spans(
+            &db,
+            feature_type,
+            group_by,
+            |group, chr, span, strand| {
+                push_span(group, chr, span, strand);
+                Ok(())
+            },
+        )
+        .map_err(kref_error)?;
+    } else {
+        for id in db
+            .lookup(kira_reference::Lookup::Type(feature_type))
+            .map_err(kref_error)?
+        {
+            let row = db.feature(id.map_err(kref_error)?).map_err(kref_error)?;
+            let values = row
+                .values(group_by)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(kref_error)?;
+            let context = format!("KREF feature {}", row.id.0);
+            let groups = select_group_values(group_by, values, policy, &context)?;
+            if row.contig.is_empty()
+                || row
+                    .contig
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace())
+            {
+                return Err(Error::Format(format!("{context}: invalid contig name")));
+            }
+            let blocks = row.blocks().map_err(kref_error)?;
+            for &span in blocks
+                .as_deref()
+                .unwrap_or(std::slice::from_ref(&row.interval))
+            {
+                if span.is_empty() {
+                    return Err(Error::Format(format!("{context}: empty feature span")));
+                }
+                for group in &groups {
+                    push_span(group, row.contig, span, row.strand);
+                }
+            }
+        }
+    }
     Ok((records, dictionary))
 }
 
@@ -1318,7 +1491,7 @@ mod tests {
     #[test]
     fn quoted_gtf_and_gff3_attribute_validation() {
         let attrs = parse_gtf_attributes(r#"gene_id "G1"; note "one;two";"#).unwrap();
-        assert_eq!(attrs["note"], "one;two");
+        assert_eq!(attrs["note"], ["one;two"]);
         assert!(parse_gtf_attributes(r#"gene_id "G1;"#).is_err());
         assert!(parse_gff3_attributes("ID=bad%QX").is_err());
         assert!(parse_gff3_attributes("ID=%FF").is_err());

@@ -11,7 +11,7 @@ use flate2::Compression;
 use crate::VERSION;
 use crate::aggregate::Counter;
 use crate::alignment::{LibraryCheck, Reader, ReaderKind};
-use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
+use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord, GroupValuePolicy};
 use crate::compatibility::{featurecounts_config, htseq_config, htseq_mode, htseq_stranded};
 use crate::counting::{
     CountingConfig, CountingUnit, DiscordantPolicy, FeatureAssignmentPolicy, Filters,
@@ -78,6 +78,9 @@ enum Command {
         /// Grouping attribute
         #[arg(long, value_name = "ATTR", default_value = "gene_id")]
         group_by: String,
+        /// Policy for repeated grouping attributes in GTF and KREF
+        #[arg(long, value_enum, default_value_t = GroupValuePolicy::Strict)]
+        group_values: GroupValuePolicy,
         /// Annotation format (gtf, gff3, bed, bed3, bed12, saf); detected from the file name when omitted
         #[arg(long, value_name = "FORMAT")]
         format: Option<String>,
@@ -314,6 +317,9 @@ struct CountArgs {
     /// Grouping attribute
     #[arg(long = "group-by", value_name = "ATTR")]
     group_by: Option<String>,
+    /// Policy for repeated grouping attributes in GTF and KREF
+    #[arg(long, value_enum, conflicts_with = "index")]
+    group_values: Option<GroupValuePolicy>,
     /// Annotation format (gtf, gff3, bed, bed3, bed12, saf); detected from the file name when omitted
     #[arg(long, value_name = "FORMAT")]
     format: Option<String>,
@@ -484,6 +490,7 @@ pub fn entry() -> Result<()> {
             output,
             feature_type,
             group_by,
+            group_values,
             format,
             bin_size,
             alias_map,
@@ -491,7 +498,7 @@ pub fn entry() -> Result<()> {
             &annotation,
             &output,
             &feature_type,
-            &group_by,
+            (&group_by, group_values),
             format.as_deref(),
             bin_size,
             alias_map.as_deref(),
@@ -580,7 +587,7 @@ fn cmd_index(
     annotation: &Path,
     output: &Path,
     feature_type: &str,
-    group_by: &str,
+    (group_by, group_values): (&str, GroupValuePolicy),
     format: Option<&str>,
     bin_size: u32,
     alias_map: Option<&Path>,
@@ -593,7 +600,14 @@ fn cmd_index(
     // chromosome names; `count --index` needs no alias table (and one is
     // rejected there via the --alias-map/--index conflict).
     let alias = alias_map.map(AliasMap::from_file).transpose()?;
-    let records = annotation::parse(annotation, resolved, feature_type, group_by, alias.as_ref())?;
+    let records = annotation::parse_with_group_policy(
+        annotation,
+        resolved,
+        feature_type,
+        group_by,
+        alias.as_ref(),
+        group_values,
+    )?;
     let params = BuildParams {
         feature_type: feature_type.to_string(),
         group_by: group_by.to_string(),
@@ -613,7 +627,11 @@ fn cmd_count(
         return Err(Error::Config("mtx-bundle requires --output DIR".into()));
     }
     let params = count_params(args, None, globals)?;
-    let run = crate::pipeline::run_compact(&params, args.strict_reference)?;
+    let run = crate::pipeline::run_compact(
+        &params,
+        args.strict_reference,
+        args.group_values.unwrap_or_default(),
+    )?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let fractional = output_fractional(&params.filters, params.nonunique);
@@ -682,7 +700,11 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     };
     let params = count_params(args, feature_type.as_deref(), globals)?;
     let started = Instant::now();
-    let run = crate::pipeline::run_compact(&params, args.strict_reference)?;
+    let run = crate::pipeline::run_compact(
+        &params,
+        args.strict_reference,
+        args.group_values.unwrap_or_default(),
+    )?;
     let runtime = started.elapsed();
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
@@ -959,7 +981,7 @@ fn cmd_htseq(
         quiet,
         verbose: globals.verbose,
     };
-    let run = crate::pipeline::run_compact(&params, false)?;
+    let run = crate::pipeline::run_compact(&params, false, GroupValuePolicy::Strict)?;
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let feature_ids = &run.feature_ids;
     let fractional = output_fractional(&params.filters, params.nonunique);
