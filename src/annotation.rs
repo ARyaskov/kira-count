@@ -32,6 +32,9 @@ pub enum AnnotationFormat {
     Bed12,
     /// Subread SAF: `GeneID Chr Start End Strand`, 1-based inclusive.
     Saf,
+    /// Binary KREF annotation.
+    #[cfg(feature = "kref")]
+    Kref,
 }
 
 impl AnnotationFormat {
@@ -53,6 +56,8 @@ impl AnnotationFormat {
             "gff3" | "gff" => Ok(Self::Gff3),
             "bed" => Ok(Self::Bed6),
             "saf" => Ok(Self::Saf),
+            #[cfg(feature = "kref")]
+            "kref" if lower == stem => Ok(Self::Kref),
             _ => Err(Error::Format(format!(
                 "cannot detect annotation format from file name `{name}`"
             ))),
@@ -145,13 +150,14 @@ pub fn parse(
     group_by: &str,
     alias: Option<&AliasMap>,
 ) -> Result<Vec<FeatureRecord>> {
-    let lines = read_lines(path)?;
     let records = match format {
-        AnnotationFormat::Gtf => parse_gtf(lines, feature_type, group_by, alias),
-        AnnotationFormat::Gff3 => parse_gff3(lines, feature_type, group_by, alias),
-        AnnotationFormat::Saf => parse_saf(lines, alias),
+        AnnotationFormat::Gtf => parse_gtf(read_lines(path)?, feature_type, group_by, alias),
+        AnnotationFormat::Gff3 => parse_gff3(read_lines(path)?, feature_type, group_by, alias),
+        AnnotationFormat::Saf => parse_saf(read_lines(path)?, alias),
+        #[cfg(feature = "kref")]
+        AnnotationFormat::Kref => parse_kref(path, feature_type, group_by, alias),
         AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
-            parse_bed(lines, format, feature_type, alias)
+            parse_bed(read_lines(path)?, format, feature_type, alias)
         }
     }?;
     if records.is_empty() {
@@ -783,6 +789,45 @@ pub fn sam_pos_to_zero_based(pos: i64) -> Result<Option<u64>> {
         p if p < 0 => Err(Error::InvalidCoordinate(format!("SAM POS {p} is negative"))),
         p => Ok(Some((p - 1) as u64)),
     }
+}
+
+#[cfg(feature = "kref")]
+fn parse_kref(
+    path: &Path,
+    feature_type: &str,
+    group_by: &str,
+    alias: Option<&AliasMap>,
+) -> Result<Vec<FeatureRecord>> {
+    use kira_reference::annotation::Strand as RefStrand;
+    let db = kira_reference::ReferenceDb::open_auto(path, 1 << 30)
+        .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
+    let mut records = Vec::new();
+    kira_reference::interop::visit_grouped_spans(
+        &db,
+        feature_type,
+        group_by,
+        |group, chr, span, strand| {
+            let (start, end) = (span.start(), span.end());
+            records.push(FeatureRecord {
+                group_id: group.to_owned(),
+                chr: apply_alias(alias, chr.to_owned()),
+                start,
+                end,
+                strand: match strand {
+                    RefStrand::Forward => Strand::Forward,
+                    RefStrand::Reverse => Strand::Reverse,
+                    RefStrand::Unstranded | RefStrand::Unknown => Strand::Unknown,
+                },
+                feature_type: feature_type.to_owned(),
+                attrs: BTreeMap::new(),
+                blocks: vec![Interval { start, end }],
+                parents: Vec::new(),
+            });
+            Ok(())
+        },
+    )
+    .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
+    Ok(records)
 }
 
 #[cfg(test)]

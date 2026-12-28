@@ -66,7 +66,7 @@ struct Cli {
 enum Command {
     /// Build a KCI annotation index from an annotation file.
     Index {
-        /// Annotation file (GTF, GFF3, BED, SAF)
+        /// Annotation file (GTF, GFF3, BED, SAF, or KREF with the kref Cargo feature)
         #[arg(long, value_name = "PATH")]
         annotation: PathBuf,
         /// Output index path (.kci)

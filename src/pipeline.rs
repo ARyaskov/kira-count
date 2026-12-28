@@ -507,6 +507,8 @@ pub(crate) fn annotation_format_name(format: AnnotationFormat) -> &'static str {
         AnnotationFormat::Bed6 => "bed",
         AnnotationFormat::Bed12 => "bed12",
         AnnotationFormat::Saf => "saf",
+        #[cfg(feature = "kref")]
+        AnnotationFormat::Kref => "kref",
     }
 }
 
@@ -518,6 +520,12 @@ pub(crate) fn parse_annotation_format(name: &str) -> Result<AnnotationFormat> {
         "bed3" => Ok(AnnotationFormat::Bed3),
         "bed12" => Ok(AnnotationFormat::Bed12),
         "saf" => Ok(AnnotationFormat::Saf),
+        #[cfg(feature = "kref")]
+        "kref" => Ok(AnnotationFormat::Kref),
+        #[cfg(not(feature = "kref"))]
+        "kref" => Err(Error::Config(
+            "KREF input requires the kref Cargo feature".into(),
+        )),
         other => Err(Error::Config(format!(
             "unknown annotation format `{other}`: expected gtf, gff3, bed, bed3, bed12 or saf"
         ))),
