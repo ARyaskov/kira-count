@@ -124,7 +124,11 @@ fn reference_backed_cram_retains_counting_fields() {
     let source_path = dir.join("reads.sam");
     fs::write(&source_path, sam(1000)).unwrap();
     let cram = dir.join("reads.cram");
-    let mut source = noodles_sam::io::Reader::new(Cursor::new(sam(1000)));
+    let with_digest = sam(1000).replace(
+        "@SQ\tSN:chr1\tLN:1000\n",
+        "@SQ\tSN:chr1\tLN:1000\tM5:7644672d049290f0390d9c993c7d343d\n",
+    );
+    let mut source = noodles_sam::io::Reader::new(Cursor::new(with_digest));
     let header = source.read_header().unwrap();
     let mut writer = kira_bam::BamWriter::create_with_reference(
         Some(&cram),
@@ -150,6 +154,29 @@ fn reference_backed_cram_retains_counting_fields() {
     );
     assert_eq!(expected.stdout, b"A\t1\nB\t0.5\n");
     assert_eq!(actual.stdout, expected.stdout);
+    #[cfg(feature = "kref")]
+    {
+        use kira_reference::{BuildOptions, ReferenceBuilder};
+
+        for (file, base, matches) in [("ref.kref", "A", true), ("wrong.kref", "C", false)] {
+            let kref = dir.join(file);
+            let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+            let sequence = format!(">chr1\n{}\n", base.repeat(1000));
+            builder.add_fasta(Cursor::new(sequence)).unwrap();
+            builder.finish(&kref).unwrap();
+            let mut options = options[..options.len() - 2].to_vec();
+            options.extend(["--reference", kref.to_str().unwrap()]);
+            let result = count(&dir, &cram, &options);
+            if matches {
+                assert!(result.status.success(), "{result:?}");
+                assert_eq!(result.stdout, expected.stdout);
+            } else {
+                assert!(!result.status.success(), "{result:?}");
+                assert!(String::from_utf8_lossy(&result.stderr).contains("checksum"));
+            }
+        }
+    }
+
     fs::remove_dir_all(dir).unwrap();
 }
 
