@@ -71,6 +71,10 @@ explicit `--group-by`, `--feature-type` (alias for `--feature`) or `--format` ag
 stored build parameters. The loader checks the file magic, version, CRC32 and
 FNV-1a fingerprints before using the index.
 
+With the KREF adapter enabled, indexes built from KREF store a verified
+reference dictionary in KCI v2 and can serve `count --strict-reference`.
+Text-derived KCI v1 files remain readable.
+
 ### Count alignments
 
 ```sh

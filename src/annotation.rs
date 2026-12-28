@@ -278,11 +278,42 @@ pub(crate) fn parse_with_dictionary(
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
 ) -> Result<ParsedAnnotation> {
+    parse_annotation(path, format, feature_type, group_by, alias, policy, false)
+}
+
+/// Validate the source sequence identities once before embedding them in an index.
+pub(crate) fn parse_for_index(
+    path: &Path,
+    format: AnnotationFormat,
+    feature_type: &str,
+    group_by: &str,
+    alias: Option<&AliasMap>,
+    policy: GroupValuePolicy,
+) -> Result<ParsedAnnotation> {
+    parse_annotation(path, format, feature_type, group_by, alias, policy, true)
+}
+
+fn parse_annotation(
+    path: &Path,
+    format: AnnotationFormat,
+    feature_type: &str,
+    group_by: &str,
+    alias: Option<&AliasMap>,
+    policy: GroupValuePolicy,
+    _verify_identity: bool,
+) -> Result<ParsedAnnotation> {
     validate_group_policy(format, group_by, policy)?;
     let (records, dictionary) = match format {
         #[cfg(feature = "kref")]
         AnnotationFormat::Kref => {
-            let (records, dictionary) = parse_kref(path, feature_type, group_by, alias, policy)?;
+            let (records, dictionary) = parse_kref(
+                path,
+                feature_type,
+                group_by,
+                alias,
+                policy,
+                _verify_identity,
+            )?;
             (records, Some(dictionary))
         }
         format => {
@@ -989,11 +1020,18 @@ fn parse_kref(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
+    verify_identity: bool,
 ) -> Result<(Vec<FeatureRecord>, ReferenceDictionary)> {
     use kira_reference::annotation::Strand as RefStrand;
     let db = kira_reference::ReferenceDb::open_auto(path, 1 << 30)
         .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
     let dictionary = kref_dictionary(&db, alias)?;
+    if verify_identity && dictionary.values().any(|entry| entry.md5.is_some()) {
+        db.verify_with_level(kira_reference::VerificationLevel::Semantic)
+            .map_err(|error| {
+                Error::Format(format!("{}: verify KREF source: {error}", path.display()))
+            })?;
+    }
     let mut records = Vec::new();
     let mut push_span = |group: &str, chr: &str, span: kira_reference::Interval, strand| {
         let (start, end) = (span.start(), span.end());

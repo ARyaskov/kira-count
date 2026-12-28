@@ -3351,3 +3351,24 @@ fn gtf_repeated_group_labels_use_an_explicit_policy() {
     assert_ne!(code, 0);
     assert!(stderr.contains("requires strict"), "{stderr}");
 }
+
+#[test]
+fn strict_reference_refuses_text_derived_kci() {
+    let temp = TempDir::new("strict-legacy-kci");
+    let kci = path_text(&temp.path().join("genes.kci"));
+    let annotation = path_text(&fixture("genes.gtf"));
+    let (code, _, stderr) = run_cli(&["index", "--annotation", &annotation, "--output", &kci]);
+    assert_success(code, &stderr, "text-derived KCI build");
+    assert_eq!(&fs::read(&kci).unwrap()[4..8], &1u32.to_le_bytes());
+    let input = path_text(&fixture("reads.sam"));
+    let (code, _, stderr) = run_cli(&[
+        "count",
+        "--index",
+        &kci,
+        "--bam",
+        &input,
+        "--strict-reference",
+    ]);
+    assert_ne!(code, 0);
+    assert!(stderr.contains("requires sequence identities"), "{stderr}");
+}

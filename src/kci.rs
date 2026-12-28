@@ -17,9 +17,9 @@
 //! ```text
 //! header (40 bytes):
 //!   offset  0  magic "KCI\0"                ([MAGIC])
-//!   offset  4  version u32                  ([FORMAT_VERSION])
+//!   offset  4  version u32                  (1 or 2)
 //!   offset  8  endian_mark u32              ([ENDIAN_MARK])
-//!   offset 12  flags u64                    (reserved, must be 0 in v1)
+//!   offset 12  flags u64                    (reserved, must be 0)
 //!   offset 20  content_fingerprint u64      (FNV-1a 64, see below)
 //!   offset 28  params_fingerprint u64       (FNV-1a 64 over BuildParams)
 //!   offset 36  section_count u32
@@ -56,6 +56,11 @@
 //!   indices (the index, within the chromosome's entry range, of the first
 //!   entry whose start lies in or after the bin). At most one bin per entry
 //!   is stored; readers clamp positions beyond the last stored bin.
+//! * `reference_dictionary` (tag 8, version 2 only): a `u32` entry count,
+//!   then the contig name, a `u64` length (0 for unknown), and the M5
+//!   checksum (empty for unknown), in sorted contig name order. Names and
+//!   checksums are length-prefixed UTF-8. Names include any aliases resolved
+//!   at build time. The dictionary may contain additional uncounted contigs.
 //!
 //! # Fingerprints
 //!
@@ -71,15 +76,18 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::annotation::FeatureRecord;
+use crate::alignment::SequenceIdentity;
+use crate::annotation::{FeatureRecord, ReferenceDictionary, valid_m5};
 use crate::error::{Error, Result};
 use crate::index::{FeatureIndex, IndexData};
 use crate::interval::{Interval, Strand, merge_segments};
 
 /// Magic bytes at offset 0 of every `.kci` file.
 pub const MAGIC: [u8; 4] = *b"KCI\0";
-/// Format version written by [`build`] and required by [`load`].
+/// Format version for KCI indexes without a source sequence dictionary.
 pub const FORMAT_VERSION: u32 = 1;
+/// Format version for KCI indexes with a source sequence dictionary.
+pub const IDENTITY_FORMAT_VERSION: u32 = 2;
 /// Little-endianness mark; a byte-swapped file shows the reversed value and
 /// is rejected with a clear error instead of being misparsed.
 pub const ENDIAN_MARK: u32 = 0x0102_0304;
@@ -98,6 +106,8 @@ pub const SEC_FEATURE_SETS: u32 = 5;
 pub const SEC_CHR_INDEX: u32 = 6;
 /// Section tag: genomic bin offsets.
 pub const SEC_BINS: u32 = 7;
+/// Section tag: source sequence lengths and M5 values.
+pub const SEC_REFERENCE_DICTIONARY: u32 = 8;
 
 const HEADER_SIZE: u64 = 40;
 const DIRECTORY_ENTRY_SIZE: u64 = 32;
@@ -298,6 +308,7 @@ struct Content {
     bin_size: u32,
     /// Per chromosome: first-entry index per bin.
     bins: Vec<Vec<u64>>,
+    dictionary: Option<ReferenceDictionary>,
 }
 
 /// Human-readable name of a section tag.
@@ -310,11 +321,12 @@ fn section_name(tag: u32) -> &'static str {
         SEC_FEATURE_SETS => "feature_sets",
         SEC_CHR_INDEX => "chr_index",
         SEC_BINS => "bins",
+        SEC_REFERENCE_DICTIONARY => "reference_dictionary",
         _ => "unknown",
     }
 }
 
-const ALL_TAGS: [u32; 7] = [
+const BASE_TAGS: [u32; 7] = [
     SEC_CHROMOSOMES,
     SEC_FEATURE_IDS,
     SEC_FEATURE_META,
@@ -387,6 +399,20 @@ fn encode_payload(tag: u32, content: &Content) -> Result<Vec<u8>> {
                 for &entry in chr_bins {
                     push_u64(&mut out, entry);
                 }
+            }
+        }
+        SEC_REFERENCE_DICTIONARY => {
+            let dictionary = content
+                .dictionary
+                .as_ref()
+                .ok_or_else(|| Error::Config("missing KCI reference dictionary".into()))?;
+            let count = u32::try_from(dictionary.len())
+                .map_err(|_| Error::Unsupported("too many KCI reference sequences".into()))?;
+            push_u32(&mut out, count);
+            for (name, identity) in dictionary {
+                push_string(&mut out, name)?;
+                push_u64(&mut out, identity.length.unwrap_or(0));
+                push_string(&mut out, identity.md5.as_deref().unwrap_or_default())?;
             }
         }
         other => {
@@ -501,6 +527,32 @@ fn decode_into(tag: u32, payload: &[u8], content: &mut Content) -> std::result::
             }
             content.bins = bins;
         }
+        SEC_REFERENCE_DICTIONARY => {
+            let mut dictionary = ReferenceDictionary::new();
+            let count = reader.bounded_count(4 + 8 + 4)?;
+            for _ in 0..count {
+                let name = reader.string()?;
+                if dictionary
+                    .last_key_value()
+                    .is_some_and(|(previous, _)| previous >= &name)
+                {
+                    return Err("reference sequence names must be sorted and unique".into());
+                }
+                let length = reader.u64()?;
+                let md5 = reader.string()?;
+                dictionary.insert(
+                    name,
+                    SequenceIdentity {
+                        length: (length > 0).then_some(length),
+                        md5: (!md5.is_empty()).then_some(md5),
+                    },
+                );
+            }
+            if reader.remaining() != 0 {
+                return Err("trailing reference dictionary data".into());
+            }
+            content.dictionary = Some(dictionary);
+        }
         other => return Err(format!("unknown section tag {other}")),
     }
     Ok(())
@@ -544,7 +596,33 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
     if content.bin_size == 0 {
         return Err("bins section declares bin size 0".to_string());
     }
+    if let Some(dictionary) = &content.dictionary {
+        if content.param_format != "kref" || dictionary.is_empty() {
+            return Err("sequence dictionary requires a KREF annotation".into());
+        }
+        for (name, identity) in dictionary {
+            if name.is_empty() || name.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+                return Err("invalid reference dictionary sequence name".into());
+            }
+            if identity.length == Some(0)
+                || identity
+                    .md5
+                    .as_deref()
+                    .is_some_and(|md5| !valid_m5(md5) || identity.length.is_none())
+            {
+                return Err(format!("invalid reference dictionary identity for {name}"));
+            }
+        }
+    }
     for (ci, chr) in index.chromosomes.iter().enumerate() {
+        let length = if let Some(dictionary) = &content.dictionary {
+            dictionary
+                .get(chr)
+                .ok_or_else(|| format!("reference dictionary is missing indexed chromosome {chr}"))?
+                .length
+        } else {
+            None
+        };
         let (first, count) = entries.chr_index[ci];
         let end = first
             .checked_add(count)
@@ -582,7 +660,7 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
                     chr
                 ));
             }
-            if start >= end {
+            if start >= end || length.is_some_and(|length| end > length) {
                 return Err(format!(
                     "chromosome {}: entry {k} has invalid interval [{}, {})",
                     chr, start, end
@@ -729,10 +807,8 @@ fn read_header(bytes: &[u8]) -> std::result::Result<Header, String> {
         return Err(format!("unrecognized endianness mark 0x{endian:08X}"));
     }
     let version = read_u32_at(bytes, 4);
-    if version != FORMAT_VERSION {
-        return Err(format!(
-            "unsupported KCI version {version}, expected {FORMAT_VERSION}"
-        ));
+    if !matches!(version, FORMAT_VERSION | IDENTITY_FORMAT_VERSION) {
+        return Err(format!("unsupported KCI version {version}"));
     }
     let flags = read_u64_at(bytes, 12);
     if flags != 0 {
@@ -779,7 +855,9 @@ fn read_directory(
                 "section {tag}: reserved directory fields are nonzero"
             ));
         }
-        if !ALL_TAGS.contains(&tag) {
+        let identity_section =
+            header.version == IDENTITY_FORMAT_VERSION && tag == SEC_REFERENCE_DICTIONARY;
+        if !BASE_TAGS.contains(&tag) && !identity_section {
             return Err(format!("unknown section tag {tag}"));
         }
         if map.contains_key(&tag) {
@@ -811,6 +889,9 @@ fn read_directory(
             },
         );
     }
+    if header.version == IDENTITY_FORMAT_VERSION && !map.contains_key(&SEC_REFERENCE_DICTIONARY) {
+        return Err("KCI v2 requires a reference dictionary section".into());
+    }
     Ok(map)
 }
 
@@ -840,7 +921,11 @@ fn decode_content(
     sections: &BTreeMap<u32, RawSection>,
 ) -> std::result::Result<Content, String> {
     let mut content = Content::default();
-    for tag in ALL_TAGS {
+    for tag in BASE_TAGS.into_iter().chain(
+        sections
+            .contains_key(&SEC_REFERENCE_DICTIONARY)
+            .then_some(SEC_REFERENCE_DICTIONARY),
+    ) {
         let section = sections
             .get(&tag)
             .ok_or_else(|| format!("missing required section {} (tag {tag})", section_name(tag)))?;
@@ -864,15 +949,35 @@ fn decode_content(
 /// written in ascending tag order: identical input records and parameters
 /// produce byte-identical output regardless of input order.
 pub fn build(records: &[FeatureRecord], params: &BuildParams) -> Result<Vec<u8>> {
+    build_with_dictionary(records, params, None)
+}
+
+fn build_with_dictionary(
+    records: &[FeatureRecord],
+    params: &BuildParams,
+    dictionary: Option<ReferenceDictionary>,
+) -> Result<Vec<u8>> {
     if params.bin_size == 0 {
         return Err(Error::Config("KCI bin_size must be positive".to_string()));
     }
-    let content = derive_content(records, params)?;
-    let mut sections: Vec<(u32, Vec<u8>)> = Vec::with_capacity(ALL_TAGS.len());
-    for tag in ALL_TAGS {
+    let mut content = derive_content(records, params)?;
+    content.dictionary = dictionary;
+    let mut sections: Vec<(u32, Vec<u8>)> = Vec::with_capacity(BASE_TAGS.len() + 1);
+    for tag in BASE_TAGS {
         let payload = encode_payload(tag, &content)?;
         sections.push((tag, payload));
     }
+
+    let version = if content.dictionary.is_some() {
+        validate_content(&content).map_err(Error::Format)?;
+        sections.push((
+            SEC_REFERENCE_DICTIONARY,
+            encode_payload(SEC_REFERENCE_DICTIONARY, &content)?,
+        ));
+        IDENTITY_FORMAT_VERSION
+    } else {
+        FORMAT_VERSION
+    };
 
     let mut canonical = Vec::new();
     for (tag, payload) in &sections {
@@ -902,7 +1007,7 @@ pub fn build(records: &[FeatureRecord], params: &BuildParams) -> Result<Vec<u8>>
 
     let mut out = Vec::with_capacity(HEADER_SIZE as usize + directory.len() + payloads.len());
     out.extend_from_slice(&MAGIC);
-    push_u32(&mut out, FORMAT_VERSION);
+    push_u32(&mut out, version);
     push_u32(&mut out, ENDIAN_MARK);
     push_u64(&mut out, 0); // flags
     push_u64(&mut out, content_fingerprint);
@@ -917,7 +1022,16 @@ pub fn build(records: &[FeatureRecord], params: &BuildParams) -> Result<Vec<u8>>
 /// [`crate::output::atomic_write`]: a failed run leaves no complete-looking
 /// output behind.
 pub fn write_index(path: &Path, records: &[FeatureRecord], params: &BuildParams) -> Result<()> {
-    let bytes = build(records, params)?;
+    write_index_with_dictionary(path, records, params, None)
+}
+
+pub(crate) fn write_index_with_dictionary(
+    path: &Path,
+    records: &[FeatureRecord],
+    params: &BuildParams,
+    dictionary: Option<ReferenceDictionary>,
+) -> Result<()> {
+    let bytes = build_with_dictionary(records, params, dictionary)?;
     crate::output::atomic_write(path, |buffer| {
         buffer.write_all(&bytes)?;
         Ok(())
@@ -1161,10 +1275,13 @@ impl KciIndex {
             .with_bins(self.content.bin_size, self.content.bins.clone()))
     }
 
-    /// Transfers the validated arrays and dictionaries to the query index.
-    pub(crate) fn into_feature_index(self) -> FeatureIndex {
-        FeatureIndex::from_normalized(self.content.index)
-            .with_bins(self.content.bin_size, self.content.bins)
+    /// Transfers the query arrays and their source sequence dictionary.
+    pub(crate) fn into_counting_parts(self) -> (FeatureIndex, Option<ReferenceDictionary>) {
+        (
+            FeatureIndex::from_normalized(self.content.index)
+                .with_bins(self.content.bin_size, self.content.bins),
+            self.content.dictionary,
+        )
     }
 
     /// One-line header summary (version, sections, fingerprints, counts).
@@ -1415,6 +1532,57 @@ mod tests {
     }
 
     #[test]
+    fn versions_keep_reference_identity_separate_from_interval_content() {
+        let records = sample_records();
+        let v1 = build(&records, &params()).unwrap();
+        assert_eq!(read_u32_at(&v1, 4), FORMAT_VERSION);
+        assert!(load(&v1).unwrap().into_counting_parts().1.is_none());
+        let options = BuildParams {
+            format: "kref".into(),
+            ..params()
+        };
+        let build_kref = |md5: &str| {
+            let entries = [
+                (
+                    "chr1".into(),
+                    SequenceIdentity {
+                        length: Some(1000),
+                        md5: Some(md5.into()),
+                    },
+                ),
+                ("chr2".into(), SequenceIdentity::default()),
+            ];
+            build_with_dictionary(&records, &options, Some(ReferenceDictionary::from(entries)))
+                .unwrap()
+        };
+        let v2 = build_kref("00000000000000000000000000000000");
+        assert_eq!(read_u32_at(&v2, 4), IDENTITY_FORMAT_VERSION);
+        assert!(validate(&v2).unwrap().issues.is_empty());
+        let index = load(&v2).unwrap();
+        let different = load(&build_kref("11111111111111111111111111111111")).unwrap();
+        assert_ne!(index.content_fingerprint(), different.content_fingerprint());
+        let (index, dictionary) = index.into_counting_parts();
+        let dictionary = dictionary.unwrap();
+        assert_eq!(
+            dictionary["chr1"].md5.as_deref(),
+            Some("00000000000000000000000000000000")
+        );
+        assert_eq!(dictionary["chr1"].length, Some(1000));
+        assert!(dictionary["chr2"].length.is_none());
+        assert!(dictionary["chr2"].md5.is_none());
+        assert_eq!(index.feature_ids, ["G1", "G2", "G3"]);
+        let mut wrong_version = v1;
+        wrong_version[4..8].copy_from_slice(&IDENTITY_FORMAT_VERSION.to_le_bytes());
+        expect_corrupt(wrong_version);
+
+        let mut damaged = v2;
+        let directory_offset = (HEADER_SIZE + 7 * DIRECTORY_ENTRY_SIZE) as usize;
+        let offset = read_u64_at(&damaged, directory_offset + 8) as usize;
+        damaged[offset + 4] ^= 1;
+        expect_corrupt(damaged);
+    }
+
+    #[test]
     fn rejects_bad_version() {
         let mut bytes = valid_bytes();
         bytes[4] = 9; // version u32 low byte
@@ -1523,7 +1691,7 @@ mod tests {
         for index in [
             FeatureIndex::build(&records).expect("direct build"),
             borrowed,
-            kci.into_feature_index(),
+            kci.into_counting_parts().0,
         ] {
             assert_eq!(index.chromosomes, ["chr0", "chr1", "chr2"]);
             assert_eq!(index.feature_ids, ["G0", "G1"]);

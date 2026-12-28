@@ -6,12 +6,19 @@ For the optional KREF v1 adapter, use the integration manifest prepared by
 `--features kref` against that manifest. The integration build uses the Rust
 minimum declared in `package.metadata.kref`.
 
-When counting directly against a KREF annotation, the alignment's @SQ
-lengths and M5 checksums are compared with the shared KREF dictionary.
+When counting against a KREF annotation or a KREF-derived KCI, the alignment's
+@SQ lengths and M5 checksums are compared with the shared reference dictionary.
 Aliases map annotation names to alignment names before comparison.
 Known mismatches stop counting. Missing evidence is reported on stderr
 unless quiet mode is enabled. Use `count --strict-reference` or
 `run --strict-reference` to require matching LN and M5 across the shared
 dictionary and at least one verified sequence with selected features.
 This check is independent of the reference supplied to decode CRAM.
-KCI indexes and text annotations do not store KREF sequence identities.
+KCI v2 stores the reference dictionary when built from KREF. Index creation
+checks the source identities against the sequence payload when M5 values exist.
+Use `kira-count index --annotation reference.kref --output genes.kci` to bake
+the verified dictionary into the index. Any alias table is applied at index
+creation. Then run `kira-count count --index genes.kci --bam reads.bam
+--strict-reference`. KREF v1 remains unchanged. Existing KCI v1 files are readable
+and text-derived indexes retain the KCI v1 layout. Indexes with no sequence
+identity evidence cannot satisfy strict reference checking.

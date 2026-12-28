@@ -293,8 +293,8 @@ struct FeaturecountsOptions {
 /// Counting options shared by `count` and `run`.
 #[derive(Args, Debug)]
 struct CountArgs {
-    /// Require matching sequence lengths and M5 for the shared KREF annotation dictionary.
-    #[arg(long, conflicts_with = "index")]
+    /// Require matching lengths and M5 for the shared KREF or KCI reference dictionary.
+    #[arg(long)]
     strict_reference: bool,
     /// Alignment input (SAM, BAM or CRAM); repeatable; `-` reads SAM/BAM stdin
     #[arg(long = "bam", value_name = "PATH")]
@@ -600,7 +600,10 @@ fn cmd_index(
     // chromosome names; `count --index` needs no alias table (and one is
     // rejected there via the --alias-map/--index conflict).
     let alias = alias_map.map(AliasMap::from_file).transpose()?;
-    let records = annotation::parse_with_group_policy(
+    let annotation::ParsedAnnotation {
+        records,
+        dictionary,
+    } = annotation::parse_for_index(
         annotation,
         resolved,
         feature_type,
@@ -614,7 +617,7 @@ fn cmd_index(
         format: annotation_format_name(resolved).to_string(),
         bin_size,
     };
-    kci::write_index(output, &records, &params)
+    kci::write_index_with_dictionary(output, &records, &params, dictionary)
 }
 
 fn cmd_count(

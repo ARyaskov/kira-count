@@ -105,6 +105,17 @@ fn count_checks_kref_sequence_identities_in_alignment_dictionaries() {
     builder.finish(&kref).unwrap();
     let alias = root.0.join("aliases.tsv");
     fs::write(&alias, "sourceA\tx\nsourceB\ty\n").unwrap();
+    let kci = root.0.join("genes.kci");
+    let index = Command::new(env!("CARGO_BIN_EXE_kira-count"))
+        .args(["index", "--annotation"])
+        .arg(&kref)
+        .arg("--alias-map")
+        .arg(&alias)
+        .arg("--output")
+        .arg(&kci)
+        .output()
+        .unwrap();
+    assert!(index.status.success(), "{index:?}");
 
     const A: &str = "02737E4E8C87D7466B623C1F844FDD71";
     const B: &str = "42b1b7320f7929acb590ba8254085d4d";
@@ -118,6 +129,17 @@ fn count_checks_kref_sequence_identities_in_alignment_dictionaries() {
             .arg(&alias)
             .args(["--unit", "alignment"])
             .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    let count_index = |input: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_kira-count"))
+            .args(["count", "--bam"])
+            .arg(input)
+            .arg("--index")
+            .arg(&kci)
+            .args(["--unit", "alignment", "--strict-reference"])
             .output()
             .unwrap()
     };
@@ -150,12 +172,12 @@ fn count_checks_kref_sequence_identities_in_alignment_dictionaries() {
         };
         noodles_bam::bai::fs::write(bam_path.with_added_extension("bai"), &index).unwrap();
 
-        for (input, extra) in [
-            (&sam_path, &[][..]),
-            (&bam_path, &[][..]),
-            (&bam_path, &["--region", "x:1-3", "--strict-reference"][..]),
+        for output in [
+            count(&sam_path, &[]),
+            count(&bam_path, &[]),
+            count(&bam_path, &["--region", "x:1-3", "--strict-reference"]),
+            count_index(&bam_path),
         ] {
-            let output = count(input, extra);
             let stderr = String::from_utf8_lossy(&output.stderr);
             if let Some(diagnostic) = expected_error {
                 assert!(!output.status.success(), "{output:?}");
@@ -185,13 +207,17 @@ fn count_checks_kref_sequence_identities_in_alignment_dictionaries() {
             String::from_utf8_lossy(&output.stderr).contains("reference identity unverified"),
             "{output:?}"
         );
-        let output = count(&sam_path, &["--strict-reference"]);
-        assert!(!output.status.success(), "{output:?}");
-        assert!(output.stdout.is_empty(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("reference identity unverified"),
-            "{output:?}"
-        );
+        for output in [
+            count(&sam_path, &["--strict-reference"]),
+            count_index(&sam_path),
+        ] {
+            assert!(!output.status.success(), "{output:?}");
+            assert!(output.stdout.is_empty(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("reference identity unverified"),
+                "{output:?}"
+            );
+        }
     }
 }
 

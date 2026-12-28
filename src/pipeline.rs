@@ -149,8 +149,8 @@ pub fn run_count(params: &CountParams) -> Result<CountRun> {
     run_with_records(params, true, false, GroupValuePolicy::Strict)
 }
 
-/// Count against a KREF annotation and require length and M5 agreement for
-/// the shared alignment dictionary. At least one counted reference must match.
+/// Count against a KREF annotation or KREF-derived KCI and require length and
+/// M5 agreement for the shared dictionary. At least one counted reference must match.
 pub fn run_count_strict_reference(params: &CountParams) -> Result<CountRun> {
     run_with_records(params, true, true, GroupValuePolicy::Strict)
 }
@@ -179,7 +179,8 @@ fn run_with_records(
     } = load_features(params, group_values)?;
     if strict_reference && dictionary.is_none() {
         return Err(Error::Config(
-            "--strict-reference requires a KREF annotation with sequence identities".into(),
+            "--strict-reference requires sequence identities from a KREF annotation or KCI index"
+                .into(),
         ));
     }
     let records = if retain_records { records } else { Vec::new() };
@@ -560,12 +561,12 @@ fn load_features(params: &CountParams, group_values: GroupValuePolicy) -> Result
             }
         }
         let fingerprint = format!("kci-{:016x}", kci_index.content_fingerprint());
-        let index = kci_index.into_feature_index();
+        let (index, dictionary) = kci_index.into_counting_parts();
         return Ok(LoadedFeatures {
             records: Vec::new(),
             index,
             fingerprint,
-            dictionary: None,
+            dictionary,
         });
     }
     let Some(annotation_path) = &params.annotation else {
