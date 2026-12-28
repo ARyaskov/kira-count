@@ -48,7 +48,6 @@ path = "src/main.rs"
 name = "kira_count"
 
 [dependencies]
-kira-reference = { version = "0.1.0", path = "../kira-reference", optional = true }
 noodles-bam = "=0.101.0"
 noodles-bgzf = "=0.55.0"
 noodles-sam = "=0.96.0"
@@ -63,7 +62,6 @@ crc32fast = "=1.5.6"
 memmap2 = { version = "=0.9.12", optional = true }
 
 [features]
-kref = ["dep:kira-reference"]
 default = ["hts"]
 hts = ["dep:kira-bam"]
 mmap = ["dep:memmap2"]
@@ -76,3 +74,12 @@ proptest = "=1.12.0"
 lto = "thin"
 codegen-units = 1
 panic = "unwind"
+
+# Cargo resolves even disabled path dependencies. Keep unpublished packages
+# outside the standalone dependency graph.
+[package.metadata.kref]
+reference = "=0.1.0"
+rust-version = "1.100.1"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("kref"))'] }

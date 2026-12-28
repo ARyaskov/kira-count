@@ -77,12 +77,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
-name = "base64"
-version = "0.23.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
-
-[[package]]
 name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -469,7 +463,6 @@ dependencies = [
  "crc32fast",
  "flate2",
  "kira-bam",
- "kira-reference",
  "kira-scio",
  "memmap2",
  "noodles-bam",
@@ -480,22 +473,6 @@ dependencies = [
  "proptest",
  "serde_json",
  "thiserror",
-]
-
-[[package]]
-name = "kira-reference"
-version = "0.1.0"
-dependencies = [
- "base64",
- "clap",
- "crc32fast",
- "flate2",
- "md-5",
- "memmap2",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
 ]
 
 [[package]]
