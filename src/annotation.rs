@@ -78,6 +78,16 @@ pub enum GroupValuePolicy {
     All,
 }
 
+impl GroupValuePolicy {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::First => "first",
+            Self::All => "all",
+        }
+    }
+}
+
 fn select_group_values<'a>(
     key: &str,
     values: impl IntoIterator<Item = &'a str>,
@@ -208,6 +218,10 @@ impl AliasMap {
             map.insert(from.trim().to_string(), to.trim().to_string());
         }
         Ok(Self { map })
+    }
+
+    pub(crate) fn into_map(self) -> BTreeMap<String, String> {
+        self.map
     }
 
     /// The replacement for `name`, if one is listed.

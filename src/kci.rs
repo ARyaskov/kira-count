@@ -17,7 +17,7 @@
 //! ```text
 //! header (40 bytes):
 //!   offset  0  magic "KCI\0"                ([MAGIC])
-//!   offset  4  version u32                  (1 or 2)
+//!   offset  4  version u32                  (1, 2 or 3)
 //!   offset  8  endian_mark u32              ([ENDIAN_MARK])
 //!   offset 12  flags u64                    (reserved, must be 0)
 //!   offset 20  content_fingerprint u64      (FNV-1a 64, see below)
@@ -56,11 +56,14 @@
 //!   indices (the index, within the chromosome's entry range, of the first
 //!   entry whose start lies in or after the bin). At most one bin per entry
 //!   is stored; readers clamp positions beyond the last stored bin.
-//! * `reference_dictionary` (tag 8, version 2 only): a `u32` entry count,
+//! * `reference_dictionary` (tag 8, versions 2 and 3): a `u32` entry count,
 //!   then the contig name, a `u64` length (0 for unknown), and the M5
 //!   checksum (empty for unknown), in sorted contig name order. Names and
 //!   checksums are length-prefixed UTF-8. Names include any aliases resolved
 //!   at build time. The dictionary may contain additional uncounted contigs.
+//! * `build_provenance` (tag 9, version 3): length-prefixed grouping policy
+//!   and source annotation fingerprint, followed by a u32 pair count and
+//!   sorted length-prefixed source and destination names for applied aliases.
 //!
 //! # Fingerprints
 //!
@@ -71,7 +74,8 @@
 //! merged segments, bins), which is fully determined by the input records
 //! and is recomputable from the file itself. The params fingerprint covers
 //! the [`BuildParams`] fields, which are stored inside the `feature_meta`
-//! and `bins` sections.
+//! and `bins` sections. In v3 the provenance fields also contribute to
+//! the parameters fingerprint.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -88,6 +92,8 @@ pub const MAGIC: [u8; 4] = *b"KCI\0";
 pub const FORMAT_VERSION: u32 = 1;
 /// Format version for KCI indexes with a source sequence dictionary.
 pub const IDENTITY_FORMAT_VERSION: u32 = 2;
+/// Format version for indexes that record annotation provenance.
+pub const PROVENANCE_FORMAT_VERSION: u32 = 3;
 /// Little-endianness mark; a byte-swapped file shows the reversed value and
 /// is rejected with a clear error instead of being misparsed.
 pub const ENDIAN_MARK: u32 = 0x0102_0304;
@@ -108,6 +114,77 @@ pub const SEC_CHR_INDEX: u32 = 6;
 pub const SEC_BINS: u32 = 7;
 /// Section tag: source sequence lengths and M5 values.
 pub const SEC_REFERENCE_DICTIONARY: u32 = 8;
+/// Section tag: grouping policy, source fingerprint and alias map.
+pub const SEC_BUILD_PROVENANCE: u32 = 9;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BuildProvenance {
+    pub(crate) group_values: &'static str,
+    pub(crate) source_fingerprint: String,
+    pub(crate) aliases: BTreeMap<String, String>,
+}
+
+impl BuildProvenance {
+    pub(crate) fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "group_values": self.group_values,
+            "source_annotation_fingerprint": self.source_fingerprint,
+            "aliases": self.aliases,
+        })
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+        push_string(out, self.group_values)?;
+        push_string(out, &self.source_fingerprint)?;
+        let count = u32::try_from(self.aliases.len())
+            .map_err(|_| Error::Unsupported("too many KCI aliases".into()))?;
+        push_u32(out, count);
+        for (source, target) in &self.aliases {
+            push_string(out, source)?;
+            push_string(out, target)?;
+        }
+        Ok(())
+    }
+
+    fn decode(reader: &mut Reader<'_>) -> std::result::Result<Self, String> {
+        let group_values = match reader.string()?.as_str() {
+            "strict" => "strict",
+            "first" => "first",
+            "all" => "all",
+            _ => return Err("invalid grouping policy".into()),
+        };
+        let source_fingerprint = reader.string()?;
+        if source_fingerprint.len() != 16
+            || !source_fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("invalid source annotation fingerprint".into());
+        }
+        let mut aliases = BTreeMap::new();
+        for _ in 0..reader.bounded_count(8)? {
+            let source = reader.string()?;
+            let target = reader.string()?;
+            if source.is_empty()
+                || target.is_empty()
+                || aliases
+                    .last_key_value()
+                    .is_some_and(|(key, _)| key >= &source)
+            {
+                return Err("invalid or unsorted alias names".into());
+            }
+            aliases.insert(source, target);
+        }
+        if reader.remaining() != 0 {
+            return Err("trailing build provenance data".into());
+        }
+        Ok(Self {
+            group_values,
+            source_fingerprint,
+            aliases,
+        })
+    }
+}
 
 const HEADER_SIZE: u64 = 40;
 const DIRECTORY_ENTRY_SIZE: u64 = 32;
@@ -145,25 +222,35 @@ impl Default for BuildParams {
 
 impl BuildParams {
     /// FNV-1a 64 over the length-prefixed strings and the bin size.
-    fn fingerprint(&self) -> u64 {
+    fn fingerprint(&self, provenance: Option<&BuildProvenance>) -> Result<u64> {
         params_fingerprint_of(
             &self.feature_type,
             &self.group_by,
             &self.format,
             self.bin_size,
+            provenance,
         )
     }
 }
 
 /// FNV-1a 64 over the canonical `BuildParams` serialization.
-fn params_fingerprint_of(feature_type: &str, group_by: &str, format: &str, bin_size: u32) -> u64 {
+fn params_fingerprint_of(
+    feature_type: &str,
+    group_by: &str,
+    format: &str,
+    bin_size: u32,
+    provenance: Option<&BuildProvenance>,
+) -> Result<u64> {
     let mut bytes = Vec::new();
     // Length prefixes cannot fail: the strings came from &str values.
     let _ = push_string(&mut bytes, feature_type);
     let _ = push_string(&mut bytes, group_by);
     let _ = push_string(&mut bytes, format);
     push_u32(&mut bytes, bin_size);
-    fnv1a(&bytes)
+    if let Some(provenance) = provenance {
+        provenance.encode(&mut bytes)?;
+    }
+    Ok(fnv1a(&bytes))
 }
 
 /// FNV-1a 64-bit hash.
@@ -309,6 +396,7 @@ struct Content {
     /// Per chromosome: first-entry index per bin.
     bins: Vec<Vec<u64>>,
     dictionary: Option<ReferenceDictionary>,
+    provenance: Option<BuildProvenance>,
 }
 
 /// Human-readable name of a section tag.
@@ -322,6 +410,7 @@ fn section_name(tag: u32) -> &'static str {
         SEC_CHR_INDEX => "chr_index",
         SEC_BINS => "bins",
         SEC_REFERENCE_DICTIONARY => "reference_dictionary",
+        SEC_BUILD_PROVENANCE => "build_provenance",
         _ => "unknown",
     }
 }
@@ -414,6 +503,13 @@ fn encode_payload(tag: u32, content: &Content) -> Result<Vec<u8>> {
                 push_u64(&mut out, identity.length.unwrap_or(0));
                 push_string(&mut out, identity.md5.as_deref().unwrap_or_default())?;
             }
+        }
+        SEC_BUILD_PROVENANCE => {
+            content
+                .provenance
+                .as_ref()
+                .ok_or_else(|| Error::Config("missing KCI build provenance".into()))?
+                .encode(&mut out)?;
         }
         other => {
             return Err(Error::Unsupported(format!(
@@ -552,6 +648,9 @@ fn decode_into(tag: u32, payload: &[u8], content: &mut Content) -> std::result::
                 return Err("trailing reference dictionary data".into());
             }
             content.dictionary = Some(dictionary);
+        }
+        SEC_BUILD_PROVENANCE => {
+            content.provenance = Some(BuildProvenance::decode(&mut reader)?);
         }
         other => return Err(format!("unknown section tag {other}")),
     }
@@ -807,7 +906,10 @@ fn read_header(bytes: &[u8]) -> std::result::Result<Header, String> {
         return Err(format!("unrecognized endianness mark 0x{endian:08X}"));
     }
     let version = read_u32_at(bytes, 4);
-    if !matches!(version, FORMAT_VERSION | IDENTITY_FORMAT_VERSION) {
+    if !matches!(
+        version,
+        FORMAT_VERSION | IDENTITY_FORMAT_VERSION | PROVENANCE_FORMAT_VERSION
+    ) {
         return Err(format!("unsupported KCI version {version}"));
     }
     let flags = read_u64_at(bytes, 12);
@@ -856,8 +958,10 @@ fn read_directory(
             ));
         }
         let identity_section =
-            header.version == IDENTITY_FORMAT_VERSION && tag == SEC_REFERENCE_DICTIONARY;
-        if !BASE_TAGS.contains(&tag) && !identity_section {
+            header.version >= IDENTITY_FORMAT_VERSION && tag == SEC_REFERENCE_DICTIONARY;
+        let provenance_section =
+            header.version == PROVENANCE_FORMAT_VERSION && tag == SEC_BUILD_PROVENANCE;
+        if !BASE_TAGS.contains(&tag) && !identity_section && !provenance_section {
             return Err(format!("unknown section tag {tag}"));
         }
         if map.contains_key(&tag) {
@@ -892,6 +996,9 @@ fn read_directory(
     if header.version == IDENTITY_FORMAT_VERSION && !map.contains_key(&SEC_REFERENCE_DICTIONARY) {
         return Err("KCI v2 requires a reference dictionary section".into());
     }
+    if header.version == PROVENANCE_FORMAT_VERSION && !map.contains_key(&SEC_BUILD_PROVENANCE) {
+        return Err("KCI v3 requires a build provenance section".into());
+    }
     Ok(map)
 }
 
@@ -922,9 +1029,9 @@ fn decode_content(
 ) -> std::result::Result<Content, String> {
     let mut content = Content::default();
     for tag in BASE_TAGS.into_iter().chain(
-        sections
-            .contains_key(&SEC_REFERENCE_DICTIONARY)
-            .then_some(SEC_REFERENCE_DICTIONARY),
+        [SEC_REFERENCE_DICTIONARY, SEC_BUILD_PROVENANCE]
+            .into_iter()
+            .filter(|tag| sections.contains_key(tag)),
     ) {
         let section = sections
             .get(&tag)
@@ -949,18 +1056,20 @@ fn decode_content(
 /// written in ascending tag order: identical input records and parameters
 /// produce byte-identical output regardless of input order.
 pub fn build(records: &[FeatureRecord], params: &BuildParams) -> Result<Vec<u8>> {
-    build_with_dictionary(records, params, None)
+    build_with_provenance(records, params, None, None)
 }
 
-fn build_with_dictionary(
+fn build_with_provenance(
     records: &[FeatureRecord],
     params: &BuildParams,
     dictionary: Option<ReferenceDictionary>,
+    provenance: Option<BuildProvenance>,
 ) -> Result<Vec<u8>> {
     if params.bin_size == 0 {
         return Err(Error::Config("KCI bin_size must be positive".to_string()));
     }
     let mut content = derive_content(records, params)?;
+    content.provenance = provenance;
     content.dictionary = dictionary;
     let mut sections: Vec<(u32, Vec<u8>)> = Vec::with_capacity(BASE_TAGS.len() + 1);
     for tag in BASE_TAGS {
@@ -968,7 +1077,7 @@ fn build_with_dictionary(
         sections.push((tag, payload));
     }
 
-    let version = if content.dictionary.is_some() {
+    let mut version = if content.dictionary.is_some() {
         validate_content(&content).map_err(Error::Format)?;
         sections.push((
             SEC_REFERENCE_DICTIONARY,
@@ -979,6 +1088,14 @@ fn build_with_dictionary(
         FORMAT_VERSION
     };
 
+    if content.provenance.is_some() {
+        version = PROVENANCE_FORMAT_VERSION;
+        sections.push((
+            SEC_BUILD_PROVENANCE,
+            encode_payload(SEC_BUILD_PROVENANCE, &content)?,
+        ));
+    }
+
     let mut canonical = Vec::new();
     for (tag, payload) in &sections {
         push_u32(&mut canonical, *tag);
@@ -986,7 +1103,7 @@ fn build_with_dictionary(
         canonical.extend_from_slice(payload);
     }
     let content_fingerprint = fnv1a(&canonical);
-    let params_fingerprint = params.fingerprint();
+    let params_fingerprint = params.fingerprint(content.provenance.as_ref())?;
 
     // Layout: header, directory, then payloads with 8-byte-aligned padding.
     let mut directory = Vec::new();
@@ -1022,16 +1139,17 @@ fn build_with_dictionary(
 /// [`crate::output::atomic_write`]: a failed run leaves no complete-looking
 /// output behind.
 pub fn write_index(path: &Path, records: &[FeatureRecord], params: &BuildParams) -> Result<()> {
-    write_index_with_dictionary(path, records, params, None)
+    write_index_with_provenance(path, records, params, None, None)
 }
 
-pub(crate) fn write_index_with_dictionary(
+pub(crate) fn write_index_with_provenance(
     path: &Path,
     records: &[FeatureRecord],
     params: &BuildParams,
     dictionary: Option<ReferenceDictionary>,
+    provenance: Option<BuildProvenance>,
 ) -> Result<()> {
-    let bytes = build_with_dictionary(records, params, dictionary)?;
+    let bytes = build_with_provenance(records, params, dictionary, provenance)?;
     crate::output::atomic_write(path, |buffer| {
         buffer.write_all(&bytes)?;
         Ok(())
@@ -1079,7 +1197,9 @@ pub fn load(bytes: &[u8]) -> Result<KciIndex> {
             &content.param_group_by,
             &content.param_format,
             content.bin_size,
-        );
+            content.provenance.as_ref(),
+        )
+        .map_err(|error| error.to_string())?;
         if actual_params != header.params_fingerprint {
             return Err(format!(
                 "params fingerprint mismatch: header 0x{:016X}, computed 0x{:016X}",
@@ -1198,8 +1318,9 @@ pub fn validate(bytes: &[u8]) -> Result<KciValidationReport> {
                 &content.param_group_by,
                 &content.param_format,
                 content.bin_size,
+                content.provenance.as_ref(),
             );
-            if actual_params != header.params_fingerprint {
+            if !actual_params.is_ok_and(|hash| hash == header.params_fingerprint) {
                 report.fingerprints_match = false;
                 report
                     .issues
@@ -1259,6 +1380,11 @@ pub fn inspect(bytes: &[u8]) -> Result<String> {
     });
     if report.issues.is_empty() {
         out.push_str("validation: ok\n");
+        if let Some(provenance) = load(bytes)?.content.provenance {
+            out.push_str(&format!("build provenance {}\n", provenance.json()));
+        } else {
+            out.push_str("build provenance unavailable\n");
+        }
     } else {
         out.push_str(&format!("validation: {} issue(s)\n", report.issues.len()));
         for issue in &report.issues {
@@ -1273,6 +1399,10 @@ impl KciIndex {
     pub fn to_feature_index(&self) -> Result<FeatureIndex> {
         Ok(FeatureIndex::from_normalized(self.content.index.clone())
             .with_bins(self.content.bin_size, self.content.bins.clone()))
+    }
+
+    pub(crate) fn provenance(&self) -> Option<&BuildProvenance> {
+        self.content.provenance.as_ref()
     }
 
     /// Transfers the query arrays and their source sequence dictionary.
@@ -1552,8 +1682,13 @@ mod tests {
                 ),
                 ("chr2".into(), SequenceIdentity::default()),
             ];
-            build_with_dictionary(&records, &options, Some(ReferenceDictionary::from(entries)))
-                .unwrap()
+            build_with_provenance(
+                &records,
+                &options,
+                Some(ReferenceDictionary::from(entries)),
+                None,
+            )
+            .unwrap()
         };
         let v2 = build_kref("00000000000000000000000000000000");
         assert_eq!(read_u32_at(&v2, 4), IDENTITY_FORMAT_VERSION);

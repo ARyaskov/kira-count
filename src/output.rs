@@ -417,6 +417,14 @@ pub struct SummaryMeta {
 /// the `preserve_order` feature). `peak_memory_bytes` is `null` when
 /// unknown.
 pub fn write_summary_json(w: &mut dyn Write, meta: &SummaryMeta) -> Result<()> {
+    write_summary_with_provenance(w, meta, None)
+}
+
+fn write_summary_with_provenance(
+    w: &mut dyn Write,
+    meta: &SummaryMeta,
+    provenance: Option<&crate::kci::BuildProvenance>,
+) -> Result<()> {
     let string = |text: &str| serde_json::to_string(text).expect("string escaping cannot fail");
     let array = |values: &[String]| serde_json::json!(values).to_string();
     let mut fields: Vec<String> = Vec::new();
@@ -450,6 +458,9 @@ pub fn write_summary_json(w: &mut dyn Write, meta: &SummaryMeta) -> Result<()> {
             .map_or_else(|| "null".to_string(), |v| v.to_string()),
     );
     push("warnings", array(&meta.warnings));
+    if let Some(provenance) = provenance {
+        push("annotation_provenance", provenance.json().to_string());
+    }
     writeln!(w, "{{{}}}", fields.join(","))?;
     Ok(())
 }
@@ -823,6 +834,7 @@ static NEXT_RUN_STAGE: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn publish_run(
     out_dir: &Path,
     meta: &SummaryMeta,
+    provenance: Option<&crate::kci::BuildProvenance>,
     counts: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     fs::create_dir_all(out_dir)?;
@@ -837,7 +849,9 @@ pub(crate) fn publish_run(
 
     let mut stage = RunStage::create(out_dir)?;
     stage.render(RUN_OUTPUTS[0], counts)?;
-    stage.render(RUN_OUTPUTS[1], |w| write_summary_json(w, meta))?;
+    stage.render(RUN_OUTPUTS[1], |w| {
+        write_summary_with_provenance(w, meta, provenance)
+    })?;
     stage.render(RUN_OUTPUTS[2], |w| {
         write_pipeline_step_json(w, "count", &meta.tool_version, "ok", &meta.output_paths)
     })?;

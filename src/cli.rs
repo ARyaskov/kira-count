@@ -617,7 +617,12 @@ fn cmd_index(
         format: annotation_format_name(resolved).to_string(),
         bin_size,
     };
-    kci::write_index_with_dictionary(output, &records, &params, dictionary)
+    let provenance = kci::BuildProvenance {
+        group_values: group_values.name(),
+        source_fingerprint: crate::pipeline::file_fingerprint(annotation)?,
+        aliases: alias.map(AliasMap::into_map).unwrap_or_default(),
+    };
+    kci::write_index_with_provenance(output, &records, &params, dictionary, Some(provenance))
 }
 
 fn cmd_count(
@@ -736,16 +741,21 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         peak_memory_bytes: None,
         warnings: stats.warnings,
     };
-    publish_run(out_dir, &meta, |buffer| {
-        emit_native(
-            buffer,
-            OutFormatArg::Tsv,
-            &run.feature_ids,
-            &samples,
-            &counters,
-            fractional,
-        )
-    })
+    publish_run(
+        out_dir,
+        &meta,
+        run.annotation_provenance.as_ref(),
+        |buffer| {
+            emit_native(
+                buffer,
+                OutFormatArg::Tsv,
+                &run.feature_ids,
+                &samples,
+                &counters,
+                fractional,
+            )
+        },
+    )
 }
 
 fn cmd_inspect(index: &Path) -> Result<()> {

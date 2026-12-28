@@ -3359,7 +3359,7 @@ fn strict_reference_refuses_text_derived_kci() {
     let annotation = path_text(&fixture("genes.gtf"));
     let (code, _, stderr) = run_cli(&["index", "--annotation", &annotation, "--output", &kci]);
     assert_success(code, &stderr, "text-derived KCI build");
-    assert_eq!(&fs::read(&kci).unwrap()[4..8], &1u32.to_le_bytes());
+    assert_eq!(&fs::read(&kci).unwrap()[4..8], &3u32.to_le_bytes());
     let input = path_text(&fixture("reads.sam"));
     let (code, _, stderr) = run_cli(&[
         "count",
@@ -3371,4 +3371,76 @@ fn strict_reference_refuses_text_derived_kci() {
     ]);
     assert_ne!(code, 0);
     assert!(stderr.contains("requires sequence identities"), "{stderr}");
+}
+
+#[test]
+fn kci_records_grouping_and_alias_provenance() {
+    let temp = TempDir::new("kci-provenance");
+    let path = |name: &str| path_text(&temp.path().join(name));
+    let (annotation, sam, aliases) = (path("test.gtf"), path("test.sam"), path("aliases.tsv"));
+    fs::write(
+        &annotation,
+        "x\ttest\texon\t1\t3\t.\t+\t.\tgene_id \"G\"; tag \"z\"; tag \"a\";\n",
+    )
+    .unwrap();
+    fs::write(
+        &sam,
+        "@SQ\tSN:chrX\tLN:10\nread\t0\tchrX\t1\t60\t3M\t*\t0\t0\tCCC\tIII\n",
+    )
+    .unwrap();
+    fs::write(&aliases, "x\tchrX\n").unwrap();
+    for (policy, expected) in [("first", "z\t1"), ("all", "a\t1\nz\t1")] {
+        let kci = path(&format!("{policy}.kci"));
+        let (code, _, stderr) = run_cli(&[
+            "index",
+            "--annotation",
+            &annotation,
+            "--output",
+            &kci,
+            "--group-by",
+            "tag",
+            "--group-values",
+            policy,
+            "--alias-map",
+            &aliases,
+        ]);
+        assert_success(code, &stderr, "index");
+        let (code, inspect, stderr) = run_cli(&["inspect", "--index", &kci]);
+        assert_success(code, &stderr, "inspect");
+        assert!(inspect.contains("KCI index: version 3"), "{inspect}");
+        assert!(
+            inspect.contains(&format!("\"group_values\":\"{policy}\"")),
+            "{inspect}"
+        );
+        let out = path(policy);
+        let (code, _, stderr) = run_cli(&[
+            "run",
+            "--index",
+            &kci,
+            "--bam",
+            &sam,
+            "--out-dir",
+            &out,
+            "--unit",
+            "alignment",
+            "--assign-all",
+        ]);
+        assert_success(code, &stderr, "run");
+        let counts = fs::read_to_string(Path::new(&out).join("counts.tsv")).unwrap();
+        assert!(counts.contains(expected), "{counts}");
+        let summary: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(Path::new(&out).join("summary.json")).unwrap(),
+        )
+        .unwrap();
+        let provenance = &summary["annotation_provenance"];
+        assert_eq!(provenance["group_values"], policy);
+        assert_eq!(provenance["aliases"], serde_json::json!({"x": "chrX"}));
+        assert_eq!(
+            provenance["source_annotation_fingerprint"]
+                .as_str()
+                .unwrap()
+                .len(),
+            16
+        );
+    }
 }

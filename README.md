@@ -72,8 +72,9 @@ stored build parameters. The loader checks the file magic, version, CRC32 and
 FNV-1a fingerprints before using the index.
 
 With the KREF adapter enabled, indexes built from KREF store a verified
-reference dictionary in KCI v2 and can serve `count --strict-reference`.
-Text-derived KCI v1 files remain readable.
+reference dictionary in KCI and can serve `count --strict-reference`.
+KCI v3 records the grouping policy, aliases and source annotation fingerprint.
+Existing KCI v1 and v2 files remain readable.
 
 ### Count alignments
 

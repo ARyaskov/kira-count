@@ -133,6 +133,7 @@ pub struct CountRun {
     pub counters: Vec<Counter>,
     /// Content fingerprint of the annotation source.
     pub fingerprint: String,
+    pub(crate) annotation_provenance: Option<kci::BuildProvenance>,
 }
 
 /// Runs the counting pipeline: loads features, then counts every input
@@ -176,6 +177,7 @@ fn run_with_records(
         index,
         fingerprint,
         dictionary,
+        provenance,
     } = load_features(params, group_values)?;
     if strict_reference && dictionary.is_none() {
         return Err(Error::Config(
@@ -256,6 +258,7 @@ fn run_with_records(
         index,
         counters,
         fingerprint,
+        annotation_provenance: provenance,
     })
 }
 
@@ -521,6 +524,7 @@ struct LoadedFeatures {
     index: FeatureIndex,
     fingerprint: String,
     dictionary: Option<ReferenceDictionary>,
+    provenance: Option<kci::BuildProvenance>,
 }
 
 /// Loads annotation features from `--annotation` or `--index`.
@@ -561,12 +565,14 @@ fn load_features(params: &CountParams, group_values: GroupValuePolicy) -> Result
             }
         }
         let fingerprint = format!("kci-{:016x}", kci_index.content_fingerprint());
+        let provenance = kci_index.provenance().cloned();
         let (index, dictionary) = kci_index.into_counting_parts();
         return Ok(LoadedFeatures {
             records: Vec::new(),
             index,
             fingerprint,
             dictionary,
+            provenance,
         });
     }
     let Some(annotation_path) = &params.annotation else {
@@ -595,10 +601,16 @@ fn load_features(params: &CountParams, group_values: GroupValuePolicy) -> Result
         group_values,
     )?;
     let index = FeatureIndex::build(&records)?;
+    let fingerprint = file_fingerprint(annotation_path)?;
     Ok(LoadedFeatures {
         records,
         index,
-        fingerprint: file_fingerprint(annotation_path)?,
+        provenance: Some(kci::BuildProvenance {
+            group_values: group_values.name(),
+            source_fingerprint: fingerprint.clone(),
+            aliases: alias.map(AliasMap::into_map).unwrap_or_default(),
+        }),
+        fingerprint,
         dictionary,
     })
 }
@@ -642,7 +654,7 @@ pub(crate) fn parse_annotation_format(name: &str) -> Result<AnnotationFormat> {
 }
 
 /// FNV-1a 64 over the file bytes, read in chunks.
-fn file_fingerprint(path: &Path) -> Result<String> {
+pub(crate) fn file_fingerprint(path: &Path) -> Result<String> {
     use std::io::Read as _;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut file = fs::File::open(path)?;
