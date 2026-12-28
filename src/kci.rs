@@ -78,6 +78,8 @@
 //! the parameters fingerprint.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::alignment::SequenceIdentity;
@@ -133,12 +135,12 @@ impl BuildProvenance {
         })
     }
 
-    fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
+    fn encode(&self, out: &mut impl Write) -> Result<()> {
         push_string(out, self.group_values)?;
         push_string(out, &self.source_fingerprint)?;
         let count = u32::try_from(self.aliases.len())
             .map_err(|_| Error::Unsupported("too many KCI aliases".into()))?;
-        push_u32(out, count);
+        push_u32(out, count)?;
         for (source, target) in &self.aliases {
             push_string(out, source)?;
             push_string(out, target)?;
@@ -146,7 +148,7 @@ impl BuildProvenance {
         Ok(())
     }
 
-    fn decode(reader: &mut Reader<'_>) -> std::result::Result<Self, String> {
+    fn decode(reader: &mut Reader<impl Read>) -> std::result::Result<Self, String> {
         let group_values = match reader.string()?.as_str() {
             "strict" => "strict",
             "first" => "first",
@@ -203,7 +205,7 @@ pub struct BuildParams {
     pub feature_type: String,
     /// Grouping attribute used when the annotation was parsed.
     pub group_by: String,
-    /// Annotation format name (`gtf`, `gff3`, `bed`, `saf`).
+    /// Annotation format name, such as `gtf`, `gff3`, `bed`, `saf` or `kref`.
     pub format: String,
     /// Genomic bin size for the `bins` section, in bases.
     pub bin_size: u32,
@@ -243,44 +245,44 @@ fn params_fingerprint_of(
 ) -> Result<u64> {
     let mut bytes = Vec::new();
     // Length prefixes cannot fail: the strings came from &str values.
-    let _ = push_string(&mut bytes, feature_type);
-    let _ = push_string(&mut bytes, group_by);
-    let _ = push_string(&mut bytes, format);
-    push_u32(&mut bytes, bin_size);
+    push_string(&mut bytes, feature_type)?;
+    push_string(&mut bytes, group_by)?;
+    push_string(&mut bytes, format)?;
+    push_u32(&mut bytes, bin_size)?;
     if let Some(provenance) = provenance {
         provenance.encode(&mut bytes)?;
     }
     Ok(fnv1a(&bytes))
 }
 
-/// FNV-1a 64-bit hash.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+fn update_fingerprint(hash: &mut u64, bytes: &[u8]) {
     for &byte in bytes {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash = FNV_OFFSET;
+    update_fingerprint(&mut hash, bytes);
     hash
 }
 
-// ---------------------------------------------------------------------------
-// Little-endian primitives
-// ---------------------------------------------------------------------------
-
-fn push_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
+fn push_u32(out: &mut impl Write, value: u32) -> Result<()> {
+    Ok(out.write_all(&value.to_le_bytes())?)
 }
 
-fn push_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
+fn push_u64(out: &mut impl Write, value: u64) -> Result<()> {
+    Ok(out.write_all(&value.to_le_bytes())?)
 }
 
-fn push_string(out: &mut Vec<u8>, value: &str) -> Result<()> {
+fn push_string(out: &mut impl Write, value: &str) -> Result<()> {
     let len = u32::try_from(value.len())
-        .map_err(|_| Error::Unsupported("string is too long for a KCI section".to_string()))?;
-    push_u32(out, len);
-    out.extend_from_slice(value.as_bytes());
-    Ok(())
+        .map_err(|_| Error::Unsupported("KCI string exceeds u32 length".into()))?;
+    push_u32(out, len)?;
+    Ok(out.write_all(value.as_bytes())?)
 }
 
 /// Reads a little-endian `u32` at `offset`; the caller guarantees the range
@@ -300,46 +302,54 @@ fn read_u64_at(bytes: &[u8], offset: usize) -> u64 {
 }
 
 /// Bounds-checked little-endian cursor over one section payload.
-struct Reader<'a> {
-    data: &'a [u8],
-    pos: usize,
+struct Reader<R> {
+    input: R,
+    remaining: u64,
 }
 
-impl<'a> Reader<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+impl<R: Read> Reader<R> {
+    fn new(input: R, length: u64) -> Self {
+        Self {
+            input,
+            remaining: length,
+        }
     }
 
-    fn remaining(&self) -> usize {
-        self.data.len() - self.pos
+    fn remaining(&self) -> u64 {
+        self.remaining
     }
 
-    fn take(&mut self, n: usize) -> std::result::Result<&'a [u8], String> {
-        if self.remaining() < n {
+    fn read(&mut self, out: &mut [u8]) -> std::result::Result<(), String> {
+        let length = out.len() as u64;
+        if self.remaining < length {
             return Err(format!(
-                "section ends prematurely: need {n} bytes, {} remain",
-                self.remaining()
+                "section ends prematurely: need {length} bytes, {} remain",
+                self.remaining
             ));
         }
-        let out = &self.data[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(out)
+        self.input
+            .read_exact(out)
+            .map_err(|error| error.to_string())?;
+        self.remaining -= length;
+        Ok(())
     }
 
     fn u8(&mut self) -> std::result::Result<u8, String> {
-        Ok(self.take(1)?[0])
+        let mut bytes = [0; 1];
+        self.read(&mut bytes)?;
+        Ok(bytes[0])
     }
 
     fn u32(&mut self) -> std::result::Result<u32, String> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        let mut bytes = [0; 4];
+        self.read(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
     }
 
     fn u64(&mut self) -> std::result::Result<u64, String> {
-        let bytes = self.take(8)?;
-        let mut buffer = [0u8; 8];
-        buffer.copy_from_slice(bytes);
-        Ok(u64::from_le_bytes(buffer))
+        let mut bytes = [0; 8];
+        self.read(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
     }
 
     /// Reads a `u32` count, rejecting values that could not fit into the
@@ -347,7 +357,7 @@ impl<'a> Reader<'a> {
     /// attacker-controlled allocation sizes on corrupt input.
     fn bounded_count(&mut self, min_elem: usize) -> std::result::Result<usize, String> {
         let count = self.u32()?;
-        if min_elem > 0 && count as u64 > self.remaining() as u64 / min_elem as u64 {
+        if min_elem > 0 && count as u64 > self.remaining() / min_elem as u64 {
             return Err(format!(
                 "declared count {count} exceeds the remaining section size"
             ));
@@ -359,7 +369,7 @@ impl<'a> Reader<'a> {
     /// bytes per element.
     fn bounded_count64(&mut self, min_elem: u64) -> std::result::Result<u64, String> {
         let count = self.u64()?;
-        if min_elem > 0 && count > self.remaining() as u64 / min_elem {
+        if min_elem > 0 && count > self.remaining() / min_elem {
             return Err(format!(
                 "declared count {count} exceeds the remaining section size"
             ));
@@ -369,9 +379,10 @@ impl<'a> Reader<'a> {
 
     /// Reads a length-prefixed UTF-8 string.
     fn string(&mut self) -> std::result::Result<String, String> {
-        let len = self.u32()? as usize;
-        let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec())
+        let len = self.bounded_count(1)?;
+        let mut bytes = vec![0; len];
+        self.read(&mut bytes)?;
+        String::from_utf8(bytes)
             .map_err(|_| "section contains invalid UTF-8 in a length-prefixed string".to_string())
     }
 }
@@ -390,8 +401,9 @@ struct Content {
     param_feature_type: String,
     param_group_by: String,
     param_format: String,
-    /// Merged segments per feature id, across chromosomes.
+    /// Merged segments across chromosomes, populated only while writing.
     feature_sets: Vec<Vec<Interval>>,
+    feature_set_count: usize,
     bin_size: u32,
     /// Per chromosome: first-entry index per bin.
     bins: Vec<Vec<u64>>,
@@ -426,67 +438,66 @@ const BASE_TAGS: [u32; 7] = [
 ];
 
 /// Encodes one section payload from `content`.
-fn encode_payload(tag: u32, content: &Content) -> Result<Vec<u8>> {
+fn encode_payload(tag: u32, content: &Content, out: &mut impl Write) -> Result<()> {
     let index = &content.index;
     let entries = &index.entries;
-    let mut out = Vec::new();
     match tag {
         SEC_CHROMOSOMES => {
-            push_u32(&mut out, index.chromosomes.len() as u32);
+            push_u32(out, index.chromosomes.len() as u32)?;
             for name in &index.chromosomes {
-                push_string(&mut out, name)?;
+                push_string(out, name)?;
             }
         }
         SEC_FEATURE_IDS => {
-            push_u32(&mut out, index.feature_ids.len() as u32);
+            push_u32(out, index.feature_ids.len() as u32)?;
             for id in &index.feature_ids {
-                push_string(&mut out, id)?;
+                push_string(out, id)?;
             }
         }
         SEC_FEATURE_META => {
-            push_u32(&mut out, index.strands.len() as u32);
-            push_string(&mut out, &content.param_feature_type)?;
-            push_string(&mut out, &content.param_group_by)?;
-            push_string(&mut out, &content.param_format)?;
+            push_u32(out, index.strands.len() as u32)?;
+            push_string(out, &content.param_feature_type)?;
+            push_string(out, &content.param_group_by)?;
+            push_string(out, &content.param_format)?;
             for strand in &index.strands {
-                out.push(strand_code(*strand));
+                out.write_all(&[strand_code(*strand)])?;
             }
         }
         SEC_INTERVALS => {
-            push_u64(&mut out, entries.starts.len() as u64);
+            push_u64(out, entries.starts.len() as u64)?;
             for i in 0..entries.starts.len() {
-                push_u64(&mut out, entries.starts[i]);
-                push_u64(&mut out, entries.ends[i]);
-                push_u32(&mut out, entries.fids[i]);
+                push_u64(out, entries.starts[i])?;
+                push_u64(out, entries.ends[i])?;
+                push_u32(out, entries.fids[i])?;
             }
         }
         SEC_FEATURE_SETS => {
-            push_u32(&mut out, content.feature_sets.len() as u32);
+            push_u32(out, content.feature_sets.len() as u32)?;
             for segments in &content.feature_sets {
-                push_u64(&mut out, segments.len() as u64);
+                push_u64(out, segments.len() as u64)?;
                 for segment in segments {
-                    push_u64(&mut out, segment.start);
-                    push_u64(&mut out, segment.end);
+                    push_u64(out, segment.start)?;
+                    push_u64(out, segment.end)?;
                 }
             }
         }
         SEC_CHR_INDEX => {
-            push_u32(&mut out, entries.chr_index.len() as u32);
+            push_u32(out, entries.chr_index.len() as u32)?;
             for (ci, &(first, count)) in entries.chr_index.iter().enumerate() {
-                push_u64(&mut out, first);
-                push_u64(&mut out, count);
+                push_u64(out, first)?;
+                push_u64(out, count)?;
                 for &max_end in &entries.prefix_max_end[ci] {
-                    push_u64(&mut out, max_end);
+                    push_u64(out, max_end)?;
                 }
             }
         }
         SEC_BINS => {
-            push_u32(&mut out, content.bin_size);
-            push_u32(&mut out, content.bins.len() as u32);
+            push_u32(out, content.bin_size)?;
+            push_u32(out, content.bins.len() as u32)?;
             for chr_bins in &content.bins {
-                push_u64(&mut out, chr_bins.len() as u64);
+                push_u64(out, chr_bins.len() as u64)?;
                 for &entry in chr_bins {
-                    push_u64(&mut out, entry);
+                    push_u64(out, entry)?;
                 }
             }
         }
@@ -497,11 +508,11 @@ fn encode_payload(tag: u32, content: &Content) -> Result<Vec<u8>> {
                 .ok_or_else(|| Error::Config("missing KCI reference dictionary".into()))?;
             let count = u32::try_from(dictionary.len())
                 .map_err(|_| Error::Unsupported("too many KCI reference sequences".into()))?;
-            push_u32(&mut out, count);
+            push_u32(out, count)?;
             for (name, identity) in dictionary {
-                push_string(&mut out, name)?;
-                push_u64(&mut out, identity.length.unwrap_or(0));
-                push_string(&mut out, identity.md5.as_deref().unwrap_or_default())?;
+                push_string(out, name)?;
+                push_u64(out, identity.length.unwrap_or(0))?;
+                push_string(out, identity.md5.as_deref().unwrap_or_default())?;
             }
         }
         SEC_BUILD_PROVENANCE => {
@@ -509,7 +520,7 @@ fn encode_payload(tag: u32, content: &Content) -> Result<Vec<u8>> {
                 .provenance
                 .as_ref()
                 .ok_or_else(|| Error::Config("missing KCI build provenance".into()))?
-                .encode(&mut out)?;
+                .encode(out)?;
         }
         other => {
             return Err(Error::Unsupported(format!(
@@ -517,7 +528,7 @@ fn encode_payload(tag: u32, content: &Content) -> Result<Vec<u8>> {
             )));
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Strand byte code (`+` = 0, `-` = 1, unknown = 2).
@@ -530,8 +541,11 @@ fn strand_code(strand: Strand) -> u8 {
 }
 
 /// Decodes one section payload into `content`.
-fn decode_into(tag: u32, payload: &[u8], content: &mut Content) -> std::result::Result<(), String> {
-    let mut reader = Reader::new(payload);
+fn decode_into(
+    tag: u32,
+    mut reader: Reader<impl Read>,
+    content: &mut Content,
+) -> std::result::Result<(), String> {
     match tag {
         SEC_CHROMOSOMES | SEC_FEATURE_IDS => {
             let count = reader.bounded_count(4)?;
@@ -579,18 +593,19 @@ fn decode_into(tag: u32, payload: &[u8], content: &mut Content) -> std::result::
         }
         SEC_FEATURE_SETS => {
             let features = reader.bounded_count(8)?;
-            let mut sets = Vec::with_capacity(features);
             for _ in 0..features {
                 let count = reader.bounded_count64(SEGMENT_STRIDE)?;
-                let mut segments = Vec::with_capacity(count as usize);
+                let mut previous_end = None;
                 for _ in 0..count {
                     let start = reader.u64()?;
                     let end = reader.u64()?;
-                    segments.push(Interval { start, end });
+                    if start >= end || previous_end.is_some_and(|previous| previous >= start) {
+                        return Err("invalid or unmerged feature segment".into());
+                    }
+                    previous_end = Some(end);
                 }
-                sets.push(segments);
             }
-            content.feature_sets = sets;
+            content.feature_set_count = features;
         }
         SEC_CHR_INDEX => {
             let count = reader.bounded_count(16)?;
@@ -654,6 +669,9 @@ fn decode_into(tag: u32, payload: &[u8], content: &mut Content) -> std::result::
         }
         other => return Err(format!("unknown section tag {other}")),
     }
+    if reader.remaining() != 0 {
+        return Err("trailing section payload bytes".into());
+    }
     Ok(())
 }
 
@@ -676,7 +694,7 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
             index.feature_ids.len()
         ));
     }
-    if content.feature_sets.len() != index.feature_ids.len() {
+    if content.feature_set_count != index.feature_ids.len() {
         return Err(format!(
             "feature_sets covers {} features for {} feature ids",
             content.feature_sets.len(),
@@ -833,7 +851,8 @@ fn derive_content(records: &[FeatureRecord], params: &BuildParams) -> Result<Con
     let entries = &content.index.entries;
     // KCI v1 stores per-feature unions across chromosomes. The query index
     // computes its chromosome-scoped unions from the raw blocks.
-    content.feature_sets = vec![Vec::new(); content.index.feature_ids.len()];
+    content.feature_set_count = content.index.feature_ids.len();
+    content.feature_sets = vec![Vec::new(); content.feature_set_count];
     for i in 0..entries.starts.len() {
         content.feature_sets[entries.fids[i] as usize].push(Interval {
             start: entries.starts[i],
@@ -941,8 +960,15 @@ fn read_directory(
     bytes: &[u8],
     header: &Header,
 ) -> std::result::Result<BTreeMap<u32, RawSection>, String> {
+    read_directory_for(bytes, header, bytes.len() as u64)
+}
+
+fn read_directory_for(
+    bytes: &[u8],
+    header: &Header,
+    file_len: u64,
+) -> std::result::Result<BTreeMap<u32, RawSection>, String> {
     let mut map = BTreeMap::new();
-    let file_len = bytes.len() as u64;
     for i in 0..header.section_count {
         let base = HEADER_SIZE + u64::from(i) * DIRECTORY_ENTRY_SIZE;
         let base = base as usize;
@@ -976,8 +1002,11 @@ fn read_directory(
                 section_name(tag)
             ));
         }
-        if offset > file_len || length > file_len - offset {
-            let end = offset + length;
+        if offset < HEADER_SIZE + u64::from(header.section_count) * DIRECTORY_ENTRY_SIZE
+            || offset > file_len
+            || length > file_len - offset
+        {
+            let end = offset.saturating_add(length);
             return Err(format!(
                 "section {} ({tag}): payload [{offset}, {end}) is out of bounds \
                  for a {file_len}-byte file",
@@ -999,6 +1028,14 @@ fn read_directory(
     if header.version == PROVENANCE_FORMAT_VERSION && !map.contains_key(&SEC_BUILD_PROVENANCE) {
         return Err("KCI v3 requires a build provenance section".into());
     }
+    let mut ranges: Vec<_> = map
+        .values()
+        .map(|sec| (sec.offset, sec.offset + sec.length))
+        .collect();
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err("overlapping section payloads".into());
+    }
     Ok(map)
 }
 
@@ -1012,14 +1049,18 @@ fn section_payload<'a>(bytes: &'a [u8], section: &RawSection) -> Option<&'a [u8]
 /// Recomputes the content fingerprint from the section payloads:
 /// FNV-1a 64 over `tag u32 || length u64 || payload` in ascending tag order.
 fn content_fingerprint_from(bytes: &[u8], sections: &BTreeMap<u32, RawSection>) -> u64 {
-    let mut canonical = Vec::new();
+    let mut hash = FNV_OFFSET;
     for (&tag, section) in sections {
-        push_u32(&mut canonical, tag);
-        push_u64(&mut canonical, section.length);
+        fingerprint_section_header(&mut hash, tag, section.length);
         let payload = section_payload(bytes, section).unwrap_or_default();
-        canonical.extend_from_slice(payload);
+        update_fingerprint(&mut hash, payload);
     }
-    fnv1a(&canonical)
+    hash
+}
+
+fn fingerprint_section_header(hash: &mut u64, tag: u32, length: u64) {
+    update_fingerprint(hash, &tag.to_le_bytes());
+    update_fingerprint(hash, &length.to_le_bytes());
 }
 
 /// Decodes every required section into owned content and cross-checks it.
@@ -1038,7 +1079,7 @@ fn decode_content(
             .ok_or_else(|| format!("missing required section {} (tag {tag})", section_name(tag)))?;
         let payload = section_payload(bytes, section)
             .ok_or_else(|| format!("section {} is out of bounds", section_name(tag)))?;
-        decode_into(tag, payload, &mut content)
+        decode_into(tag, Reader::new(payload, section.length), &mut content)
             .map_err(|e| format!("section {}: {e}", section_name(tag)))?;
     }
     validate_content(&content)?;
@@ -1065,74 +1106,112 @@ fn build_with_provenance(
     dictionary: Option<ReferenceDictionary>,
     provenance: Option<BuildProvenance>,
 ) -> Result<Vec<u8>> {
+    let mut bytes = Cursor::new(Vec::new());
+    write_index_to(&mut bytes, records, params, dictionary, provenance)?;
+    Ok(bytes.into_inner())
+}
+
+/// Estimates encoded section lengths without retaining another copy.
+#[derive(Default)]
+struct CountBytes(u64);
+
+impl Write for CountBytes {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| io::Error::other("KCI section exceeds 64-bit length"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct CheckedWrite<'a, W> {
+    inner: &'a mut W,
+    crc: crc32fast::Hasher,
+    fingerprint: &'a mut u64,
+}
+
+impl<W: Write> Write for CheckedWrite<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.crc.update(&bytes[..written]);
+        update_fingerprint(self.fingerprint, &bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_index_to(
+    out: &mut (impl Write + Seek),
+    records: &[FeatureRecord],
+    params: &BuildParams,
+    dictionary: Option<ReferenceDictionary>,
+    provenance: Option<BuildProvenance>,
+) -> Result<()> {
     if params.bin_size == 0 {
         return Err(Error::Config("KCI bin_size must be positive".to_string()));
     }
     let mut content = derive_content(records, params)?;
     content.provenance = provenance;
     content.dictionary = dictionary;
-    let mut sections: Vec<(u32, Vec<u8>)> = Vec::with_capacity(BASE_TAGS.len() + 1);
-    for tag in BASE_TAGS {
-        let payload = encode_payload(tag, &content)?;
-        sections.push((tag, payload));
-    }
-
-    let mut version = if content.dictionary.is_some() {
+    let mut tags = BASE_TAGS.to_vec();
+    let mut version = FORMAT_VERSION;
+    if content.dictionary.is_some() {
         validate_content(&content).map_err(Error::Format)?;
-        sections.push((
-            SEC_REFERENCE_DICTIONARY,
-            encode_payload(SEC_REFERENCE_DICTIONARY, &content)?,
-        ));
-        IDENTITY_FORMAT_VERSION
-    } else {
-        FORMAT_VERSION
-    };
-
+        tags.push(SEC_REFERENCE_DICTIONARY);
+        version = IDENTITY_FORMAT_VERSION;
+    }
     if content.provenance.is_some() {
+        tags.push(SEC_BUILD_PROVENANCE);
         version = PROVENANCE_FORMAT_VERSION;
-        sections.push((
-            SEC_BUILD_PROVENANCE,
-            encode_payload(SEC_BUILD_PROVENANCE, &content)?,
-        ));
     }
 
-    let mut canonical = Vec::new();
-    for (tag, payload) in &sections {
-        push_u32(&mut canonical, *tag);
-        push_u64(&mut canonical, payload.len() as u64);
-        canonical.extend_from_slice(payload);
-    }
-    let content_fingerprint = fnv1a(&canonical);
+    let mut fingerprint = FNV_OFFSET;
     let params_fingerprint = params.fingerprint(content.provenance.as_ref())?;
+    let mut directory = Vec::with_capacity(tags.len() * DIRECTORY_ENTRY_SIZE as usize);
+    let mut offset = HEADER_SIZE + tags.len() as u64 * DIRECTORY_ENTRY_SIZE;
+    let header_bytes = vec![0; offset as usize];
+    out.write_all(&header_bytes)?;
+    for &tag in &tags {
+        let mut size = CountBytes::default();
+        encode_payload(tag, &content, &mut size)?;
+        let CountBytes(length) = size;
+        fingerprint_section_header(&mut fingerprint, tag, length);
+        let mut writer = CheckedWrite {
+            inner: out,
+            crc: crc32fast::Hasher::new(),
+            fingerprint: &mut fingerprint,
+        };
+        encode_payload(tag, &content, &mut writer)?;
 
-    // Layout: header, directory, then payloads with 8-byte-aligned padding.
-    let mut directory = Vec::new();
-    let mut payloads = Vec::new();
-    let mut offset = HEADER_SIZE + sections.len() as u64 * DIRECTORY_ENTRY_SIZE;
-    for (tag, payload) in &sections {
-        push_u32(&mut directory, *tag);
-        push_u32(&mut directory, 0); // reserved
-        push_u64(&mut directory, offset);
-        push_u64(&mut directory, payload.len() as u64);
-        push_u32(&mut directory, crc32fast::hash(payload));
-        push_u32(&mut directory, 0); // reserved
-        payloads.extend_from_slice(payload);
-        let padding = (8 - (payload.len() as u64 % 8)) % 8;
-        payloads.resize(payloads.len() + padding as usize, 0);
-        offset += payload.len() as u64 + padding;
+        push_u32(&mut directory, tag)?;
+        push_u32(&mut directory, 0)?;
+        push_u64(&mut directory, offset)?;
+        push_u64(&mut directory, length)?;
+        push_u32(&mut directory, writer.crc.finalize())?;
+        push_u32(&mut directory, 0)?;
+        let padding = (8 - length % 8) % 8;
+        out.write_all(&[0; 8][..padding as usize])?;
+        offset += length + padding;
     }
 
-    let mut out = Vec::with_capacity(HEADER_SIZE as usize + directory.len() + payloads.len());
-    out.extend_from_slice(&MAGIC);
-    push_u32(&mut out, version);
-    push_u32(&mut out, ENDIAN_MARK);
-    push_u64(&mut out, 0); // flags
-    push_u64(&mut out, content_fingerprint);
-    push_u64(&mut out, params_fingerprint);
-    push_u32(&mut out, sections.len() as u32);
-    out.extend_from_slice(&directory);
-    out.extend_from_slice(&payloads);
-    Ok(out)
+    out.seek(SeekFrom::Start(0))?;
+    out.write_all(&MAGIC)?;
+    push_u32(out, version)?;
+    push_u32(out, ENDIAN_MARK)?;
+    push_u64(out, 0)?;
+    push_u64(out, fingerprint)?;
+    push_u64(out, params_fingerprint)?;
+    push_u32(out, tags.len() as u32)?;
+    out.write_all(&directory)?;
+    Ok(())
 }
 
 /// Builds the index and writes it to `path` atomically via
@@ -1149,10 +1228,8 @@ pub(crate) fn write_index_with_provenance(
     dictionary: Option<ReferenceDictionary>,
     provenance: Option<BuildProvenance>,
 ) -> Result<()> {
-    let bytes = build_with_provenance(records, params, dictionary, provenance)?;
-    crate::output::atomic_write(path, |buffer| {
-        buffer.write_all(&bytes)?;
-        Ok(())
+    crate::output::atomic_write_file(path, |buffer| {
+        write_index_to(buffer, records, params, dictionary, provenance)
     })
 }
 
@@ -1185,37 +1262,111 @@ pub fn load(bytes: &[u8]) -> Result<KciIndex> {
             }
         }
         let content = decode_content(bytes, &sections)?;
-        let actual_content = content_fingerprint_from(bytes, &sections);
-        if actual_content != header.content_fingerprint {
-            return Err(format!(
-                "content fingerprint mismatch: header 0x{:016X}, computed 0x{:016X}",
-                header.content_fingerprint, actual_content
-            ));
-        }
-        let actual_params = params_fingerprint_of(
-            &content.param_feature_type,
-            &content.param_group_by,
-            &content.param_format,
-            content.bin_size,
-            content.provenance.as_ref(),
-        )
-        .map_err(|error| error.to_string())?;
-        if actual_params != header.params_fingerprint {
-            return Err(format!(
-                "params fingerprint mismatch: header 0x{:016X}, computed 0x{:016X}",
-                header.params_fingerprint, actual_params
-            ));
-        }
-        Ok(KciIndex {
-            version: header.version,
-            flags: header.flags,
-            section_count: header.section_count,
-            content_fingerprint: header.content_fingerprint,
-            params_fingerprint: header.params_fingerprint,
-            content,
-        })
+        checked_index(header, content, content_fingerprint_from(bytes, &sections))
     })();
     checked.map_err(Error::Corrupt)
+}
+
+fn checked_index(
+    header: Header,
+    content: Content,
+    actual_content: u64,
+) -> std::result::Result<KciIndex, String> {
+    if actual_content != header.content_fingerprint {
+        return Err(format!(
+            "content fingerprint mismatch: header 0x{:016X}, computed 0x{:016X}",
+            header.content_fingerprint, actual_content
+        ));
+    }
+    let actual_params = params_fingerprint_of(
+        &content.param_feature_type,
+        &content.param_group_by,
+        &content.param_format,
+        content.bin_size,
+        content.provenance.as_ref(),
+    )
+    .map_err(|error| error.to_string())?;
+    if actual_params != header.params_fingerprint {
+        return Err(format!(
+            "params fingerprint mismatch: header 0x{:016X}, computed 0x{:016X}",
+            header.params_fingerprint, actual_params
+        ));
+    }
+    Ok(KciIndex {
+        version: header.version,
+        flags: header.flags,
+        section_count: header.section_count,
+        content_fingerprint: header.content_fingerprint,
+        params_fingerprint: header.params_fingerprint,
+        content,
+    })
+}
+
+struct CheckedRead<'a, R> {
+    inner: &'a mut R,
+    crc: crc32fast::Hasher,
+    fingerprint: &'a mut u64,
+}
+
+impl<R: Read> Read for CheckedRead<'_, R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(bytes)?;
+        self.crc.update(&bytes[..read]);
+        update_fingerprint(self.fingerprint, &bytes[..read]);
+        Ok(read)
+    }
+}
+
+/// Loads a KCI from a bounded buffer without materializing the file bytes.
+pub fn load_file(path: &Path, buffer_bytes: usize) -> Result<KciIndex> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut source = BufReader::with_capacity(buffer_bytes.clamp(1, 64 * 1024), file);
+    let mut header_bytes = vec![0; HEADER_SIZE as usize];
+    source.read_exact(&mut header_bytes)?;
+    let sections = read_u32_at(&header_bytes, 36);
+    if sections > MAX_SECTIONS {
+        return Err(Error::Corrupt(format!(
+            "oversized section_count {sections}"
+        )));
+    }
+    header_bytes.resize(
+        (HEADER_SIZE + u64::from(sections) * DIRECTORY_ENTRY_SIZE) as usize,
+        0,
+    );
+    source.read_exact(&mut header_bytes[HEADER_SIZE as usize..])?;
+    let header = read_header(&header_bytes).map_err(Error::Corrupt)?;
+    let sections = read_directory_for(&header_bytes, &header, size).map_err(Error::Corrupt)?;
+    let mut content = Content::default();
+    let mut fingerprint = FNV_OFFSET;
+    for tag in BASE_TAGS {
+        if !sections.contains_key(&tag) {
+            return Err(Error::Corrupt(format!(
+                "missing required section {}",
+                section_name(tag)
+            )));
+        }
+    }
+    for (&tag, section) in &sections {
+        source.seek(SeekFrom::Start(section.offset))?;
+        fingerprint_section_header(&mut fingerprint, tag, section.length);
+        let mut input = CheckedRead {
+            inner: &mut source,
+            crc: crc32fast::Hasher::new(),
+            fingerprint: &mut fingerprint,
+        };
+        let decoded = decode_into(tag, Reader::new(&mut input, section.length), &mut content);
+        decoded
+            .map_err(|error| Error::Corrupt(format!("section {}: {error}", section_name(tag))))?;
+        if input.crc.finalize() != section.crc32 {
+            return Err(Error::Corrupt(format!(
+                "section {}: CRC mismatch",
+                section_name(tag)
+            )));
+        }
+    }
+    validate_content(&content).map_err(Error::Corrupt)?;
+    checked_index(header, content, fingerprint).map_err(Error::Corrupt)
 }
 
 /// Loads a KCI index from `path` through a read-only memory map and feeds
@@ -1920,6 +2071,12 @@ mod tests {
         let path = dir.join("index.kci");
         write_index(&path, &sample_records(), &params()).expect("write_index");
         let bytes = fs::read(&path).expect("read back");
+        assert_eq!(
+            bytes,
+            valid_bytes(),
+            "file and in-memory encoding must match"
+        );
+        let stream = load_file(&path, 3).expect("load through a tiny buffer");
         let kci = load(&bytes).expect("load written index");
         assert_eq!(kci.n_features(), 3);
         assert_eq!(kci.n_chromosomes(), 2);
@@ -1928,6 +2085,27 @@ mod tests {
             1,
             "no temp files"
         );
+        assert_eq!(stream.content_fingerprint(), kci.content_fingerprint());
+        assert_eq!(stream.params_fingerprint(), kci.params_fingerprint());
+        assert_eq!(
+            stream.to_feature_index().unwrap().feature_ids,
+            kci.to_feature_index().unwrap().feature_ids
+        );
+
+        let header = read_header(&bytes).unwrap();
+        let sections = read_directory(&bytes, &header).unwrap();
+        let section = &sections[&SEC_CHROMOSOMES];
+        let mut corrupted = bytes.clone();
+        corrupted[section.offset as usize + section.length as usize - 1] ^= 1;
+        fs::write(&path, &corrupted).unwrap();
+        assert!(
+            load_file(&path, 3)
+                .unwrap_err()
+                .to_string()
+                .contains("CRC mismatch")
+        );
+        fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(load_file(&path, 3).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

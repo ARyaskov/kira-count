@@ -810,6 +810,13 @@ pub fn atomic_write<F>(path: &Path, produce: F) -> Result<()>
 where
     F: FnOnce(&mut dyn Write) -> Result<()>,
 {
+    atomic_write_file(path, |file| produce(file))
+}
+
+pub(crate) fn atomic_write_file(
+    path: &Path,
+    produce: impl FnOnce(&mut BufWriter<fs::File>) -> Result<()>,
+) -> Result<()> {
     let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
         Error::Unsupported(format!("path `{}` has no usable file name", path.display()))
     })?;

@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use crate::aggregate::Counter;
 use crate::alignment::{Header, LibraryCheck, Reader};
 use crate::annotation::{
-    self, AliasMap, AnnotationFormat, FeatureRecord, GroupValuePolicy, ReferenceDictionary,
-    ReferenceVerification, valid_m5,
+    self, AliasMap, AnnotationFormat, AnnotationLoadOptions, FeatureRecord, GroupValuePolicy,
+    ReferenceDictionary, ReferenceVerification, valid_m5,
 };
 use crate::counting::{
     AssignmentScratch, CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats,
@@ -79,7 +79,7 @@ pub struct CountParams {
     pub seed: u64,
     /// Worker threads (at least 1).
     pub threads: usize,
-    /// Operational budget for each pairing partition or the name validation set.
+    /// Working budget for KREF tables, collation, and parallel counting buffers.
     pub memory_limit: u64,
     /// Directory for external-memory temporary files.
     pub tmp_dir: Option<PathBuf>,
@@ -599,14 +599,14 @@ fn load_features(
     group_values: GroupValuePolicy,
     verify: ReferenceVerification,
 ) -> Result<LoadedFeatures> {
+    let memory_limit = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
     if let Some(index_path) = &params.index {
         if verify != ReferenceVerification::Dictionary {
             return Err(Error::Config(
                 "sequence or semantic verification requires the original KREF annotation".into(),
             ));
         }
-        let bytes = fs::read(index_path)?;
-        let kci_index = kci::load(&bytes)?;
+        let kci_index = kci::load_file(index_path, memory_limit)?;
         // The stored build parameters are authoritative: the cached
         // features were parsed with them, so a conflicting CLI flag would
         // silently ask a question the index cannot answer.
@@ -674,7 +674,7 @@ fn load_features(
         &params.group_by,
         alias.as_ref(),
         group_values,
-        verify,
+        AnnotationLoadOptions::new(verify, memory_limit, params.tmp_dir.as_deref()),
     )?;
     let index = FeatureIndex::build(&records)?;
     let fingerprint = file_fingerprint(annotation_path)?;

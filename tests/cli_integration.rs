@@ -3414,6 +3414,8 @@ fn kci_records_grouping_and_alias_provenance() {
         );
         let out = path(policy);
         let (code, _, stderr) = run_cli(&[
+            "--memory-limit",
+            "1K",
             "run",
             "--index",
             &kci,

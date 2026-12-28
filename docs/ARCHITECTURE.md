@@ -94,9 +94,16 @@ the number of assignment workers. The producer batches up to 256 units, with
 an estimated byte threshold and a channel capacity of four batches. Workers
 reuse query buffers and header lookups. Fractional counters allocate on demand.
 
-The working budget reserves half for encoded collation, one quarter for
+KCI serialization writes sections directly to a staging file and fills the
+section directory after writing. Native indexed counting decodes from a
+buffer of up to 64 KiB, computing the existing checksums and fingerprints
+during the read. KREF loading uses the configured working budget for
+resident tables and places overflow in the configured temporary directory.
+
+The counting phase reserves half for encoded collation, one quarter for
 worker counters and one quarter for live batches. At least one unit and one
 counter must fit in process memory. Decoded groups, the annotation index,
 previous sample columns, reader buffers and allocator overhead are additional.
+The budget is applied to individual phases and does not cap process RSS.
 Native and HTSeq CLI paths release the raw annotation rows after index creation.
 The public `run_count` API keeps them for callers needing feature metadata.

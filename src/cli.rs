@@ -12,7 +12,8 @@ use crate::VERSION;
 use crate::aggregate::Counter;
 use crate::alignment::{LibraryCheck, Reader, ReaderKind};
 use crate::annotation::{
-    self, AliasMap, AnnotationFormat, FeatureRecord, GroupValuePolicy, ReferenceVerification,
+    self, AliasMap, AnnotationFormat, AnnotationLoadOptions, FeatureRecord, GroupValuePolicy,
+    ReferenceVerification,
 };
 use crate::compatibility::{featurecounts_config, htseq_config, htseq_mode, htseq_stranded};
 use crate::counting::{
@@ -51,7 +52,7 @@ struct Cli {
     /// Counting worker threads (at least 1)
     #[arg(long, global = true, value_name = "N")]
     threads: Option<usize>,
-    /// Working budget for collation, worker counters and queued batches, e.g. 2G
+    /// Working budget for reference tables, collation, counters and queued batches, e.g. 2G
     #[arg(long, global = true, value_name = "SIZE", default_value = "2G")]
     memory_limit: String,
     /// Directory for external-memory temporary files
@@ -505,8 +506,8 @@ pub fn entry() -> Result<()> {
             &feature_type,
             (&group_by, group_values),
             format.as_deref(),
-            bin_size,
-            alias_map.as_deref(),
+            (bin_size, alias_map.as_deref()),
+            &globals,
         ),
         Command::Count {
             args,
@@ -594,8 +595,8 @@ fn cmd_index(
     feature_type: &str,
     (group_by, group_values): (&str, GroupValuePolicy),
     format: Option<&str>,
-    bin_size: u32,
-    alias_map: Option<&Path>,
+    (bin_size, alias_map): (u32, Option<&Path>),
+    globals: &Globals,
 ) -> Result<()> {
     let resolved = match format {
         Some(name) => parse_annotation_format(name)?,
@@ -615,6 +616,11 @@ fn cmd_index(
         group_by,
         alias.as_ref(),
         group_values,
+        AnnotationLoadOptions::new(
+            ReferenceVerification::IndexBuild,
+            usize::try_from(globals.memory_limit).unwrap_or(usize::MAX),
+            globals.tmp_dir.as_deref(),
+        ),
     )?;
     let params = BuildParams {
         feature_type: feature_type.to_string(),

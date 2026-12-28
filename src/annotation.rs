@@ -280,7 +280,7 @@ pub fn parse_with_group_policy(
         group_by,
         alias,
         policy,
-        ReferenceVerification::Dictionary,
+        AnnotationLoadOptions::default(),
     )?
     .records)
 }
@@ -313,6 +313,36 @@ impl ReferenceVerification {
     }
 }
 
+pub(crate) struct AnnotationLoadOptions {
+    verify: ReferenceVerification,
+    #[cfg(feature = "kref")]
+    memory_limit: usize,
+    #[cfg(feature = "kref")]
+    tmp_dir: Option<std::path::PathBuf>,
+}
+
+impl AnnotationLoadOptions {
+    pub(crate) fn new(
+        verify: ReferenceVerification,
+        _memory_limit: usize,
+        _tmp_dir: Option<&Path>,
+    ) -> Self {
+        Self {
+            verify,
+            #[cfg(feature = "kref")]
+            memory_limit: _memory_limit,
+            #[cfg(feature = "kref")]
+            tmp_dir: _tmp_dir.map(Path::to_path_buf),
+        }
+    }
+}
+
+impl Default for AnnotationLoadOptions {
+    fn default() -> Self {
+        Self::new(ReferenceVerification::Dictionary, 1 << 30, None)
+    }
+}
+
 pub(crate) struct ParsedAnnotation {
     pub records: Vec<FeatureRecord>,
     /// Present for KREF, even if it contains annotations only.
@@ -326,9 +356,9 @@ pub(crate) fn parse_with_dictionary(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
-    verify: ReferenceVerification,
+    options: AnnotationLoadOptions,
 ) -> Result<ParsedAnnotation> {
-    parse_annotation(path, format, feature_type, group_by, alias, policy, verify)
+    parse_annotation(path, format, feature_type, group_by, alias, policy, options)
 }
 
 /// Validate the source sequence identities once before embedding them in an index.
@@ -339,16 +369,10 @@ pub(crate) fn parse_for_index(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
+    mut options: AnnotationLoadOptions,
 ) -> Result<ParsedAnnotation> {
-    parse_annotation(
-        path,
-        format,
-        feature_type,
-        group_by,
-        alias,
-        policy,
-        ReferenceVerification::IndexBuild,
-    )
+    options.verify = ReferenceVerification::IndexBuild;
+    parse_annotation(path, format, feature_type, group_by, alias, policy, options)
 }
 
 fn parse_annotation(
@@ -358,19 +382,19 @@ fn parse_annotation(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
-    verify: ReferenceVerification,
+    options: AnnotationLoadOptions,
 ) -> Result<ParsedAnnotation> {
     validate_group_policy(format, group_by, policy)?;
     let (records, dictionary) = match format {
         #[cfg(feature = "kref")]
         AnnotationFormat::Kref => {
             let (records, dictionary) =
-                parse_kref(path, feature_type, group_by, alias, policy, verify)?;
+                parse_kref(path, feature_type, group_by, alias, policy, options)?;
             (records, Some(dictionary))
         }
         format => {
             if matches!(
-                verify,
+                options.verify,
                 ReferenceVerification::Sequences | ReferenceVerification::Semantic
             ) {
                 return Err(Error::Config(
@@ -1080,20 +1104,29 @@ fn parse_kref(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
-    verify: ReferenceVerification,
+    options: AnnotationLoadOptions,
 ) -> Result<(Vec<FeatureRecord>, ReferenceDictionary)> {
     use kira_reference::annotation::Strand as RefStrand;
-    let db = kira_reference::ReferenceDb::open_auto(path, 1 << 30)
-        .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
+    let verify = options.verify;
+    let db = kira_reference::ReferenceDb::open_auto_in(
+        path,
+        options.memory_limit,
+        options.tmp_dir.as_deref(),
+    )
+    .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
     let dictionary = kref_dictionary(&db, alias)?;
     if verify == ReferenceVerification::Semantic
         || (verify == ReferenceVerification::IndexBuild
             && dictionary.values().any(|entry| entry.md5.is_some()))
     {
-        db.verify_with_level(kira_reference::VerificationLevel::Semantic)
-            .map_err(|error| {
-                Error::Format(format!("{}: verify KREF source: {error}", path.display()))
-            })?;
+        db.verify_with_budget(
+            kira_reference::VerificationLevel::Semantic,
+            options.memory_limit,
+            options.tmp_dir.as_deref(),
+        )
+        .map_err(|error| {
+            Error::Format(format!("{}: verify KREF source: {error}", path.display()))
+        })?;
     }
     let mut records = Vec::new();
     let mut push_span = |group: &str, chr: &str, span: kira_reference::Interval, strand| {
