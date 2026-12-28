@@ -68,3 +68,173 @@ fn count_kref_matches_saf_and_does_not_count_introns() {
     assert_eq!(count(&kref), b"gene1\t1\n");
     assert_eq!(count(&saf), b"gene1\t1\n");
 }
+
+struct TestDirectory(std::path::PathBuf);
+
+impl TestDirectory {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("kira-count-{label}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn count_checks_kref_sequence_identities_in_alignment_dictionaries() {
+    use noodles_sam::alignment::io::Write as _;
+    use std::io::Cursor;
+
+    let root = TestDirectory::new("kref-identity");
+    let kref = root.0.join("genes.kref");
+    let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+    builder
+        .add_annotation(
+            &b"sourceA\ttest\texon\t1\t3\t.\t+\t.\tgene_id \"geneA\";\nsourceB\ttest\texon\t4\t6\t.\t+\t.\tgene_id \"geneB\";\n"[..],
+            Format::Gtf,
+        )
+        .unwrap();
+    builder
+        .add_fasta(&b">sourceA\nAAAAAAAAAAAA\n>sourceB\nCCCCCCCCCCCC\n"[..])
+        .unwrap();
+    builder.finish(&kref).unwrap();
+    let alias = root.0.join("aliases.tsv");
+    fs::write(&alias, "sourceA\tx\nsourceB\ty\n").unwrap();
+
+    const A: &str = "02737E4E8C87D7466B623C1F844FDD71";
+    const B: &str = "42b1b7320f7929acb590ba8254085d4d";
+    let count = |input: &std::path::Path, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kira-count"))
+            .args(["count", "--bam"])
+            .arg(input)
+            .arg("--annotation")
+            .arg(&kref)
+            .arg("--alias-map")
+            .arg(&alias)
+            .args(["--unit", "alignment"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+
+    let sam_path = root.0.join("reads.sam");
+    for (length, digest, expected_error) in [
+        (12, A, None),
+        (13, A, Some("@SQ length 13 disagrees")),
+        (12, B, Some("@SQ M5")),
+    ] {
+        // Reverse the header order relative to the annotation. The reference
+        // name, including explicit aliases, is the join key.
+        let sam = format!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:y\tLN:12\tM5:{B}\n@SQ\tSN:x\tLN:{length}\tM5:{digest}\nr\t0\tx\t1\t60\t3M\t*\t0\t0\tAAA\tIII\n"
+        );
+        fs::write(&sam_path, &sam).unwrap();
+
+        let bam_path = root.0.join(format!("{length}-{digest}.bam"));
+        let mut source = noodles_sam::io::Reader::new(Cursor::new(sam));
+        let header = source.read_header().unwrap();
+        let mut sink = noodles_bam::io::Writer::new(fs::File::create(&bam_path).unwrap());
+        sink.write_header(&header).unwrap();
+        let mut record = noodles_sam::alignment::RecordBuf::default();
+        assert_ne!(source.read_record_buf(&header, &mut record).unwrap(), 0);
+        sink.write_alignment_record(&header, &record).unwrap();
+        sink.try_finish().unwrap();
+        drop(sink);
+        let noodles_bam::Index::Bai(index) = noodles_bam::fs::index(&bam_path).unwrap() else {
+            panic!("expected BAI for a short reference");
+        };
+        noodles_bam::bai::fs::write(bam_path.with_added_extension("bai"), &index).unwrap();
+
+        for (input, extra) in [
+            (&sam_path, &[][..]),
+            (&bam_path, &[][..]),
+            (&bam_path, &["--region", "x:1-3", "--strict-reference"][..]),
+        ] {
+            let output = count(input, extra);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if let Some(diagnostic) = expected_error {
+                assert!(!output.status.success(), "{output:?}");
+                assert!(stderr.contains(diagnostic), "{stderr}");
+                assert!(output.stdout.is_empty(), "{output:?}");
+            } else {
+                assert!(output.status.success(), "{stderr}");
+                assert_eq!(output.stdout, b"geneA\t1\ngeneB\t0\n");
+                assert!(
+                    !stderr.contains("reference identity unverified"),
+                    "{stderr}"
+                );
+            }
+        }
+    }
+
+    for header in ["@SQ\tSN:x\tLN:12\n", ""] {
+        fs::write(
+            &sam_path,
+            format!("{header}r\t0\tx\t1\t60\t3M\t*\t0\t0\tAAA\tIII\n"),
+        )
+        .unwrap();
+        let output = count(&sam_path, &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"geneA\t1\ngeneB\t0\n");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("reference identity unverified"),
+            "{output:?}"
+        );
+        let output = count(&sam_path, &["--strict-reference"]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("reference identity unverified"),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn count_enforces_the_same_explicit_gff3_group_in_text_and_kref() {
+    let root = TestDirectory::new("kref-owner");
+    let sam = root.0.join("reads.sam");
+    fs::write(
+        &sam,
+        "@SQ\tSN:x\tLN:12\nr\t0\tx\t1\t60\t3M\t*\t0\t0\tAAA\tIII\n",
+    )
+    .unwrap();
+    for (label, expected) in [("gene", true), ("different", false)] {
+        let rows = format!(
+            "##gff-version 3\nx\ttest\tgene\t1\t12\t.\t+\t.\tID=gene\nx\ttest\tmRNA\t1\t12\t.\t+\t.\tID=transcript;Parent=gene\nx\ttest\texon\t1\t3\t.\t+\t.\tParent=transcript;gene_id={label}\n"
+        );
+        let gff = root.0.join(format!("{label}.gff3"));
+        fs::write(&gff, &rows).unwrap();
+        let kref = root.0.join(format!("{label}.kref"));
+        let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+        builder
+            .add_annotation(rows.as_bytes(), Format::Gff3)
+            .unwrap();
+        builder.finish(&kref).unwrap();
+        for path in [gff, kref] {
+            let output = Command::new(env!("CARGO_BIN_EXE_kira-count"))
+                .args(["count", "--bam"])
+                .arg(&sam)
+                .arg("--annotation")
+                .arg(path)
+                .args(["--unit", "alignment"])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.success(), expected, "{output:?}");
+            if expected {
+                assert_eq!(output.stdout, b"gene\t1\n");
+            } else {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("disagrees with its parent graph"),
+                    "{output:?}"
+                );
+            }
+        }
+    }
+}

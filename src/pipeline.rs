@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::aggregate::Counter;
 use crate::alignment::{Header, LibraryCheck, Reader};
-use crate::annotation::{self, AliasMap, AnnotationFormat, FeatureRecord};
+use crate::annotation::{
+    self, AliasMap, AnnotationFormat, FeatureRecord, ReferenceDictionary, valid_m5,
+};
 use crate::counting::{
     AssignmentScratch, CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats,
     Strandedness, assign_with_scratch,
@@ -143,17 +145,37 @@ pub struct CountRun {
 /// worker-index order; weights are exact fixed-point integers, so results
 /// are identical across thread counts.
 pub fn run_count(params: &CountParams) -> Result<CountRun> {
-    run_with_records(params, true)
+    run_with_records(params, true, false)
+}
+
+/// Count against a KREF annotation and require length and M5 agreement for
+/// the shared alignment dictionary. At least one counted reference must match.
+pub fn run_count_strict_reference(params: &CountParams) -> Result<CountRun> {
+    run_with_records(params, true, true)
 }
 
 /// Native and HTSeq tables need only the normalized annotation index.
-pub(crate) fn run_compact(params: &CountParams) -> Result<CountRun> {
-    run_with_records(params, false)
+pub(crate) fn run_compact(params: &CountParams, strict_reference: bool) -> Result<CountRun> {
+    run_with_records(params, false, strict_reference)
 }
 
-fn run_with_records(params: &CountParams, retain_records: bool) -> Result<CountRun> {
+fn run_with_records(
+    params: &CountParams,
+    retain_records: bool,
+    strict_reference: bool,
+) -> Result<CountRun> {
     let config = params.resolve_counting_config()?;
-    let (records, index, fingerprint) = load_features(params)?;
+    let LoadedFeatures {
+        records,
+        index,
+        fingerprint,
+        dictionary,
+    } = load_features(params)?;
+    if strict_reference && dictionary.is_none() {
+        return Err(Error::Config(
+            "--strict-reference requires a KREF annotation with sequence identities".into(),
+        ));
+    }
     let records = if retain_records { records } else { Vec::new() };
     let index = Arc::new(index);
     if params.verbose {
@@ -171,14 +193,26 @@ fn run_with_records(params: &CountParams, retain_records: bool) -> Result<CountR
             ),
         );
         let decoder_workers = (params.threads / 3).clamp(1, 4);
-        let reader = Reader::open_with_options(
-            Some(Path::new(&input.path)),
-            params.alignment_format.as_deref(),
-            true,
-            decoder_workers,
-            params.reference.as_deref(),
-            params.region.as_deref(),
-        )?;
+        let open_input = || {
+            let reader = Reader::open_with_options(
+                Some(Path::new(&input.path)),
+                params.alignment_format.as_deref(),
+                true,
+                decoder_workers,
+                params.reference.as_deref(),
+                params.region.as_deref(),
+            )?;
+            if let Some(dictionary) = &dictionary
+                && let Some(reason) = check_reference(&reader, dictionary, &index, &input.path)?
+            {
+                if strict_reference {
+                    return Err(Error::Config(reason));
+                }
+                progress(params, format!("warning: {reason}"));
+            }
+            Ok(reader)
+        };
+        let reader = open_input()?;
         let counter = match count_reader(reader, params, &index, &config, params.order) {
             Ok(counter) => counter,
             // Reopen when the name validator finds a repeat or exhausts
@@ -188,15 +222,7 @@ fn run_with_records(params: &CountParams, retain_records: bool) -> Result<CountR
                     params,
                     format!("pairing: {reason}; recounting with complete external QNAME grouping"),
                 );
-                let reader = Reader::open_with_options(
-                    Some(Path::new(&input.path)),
-                    params.alignment_format.as_deref(),
-                    true,
-                    decoder_workers,
-                    params.reference.as_deref(),
-                    params.region.as_deref(),
-                )?;
-                count_reader(reader, params, &index, &config, InputOrder::Unsorted)?
+                count_reader(open_input()?, params, &index, &config, InputOrder::Unsorted)?
             }
             Err(Error::InputOrder(reason)) => {
                 return Err(Error::Config(format!(
@@ -428,8 +454,70 @@ fn count_units(
     Ok(Counter::merge_thread_counters(worker_counters))
 }
 
+/// Errors represent demonstrated incompatibilities. An optional reason reports
+/// incomplete evidence, so callers can warn or require verification.
+fn check_reference(
+    reader: &Reader,
+    dictionary: &ReferenceDictionary,
+    index: &FeatureIndex,
+    path: &str,
+) -> Result<Option<String>> {
+    let mut shared_counted_reference = false;
+    let mut unverified = 0;
+    for (name, observed) in reader.reference_dictionary() {
+        let Some(expected) = dictionary.get(name) else {
+            continue;
+        };
+        let location = || format!("alignment {path}, reference {name}");
+        if let (Some(actual), Some(required)) = (observed.length, expected.length)
+            && actual != required
+        {
+            return Err(Error::Format(format!(
+                "{}: @SQ length {actual} disagrees with KREF annotation length {required}",
+                location()
+            )));
+        }
+        if let Some(md5) = observed.md5.as_deref()
+            && !valid_m5(md5)
+        {
+            return Err(Error::Format(format!("{}: invalid @SQ M5", location())));
+        }
+        match (observed.md5.as_deref(), expected.md5.as_deref()) {
+            (Some(actual), Some(required)) if !actual.eq_ignore_ascii_case(required) => {
+                return Err(Error::Format(format!(
+                    "{}: @SQ M5 {actual} disagrees with KREF annotation M5 {required}",
+                    location()
+                )));
+            }
+            (Some(_), Some(_)) if observed.length.is_some() && expected.length.is_some() => {
+                shared_counted_reference |= index.chr_id(name).is_some();
+            }
+            _ => unverified += 1,
+        }
+    }
+    if unverified > 0 || !shared_counted_reference {
+        let detail = if unverified > 0 {
+            format!("{unverified} shared reference(s) lack LN or M5")
+        } else {
+            "no verifiable shared reference with selected annotation features".to_owned()
+        };
+        Ok(Some(format!(
+            "alignment {path}: KREF annotation reference identity unverified ({detail})"
+        )))
+    } else {
+        Ok(None)
+    }
+}
+
+struct LoadedFeatures {
+    records: Vec<FeatureRecord>,
+    index: FeatureIndex,
+    fingerprint: String,
+    dictionary: Option<ReferenceDictionary>,
+}
+
 /// Loads annotation features from `--annotation` or `--index`.
-fn load_features(params: &CountParams) -> Result<(Vec<FeatureRecord>, FeatureIndex, String)> {
+fn load_features(params: &CountParams) -> Result<LoadedFeatures> {
     if let Some(index_path) = &params.index {
         let bytes = fs::read(index_path)?;
         let kci_index = kci::load(&bytes)?;
@@ -467,7 +555,12 @@ fn load_features(params: &CountParams) -> Result<(Vec<FeatureRecord>, FeatureInd
         }
         let fingerprint = format!("kci-{:016x}", kci_index.content_fingerprint());
         let index = kci_index.into_feature_index();
-        return Ok((Vec::new(), index, fingerprint));
+        return Ok(LoadedFeatures {
+            records: Vec::new(),
+            index,
+            fingerprint,
+            dictionary: None,
+        });
     }
     let Some(annotation_path) = &params.annotation else {
         return Err(Error::Config(
@@ -483,7 +576,10 @@ fn load_features(params: &CountParams) -> Result<(Vec<FeatureRecord>, FeatureInd
         Some(name) => parse_annotation_format(name)?,
         None => AnnotationFormat::detect(annotation_path)?,
     };
-    let records = annotation::parse(
+    let annotation::ParsedAnnotation {
+        records,
+        dictionary,
+    } = annotation::parse_with_dictionary(
         annotation_path,
         format,
         &params.feature_type,
@@ -491,7 +587,12 @@ fn load_features(params: &CountParams) -> Result<(Vec<FeatureRecord>, FeatureInd
         alias.as_ref(),
     )?;
     let index = FeatureIndex::build(&records)?;
-    Ok((records, index, file_fingerprint(annotation_path)?))
+    Ok(LoadedFeatures {
+        records,
+        index,
+        fingerprint: file_fingerprint(annotation_path)?,
+        dictionary,
+    })
 }
 
 /// Whether a fractional threshold is unusable (NaN or outside 0..=1).

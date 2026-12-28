@@ -290,6 +290,9 @@ struct FeaturecountsOptions {
 /// Counting options shared by `count` and `run`.
 #[derive(Args, Debug)]
 struct CountArgs {
+    /// Require matching sequence lengths and M5 for the shared KREF annotation dictionary.
+    #[arg(long, conflicts_with = "index")]
+    strict_reference: bool,
     /// Alignment input (SAM, BAM or CRAM); repeatable; `-` reads SAM/BAM stdin
     #[arg(long = "bam", value_name = "PATH")]
     bams: Vec<String>,
@@ -610,7 +613,7 @@ fn cmd_count(
         return Err(Error::Config("mtx-bundle requires --output DIR".into()));
     }
     let params = count_params(args, None, globals)?;
-    let run = crate::pipeline::run_compact(&params)?;
+    let run = crate::pipeline::run_compact(&params, args.strict_reference)?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let fractional = output_fractional(&params.filters, params.nonunique);
@@ -679,7 +682,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     };
     let params = count_params(args, feature_type.as_deref(), globals)?;
     let started = Instant::now();
-    let run = crate::pipeline::run_compact(&params)?;
+    let run = crate::pipeline::run_compact(&params, args.strict_reference)?;
     let runtime = started.elapsed();
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
@@ -956,7 +959,7 @@ fn cmd_htseq(
         quiet,
         verbose: globals.verbose,
     };
-    let run = crate::pipeline::run_compact(&params)?;
+    let run = crate::pipeline::run_compact(&params, false)?;
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let feature_ids = &run.feature_ids;
     let fractional = output_fractional(&params.filters, params.nonunique);

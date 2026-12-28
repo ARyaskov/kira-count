@@ -174,6 +174,47 @@ fn reference_backed_cram_retains_counting_fields() {
                 assert!(!result.status.success(), "{result:?}");
                 assert!(String::from_utf8_lossy(&result.stderr).contains("checksum"));
             }
+
+            // Keep the CRAM decoding FASTA fixed and compare its dictionary
+            // separately against the KREF used for the annotation.
+            let annotation = dir.join(format!("annotation-{file}"));
+            let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+            builder
+                .add_annotation(
+                    std::io::BufReader::new(fs::File::open(dir.join("genes.gtf")).unwrap()),
+                    kira_reference::annotation::Format::Gtf,
+                )
+                .unwrap();
+            let sequence = format!(">chr1\n{}\n", base.repeat(1000));
+            builder.add_fasta(Cursor::new(sequence)).unwrap();
+            builder.finish(&annotation).unwrap();
+            let result = Command::new(env!("CARGO_BIN_EXE_kira-count"))
+                .args(["count", "--bam"])
+                .arg(&cram)
+                .arg("--reference")
+                .arg(&reference)
+                .arg("--annotation")
+                .arg(&annotation)
+                .args([
+                    "--unit",
+                    "alignment",
+                    "--multimapping",
+                    "fractional",
+                    "--strict-reference",
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(result.status.success(), matches, "{result:?}");
+            if matches {
+                assert_eq!(result.stdout, expected.stdout);
+            } else {
+                let stderr = String::from_utf8_lossy(&result.stderr);
+                assert!(
+                    stderr.contains("disagrees with KREF annotation M5"),
+                    "{stderr}"
+                );
+                assert!(result.stdout.is_empty(), "{result:?}");
+            }
         }
     }
 

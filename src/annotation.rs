@@ -14,6 +14,7 @@ use std::path::Path;
 
 use flate2::read::MultiGzDecoder;
 
+use crate::alignment::SequenceIdentity;
 use crate::error::{Error, Result};
 use crate::interval::{Interval, Strand};
 
@@ -150,16 +151,45 @@ pub fn parse(
     group_by: &str,
     alias: Option<&AliasMap>,
 ) -> Result<Vec<FeatureRecord>> {
-    let records = match format {
-        AnnotationFormat::Gtf => parse_gtf(read_lines(path)?, feature_type, group_by, alias),
-        AnnotationFormat::Gff3 => parse_gff3(read_lines(path)?, feature_type, group_by, alias),
-        AnnotationFormat::Saf => parse_saf(read_lines(path)?, alias),
+    Ok(parse_with_dictionary(path, format, feature_type, group_by, alias)?.records)
+}
+
+pub(crate) type ReferenceDictionary = BTreeMap<String, SequenceIdentity>;
+
+pub(crate) struct ParsedAnnotation {
+    pub records: Vec<FeatureRecord>,
+    /// Present for KREF, even if it contains annotations only.
+    pub dictionary: Option<ReferenceDictionary>,
+}
+
+pub(crate) fn parse_with_dictionary(
+    path: &Path,
+    format: AnnotationFormat,
+    feature_type: &str,
+    group_by: &str,
+    alias: Option<&AliasMap>,
+) -> Result<ParsedAnnotation> {
+    let (records, dictionary) = match format {
         #[cfg(feature = "kref")]
-        AnnotationFormat::Kref => parse_kref(path, feature_type, group_by, alias),
-        AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
-            parse_bed(read_lines(path)?, format, feature_type, alias)
+        AnnotationFormat::Kref => {
+            let (records, dictionary) = parse_kref(path, feature_type, group_by, alias)?;
+            (records, Some(dictionary))
         }
-    }?;
+        format => {
+            let lines = read_lines(path)?;
+            let records = match format {
+                AnnotationFormat::Gtf => parse_gtf(lines, feature_type, group_by, alias),
+                AnnotationFormat::Gff3 => parse_gff3(lines, feature_type, group_by, alias),
+                AnnotationFormat::Saf => parse_saf(lines, alias),
+                AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
+                    parse_bed(lines, format, feature_type, alias)
+                }
+                #[cfg(feature = "kref")]
+                AnnotationFormat::Kref => unreachable!("KREF handled above"),
+            }?;
+            (records, None)
+        }
+    };
     if records.is_empty() {
         return Err(Error::Format(format!(
             "annotation contains no selected features of type `{feature_type}`"
@@ -173,7 +203,10 @@ pub fn parse(
             "annotation contains an empty feature ID or chromosome".into(),
         ));
     }
-    Ok(records)
+    Ok(ParsedAnnotation {
+        records,
+        dictionary,
+    })
 }
 
 /// Opens a possibly gzip-compressed text file with buffered line reading.
@@ -451,12 +484,10 @@ fn parse_gff3(
         }
         let ids = if group_by == "Parent" {
             record.parents.clone()
-        } else if let Some(id) = record.attrs.get(group_by) {
-            vec![id.clone()]
         } else if matches!(group_by, "gene_id" | "transcript_id") {
-            graph.ancestors(i, group_by)?
+            graph.groups(i, group_by)?
         } else {
-            Vec::new()
+            record.attrs.get(group_by).cloned().into_iter().collect()
         };
         if ids.is_empty() || ids.iter().any(String::is_empty) {
             return Err(Error::Format(format!(
@@ -552,7 +583,8 @@ impl GffGraph<'_> {
         Ok(())
     }
 
-    fn ancestors(&self, index: usize, group_by: &str) -> Result<Vec<String>> {
+    fn groups(&self, index: usize, group_by: &str) -> Result<Vec<String>> {
+        let direct = self.records[index].attrs.get(group_by);
         let mut visited = BTreeSet::new();
         let mut ids = BTreeSet::new();
         let mut pending = vec![index];
@@ -561,36 +593,63 @@ impl GffGraph<'_> {
                 continue;
             }
             let record = &self.records[i];
-            if let Some(id) = record.attrs.get(group_by) {
-                ids.insert(id.clone());
-                continue;
-            }
             let kind = record.feature_type.as_str();
             let is_target = match group_by {
-                "gene_id" => kind == "gene" || kind == "pseudogene",
-                "transcript_id" => kind == "transcript" || kind == "mRNA" || kind.ends_with("RNA"),
+                "gene_id" => matches!(
+                    kind,
+                    "gene"
+                        | "pseudogene"
+                        | "SO:0000704"
+                        | "SO:0000336"
+                        | "ncRNA_gene"
+                        | "protein_coding_gene"
+                ),
+                "transcript_id" => {
+                    matches!(
+                        kind,
+                        "transcript"
+                            | "SO:0000673"
+                            | "primary_transcript"
+                            | "pseudogenic_transcript"
+                            | "SO:0000234"
+                            | "miscRNA"
+                    ) || kind.ends_with("RNA")
+                }
                 _ => false,
             };
             if is_target {
                 let id = record
                     .attrs
-                    .get("ID")
+                    .get(group_by)
+                    .or_else(|| record.attrs.get("ID"))
                     .ok_or_else(|| Error::Format(format!("GFF3: {kind} ancestor has no ID")))?;
                 ids.insert(id.clone());
                 continue;
             }
-            if record.parents.is_empty() {
+            if i != index && record.parents.is_empty() {
                 return Err(Error::Format(format!(
                     "GFF3: missing {group_by} ancestor for {kind}"
                 )));
             }
             for parent in &record.parents {
-                let parts = self
-                    .by_id
-                    .get(parent)
-                    .ok_or_else(|| Error::Format(format!("GFF3: unresolved parent `{parent}`")))?;
-                pending.extend(parts);
+                match self.by_id.get(parent) {
+                    Some(parts) => pending.extend(parts),
+                    // Keep supporting text subsets with an explicit group and
+                    // omitted parent declarations.
+                    None if direct.is_some() => {}
+                    None => {
+                        return Err(Error::Format(format!("GFF3: unresolved parent `{parent}`")));
+                    }
+                }
             }
+        }
+        if let Some(label) = direct {
+            if !ids.is_empty() && (ids.len() != 1 || !ids.contains(label)) {
+                return Err(Error::Format(format!(
+                    "GFF3: feature {group_by} disagrees with its parent graph ({ids:?})"
+                )));
+            }
+            ids.insert(label.clone());
         }
         Ok(ids.into_iter().collect())
     }
@@ -797,10 +856,11 @@ fn parse_kref(
     feature_type: &str,
     group_by: &str,
     alias: Option<&AliasMap>,
-) -> Result<Vec<FeatureRecord>> {
+) -> Result<(Vec<FeatureRecord>, ReferenceDictionary)> {
     use kira_reference::annotation::Strand as RefStrand;
     let db = kira_reference::ReferenceDb::open_auto(path, 1 << 30)
         .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
+    let dictionary = kref_dictionary(&db, alias)?;
     let mut records = Vec::new();
     kira_reference::interop::visit_grouped_spans(
         &db,
@@ -827,7 +887,68 @@ fn parse_kref(
         },
     )
     .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
-    Ok(records)
+    Ok((records, dictionary))
+}
+
+#[cfg(feature = "kref")]
+fn kref_dictionary(
+    db: &kira_reference::ReferenceDb,
+    alias: Option<&AliasMap>,
+) -> Result<ReferenceDictionary> {
+    let kref_error = |error: kira_reference::Error| Error::Format(format!("KREF: {error}"));
+    let mut dictionary = ReferenceDictionary::new();
+    let mut names = BTreeMap::new();
+    for entry in db.contigs() {
+        let (source_name, length) = entry.map_err(kref_error)?;
+        let canonical = apply_alias(alias, source_name.to_owned());
+        if names.insert(source_name, canonical.clone()).is_some()
+            || dictionary
+                .insert(canonical.clone(), SequenceIdentity { length, md5: None })
+                .is_some()
+        {
+            return Err(Error::Format(format!(
+                "KREF alias map gives more than one contig the name {canonical}"
+            )));
+        }
+    }
+
+    let manifest = db.identity().map_err(kref_error)?;
+    let Some(entries) = manifest.get("sequences") else {
+        return Ok(dictionary);
+    };
+    let entries = entries
+        .as_array()
+        .ok_or_else(|| Error::Format("invalid KREF sequence dictionary".into()))?;
+    let mut declared = BTreeSet::new();
+    for entry in entries {
+        let name = entry["name"]
+            .as_str()
+            .ok_or_else(|| Error::Format("invalid KREF sequence name".into()))?;
+        let identity = names
+            .get(name)
+            .and_then(|canonical| dictionary.get_mut(canonical))
+            .ok_or_else(|| Error::Format(format!("unknown sequence {name} in KREF manifest")))?;
+        if !declared.insert(name)
+            || identity.length.is_none()
+            || identity.length != entry["length"].as_u64()
+        {
+            return Err(Error::Format(format!(
+                "inconsistent KREF identity for {name}"
+            )));
+        }
+        if let Some(md5) = entry.get("M5") {
+            let md5 = md5
+                .as_str()
+                .filter(|value| valid_m5(value))
+                .ok_or_else(|| Error::Format(format!("invalid KREF M5 for {name}")))?;
+            identity.md5 = Some(md5.to_owned());
+        }
+    }
+    Ok(dictionary)
+}
+
+pub(crate) fn valid_m5(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(test)]

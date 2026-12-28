@@ -26,6 +26,7 @@ use noodles_bgzf as bgzf;
 use noodles_bgzf::io::Seek as _;
 use noodles_core::Region;
 use noodles_csi::{BinningIndex, binning_index::index::reference_sequence::bin::Chunk};
+use noodles_sam::header::record::value::map::reference_sequence::tag::MD5_CHECKSUM;
 
 use crate::annotation::sam_pos_to_zero_based;
 use crate::cigar::Cigar;
@@ -46,6 +47,33 @@ impl Header {
             .position(|n| n == name)
             .map(|i| i as u32)
     }
+}
+
+/// Evidence reported by an alignment or annotation sequence dictionary.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SequenceIdentity {
+    pub length: Option<u64>,
+    pub md5: Option<String>,
+}
+
+fn alignment_dictionary(header: &noodles_sam::Header) -> (Header, Vec<SequenceIdentity>) {
+    let (ref_names, sequences) = header
+        .reference_sequences()
+        .iter()
+        .map(|(name, entry)| {
+            (
+                String::from_utf8_lossy(name).into_owned(),
+                SequenceIdentity {
+                    length: Some(entry.length().get() as u64),
+                    md5: entry
+                        .other_fields()
+                        .get(&MD5_CHECKSUM)
+                        .map(|digest| String::from_utf8_lossy(digest).into_owned()),
+                },
+            )
+        })
+        .unzip();
+    (Header { ref_names }, sequences)
 }
 
 /// One normalized alignment record.
@@ -165,6 +193,7 @@ pub enum LibraryCheck {
 pub struct Reader {
     /// Parsed header with reference names in order.
     pub header: Header,
+    sequences: Vec<SequenceIdentity>,
     kind: ReaderKind,
     inner: Inner,
     /// Reference names observed in records but absent from the header.
@@ -394,14 +423,11 @@ impl Reader {
                 };
                 let mut bam_reader = bam::io::Reader::from(bgzf_input);
                 let sam_header = bam_reader.read_header()?;
-                let ref_names: Vec<String> = sam_header
-                    .reference_sequences()
-                    .keys()
-                    .map(|name| String::from_utf8_lossy(name).into_owned())
-                    .collect();
+                let (header, sequences) = alignment_dictionary(&sam_header);
                 let input = bam_reader.into_inner();
                 Ok(Self {
-                    header: Header { ref_names },
+                    header,
+                    sequences,
                     kind,
                     inner: Inner::Bam { input },
                     unknown_refs: BTreeSet::new(),
@@ -416,6 +442,7 @@ impl Reader {
             )),
             ReaderKind::Sam => {
                 let mut ref_names = Vec::new();
+                let mut sequences = Vec::new();
                 let mut pending = None;
                 let mut line = String::new();
                 loop {
@@ -426,23 +453,24 @@ impl Reader {
                     }
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if trimmed.starts_with('@') {
-                        if trimmed.starts_with("@SQ")
-                            && let Some(name) = sam_sq_name(trimmed)?
-                        {
+                        if let Some((name, identity)) = sam_sq(trimmed)? {
                             ref_names.push(name);
+                            sequences.push(identity);
                         }
                     } else {
                         pending = Some(trimmed.to_string());
                         break;
                     }
                 }
-                let sam_ref_index: HashMap<String, u32> = ref_names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| (name.clone(), i as u32))
-                    .collect();
+                let mut sam_ref_index = HashMap::with_capacity(ref_names.len());
+                for (i, name) in ref_names.iter().enumerate() {
+                    if sam_ref_index.insert(name.clone(), i as u32).is_some() {
+                        return Err(Error::Format(format!("duplicate @SQ SN {name}")));
+                    }
+                }
                 Ok(Self {
                     header: Header { ref_names },
+                    sequences,
                     kind,
                     inner: Inner::Sam { input, pending },
                     unknown_refs: BTreeSet::new(),
@@ -453,6 +481,15 @@ impl Reader {
                 })
             }
         }
+    }
+
+    /// Returns the source dictionary only, before any inferred SAM names.
+    pub(crate) fn reference_dictionary(&self) -> impl Iterator<Item = (&str, &SequenceIdentity)> {
+        self.header
+            .ref_names
+            .iter()
+            .map(String::as_str)
+            .zip(&self.sequences)
     }
 
     /// SAM may omit its dictionary (for example, samtools view without -h).
@@ -508,14 +545,10 @@ impl Reader {
                 .map(|end| usize::from(end) as u64)
                 .unwrap_or(u64::MAX),
         };
+        let (header, sequences) = alignment_dictionary(&header);
         Ok(Self {
-            header: Header {
-                ref_names: header
-                    .reference_sequences()
-                    .keys()
-                    .map(|name| String::from_utf8_lossy(name).into_owned())
-                    .collect(),
-            },
+            header,
+            sequences,
             kind: ReaderKind::Bam,
             inner: Inner::IndexedBam(Box::new(source)),
             unknown_refs: BTreeSet::new(),
@@ -530,14 +563,10 @@ impl Reader {
     fn open_cram(path: &Path, reference: Option<&Path>) -> Result<Self> {
         let reader = kira_bam::BamReader::open_with_reference(path, reference)
             .map_err(|err| Error::Format(format!("open CRAM: {err:#}")))?;
-        let ref_names = reader
-            .header()
-            .reference_sequences()
-            .keys()
-            .map(|name| String::from_utf8_lossy(name).into_owned())
-            .collect();
+        let (header, sequences) = alignment_dictionary(reader.header());
         Ok(Self {
-            header: Header { ref_names },
+            header,
+            sequences,
             kind: ReaderKind::Cram,
             inner: Inner::Cram(Box::new(CramSource {
                 reader,
@@ -893,17 +922,37 @@ fn convert_cram_record(
     })
 }
 
-/// Extracts `SN` from an `@SQ` header line.
-fn sam_sq_name(line: &str) -> Result<Option<String>> {
-    for field in line.split('\t').skip(1) {
-        if let Some(name) = field.strip_prefix("SN:") {
-            if name.is_empty() {
-                return Err(Error::Format("empty @SQ SN field".to_string()));
+/// Extracts the sequence identity fields from an @SQ line.
+fn sam_sq(line: &str) -> Result<Option<(String, SequenceIdentity)>> {
+    let Some(fields) = line.strip_prefix("@SQ\t") else {
+        return Ok(None);
+    };
+    let mut name = None;
+    let mut length = None;
+    let mut md5 = None;
+    for field in fields.split('\t') {
+        match field.split_once(':') {
+            Some(("SN", value)) if !value.is_empty() && name.is_none() => {
+                name = Some(value.to_owned());
             }
-            return Ok(Some(name.to_string()));
+            Some(("LN", value)) if length.is_none() => {
+                length =
+                    Some(
+                        value.parse().ok().filter(|&n| n > 0).ok_or_else(|| {
+                            Error::Format(format!("invalid @SQ LN field {value}"))
+                        })?,
+                    );
+            }
+            Some(("M5", value)) if md5.is_none() => md5 = Some(value.to_owned()),
+            Some(("SN" | "LN" | "M5", _)) => {
+                return Err(Error::Format(format!(
+                    "invalid or repeated @SQ field {field}"
+                )));
+            }
+            _ => {}
         }
     }
-    Ok(None)
+    Ok(name.map(|name| (name, SequenceIdentity { length, md5 })))
 }
 
 /// Parses one SAM alignment line, returning the record and any reference
