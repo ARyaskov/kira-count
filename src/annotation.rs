@@ -1259,20 +1259,10 @@ fn kref_dictionary(
         }
     }
 
-    let manifest = db.identity().map_err(kref_error)?;
-    let Some(entries) = manifest.get("sequences") else {
-        return Ok((dictionary, None));
-    };
-    let entries = entries
-        .as_array()
-        .ok_or_else(|| Error::Format("invalid KREF sequence dictionary".into()))?;
-    let mut declared = BTreeSet::new();
-    let mut order = (capture_order && entries.len() == dictionary.len())
-        .then(|| Vec::with_capacity(entries.len()));
-    for entry in entries {
-        let name = entry["name"]
-            .as_str()
-            .ok_or_else(|| Error::Format("invalid KREF sequence name".into()))?;
+    let mut order = capture_order.then(|| Vec::with_capacity(dictionary.len()));
+    for entry in db.sequence_identities().map_err(kref_error)? {
+        let entry = entry.map_err(kref_error)?;
+        let name = entry.name.as_ref();
         let canonical = names
             .get(name)
             .ok_or_else(|| Error::Format(format!("unknown sequence {name} in KREF manifest")))?;
@@ -1282,22 +1272,17 @@ fn kref_dictionary(
         if let Some(order) = &mut order {
             order.push(canonical.clone());
         }
-        if !declared.insert(name)
-            || identity.length.is_none()
-            || identity.length != entry["length"].as_u64()
-        {
+        if identity.md5.is_some() || identity.length != Some(entry.length) {
             return Err(Error::Format(format!(
                 "inconsistent KREF identity for {name}"
             )));
         }
-        if let Some(md5) = entry.get("M5") {
-            let md5 = md5
-                .as_str()
-                .filter(|value| valid_m5(value))
-                .ok_or_else(|| Error::Format(format!("invalid KREF M5 for {name}")))?;
-            identity.md5 = Some(md5.to_owned());
+        if !valid_m5(&entry.m5) {
+            return Err(Error::Format(format!("invalid KREF M5 for {name}")));
         }
+        identity.md5 = Some(entry.m5);
     }
+    let order = order.filter(|items| items.len() == dictionary.len());
     Ok((dictionary, order))
 }
 
