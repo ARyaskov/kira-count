@@ -107,3 +107,11 @@ previous sample columns, reader buffers and allocator overhead are additional.
 The budget is applied to individual phases and does not cap process RSS.
 Native and HTSeq CLI paths release the raw annotation rows after index creation.
 The public `run_count` API keeps them for callers needing feature metadata.
+
+Full KCI inspection and validation read section payloads through a bounded
+buffer. The validator retains the interval and bin arrays for cross-checks
+but discards decoded feature names and strands after checking them. Use
+`inspect --header-only` to read only the header and section directory.
+This mode explicitly reports that payload validation was skipped. Counting
+retains its decoded query index. The input buffer follows `--memory-limit`
+within 1 to 65536 bytes. Decoded arrays are outside this input buffer limit.

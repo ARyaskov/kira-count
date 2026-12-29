@@ -1,6 +1,5 @@
 //! Command-line argument parsing, command dispatch and output formatting.
 
-use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -125,6 +124,9 @@ enum Command {
         /// KCI index path
         #[arg(long, value_name = "PATH")]
         index: PathBuf,
+        /// Read the header and section directory only, without checksumming payloads.
+        #[arg(long)]
+        header_only: bool,
     },
     /// Validate an annotation, a KCI index and/or an alignment file.
     Validate {
@@ -524,12 +526,17 @@ pub fn entry() -> Result<()> {
             out_dir,
             count,
         } => cmd_run(&args, &out_dir, count.as_deref(), &globals),
-        Command::Inspect { index } => cmd_inspect(&index),
+        Command::Inspect { index, header_only } => cmd_inspect(&index, header_only, &globals),
         Command::Validate {
             annotation,
             index,
             bam,
-        } => cmd_validate(annotation.as_deref(), index.as_deref(), bam.as_deref()),
+        } => cmd_validate(
+            annotation.as_deref(),
+            index.as_deref(),
+            bam.as_deref(),
+            &globals,
+        ),
         Command::Benchmark { records } => cmd_benchmark(records, &globals),
         Command::Htseq {
             format,
@@ -780,14 +787,19 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     )
 }
 
-fn cmd_inspect(index: &Path) -> Result<()> {
-    let bytes = fs::read(index)?;
-    let text = kci::inspect(&bytes)?;
+fn cmd_inspect(index: &Path, header_only: bool, globals: &Globals) -> Result<()> {
+    let buffer_bytes = usize::try_from(globals.memory_limit).unwrap_or(usize::MAX);
+    let text = kci::inspect_file(index, buffer_bytes, header_only)?;
     println!("{text}");
     Ok(())
 }
 
-fn cmd_validate(annotation: Option<&Path>, index: Option<&Path>, bam: Option<&Path>) -> Result<()> {
+fn cmd_validate(
+    annotation: Option<&Path>,
+    index: Option<&Path>,
+    bam: Option<&Path>,
+    globals: &Globals,
+) -> Result<()> {
     let mut failures: Vec<String> = Vec::new();
     if let Some(path) = annotation
         && let Err(error) = validate_annotation(path)
@@ -795,7 +807,10 @@ fn cmd_validate(annotation: Option<&Path>, index: Option<&Path>, bam: Option<&Pa
         failures.push(format!("annotation `{}`: {error}", path.display()));
     }
     if let Some(path) = index
-        && let Err(error) = validate_kci(path)
+        && let Err(error) = validate_kci(
+            path,
+            usize::try_from(globals.memory_limit).unwrap_or(usize::MAX),
+        )
     {
         failures.push(format!("index `{}`: {error}", path.display()));
     }
@@ -817,9 +832,8 @@ fn validate_annotation(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_kci(path: &Path) -> Result<()> {
-    let bytes = fs::read(path)?;
-    let report = kci::validate(&bytes)?;
+fn validate_kci(path: &Path, buffer_bytes: usize) -> Result<()> {
+    let report = kci::validate_file(path, buffer_bytes)?;
     if report.all_crc_ok && report.fingerprints_match && report.issues.is_empty() {
         return Ok(());
     }

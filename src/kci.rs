@@ -85,8 +85,8 @@ use std::path::Path;
 use crate::alignment::SequenceIdentity;
 use crate::annotation::{FeatureRecord, ReferenceDictionary, valid_m5};
 use crate::error::{Error, Result};
-use crate::index::{FeatureIndex, IndexData};
-use crate::interval::{Interval, Strand, merge_segments};
+use crate::index::{FeatureIndex, IndexData, IndexEntries};
+use crate::interval::{Interval, Strand};
 
 /// Magic bytes at offset 0 of every `.kci` file.
 pub const MAGIC: [u8; 4] = *b"KCI\0";
@@ -401,9 +401,9 @@ struct Content {
     param_feature_type: String,
     param_group_by: String,
     param_format: String,
-    /// Merged segments across chromosomes, populated only while writing.
-    feature_sets: Vec<Vec<Interval>>,
     feature_set_count: usize,
+    feature_id_count: usize,
+    strand_count: usize,
     bin_size: u32,
     /// Per chromosome: first-entry index per bin.
     bins: Vec<Vec<u64>>,
@@ -471,16 +471,6 @@ fn encode_payload(tag: u32, content: &Content, out: &mut impl Write) -> Result<(
                 push_u32(out, entries.fids[i])?;
             }
         }
-        SEC_FEATURE_SETS => {
-            push_u32(out, content.feature_sets.len() as u32)?;
-            for segments in &content.feature_sets {
-                push_u64(out, segments.len() as u64)?;
-                for segment in segments {
-                    push_u64(out, segment.start)?;
-                    push_u64(out, segment.end)?;
-                }
-            }
-        }
         SEC_CHR_INDEX => {
             push_u32(out, entries.chr_index.len() as u32)?;
             for (ci, &(first, count)) in entries.chr_index.iter().enumerate() {
@@ -541,22 +531,45 @@ fn strand_code(strand: Strand) -> u8 {
 }
 
 /// Decodes one section payload into `content`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeFor {
+    Count,
+    Validate,
+}
+
 fn decode_into(
     tag: u32,
     mut reader: Reader<impl Read>,
     content: &mut Content,
+    purpose: DecodeFor,
 ) -> std::result::Result<(), String> {
     match tag {
         SEC_CHROMOSOMES | SEC_FEATURE_IDS => {
             let count = reader.bounded_count(4)?;
-            let mut values = Vec::with_capacity(count);
-            for _ in 0..count {
-                values.push(reader.string()?);
+            if tag == SEC_FEATURE_IDS {
+                content.feature_id_count = count;
             }
-            if tag == SEC_CHROMOSOMES {
-                content.index.chromosomes = values;
+            if tag == SEC_FEATURE_IDS && purpose == DecodeFor::Validate {
+                let mut previous = None;
+                for _ in 0..count {
+                    let next = reader.string()?;
+                    if previous.is_some_and(|value| value >= next) {
+                        return Err(
+                            "chromosome and feature dictionaries must be sorted and unique".into(),
+                        );
+                    }
+                    previous = Some(next);
+                }
             } else {
-                content.index.feature_ids = values;
+                let mut values = Vec::with_capacity(count);
+                for _ in 0..count {
+                    values.push(reader.string()?);
+                }
+                if tag == SEC_CHROMOSOMES {
+                    content.index.chromosomes = values;
+                } else {
+                    content.index.feature_ids = values;
+                }
             }
         }
         SEC_FEATURE_META => {
@@ -564,7 +577,12 @@ fn decode_into(
             content.param_feature_type = reader.string()?;
             content.param_group_by = reader.string()?;
             content.param_format = reader.string()?;
-            let mut strands = Vec::with_capacity(count);
+            content.strand_count = count;
+            let mut strands = Vec::with_capacity(if purpose == DecodeFor::Count {
+                count
+            } else {
+                0
+            });
             for _ in 0..count {
                 let code = reader.u8()?;
                 let strand = match code {
@@ -573,7 +591,9 @@ fn decode_into(
                     2 => Strand::Unknown,
                     other => return Err(format!("invalid strand code {other}")),
                 };
-                strands.push(strand);
+                if purpose == DecodeFor::Count {
+                    strands.push(strand);
+                }
             }
             content.index.strands = strands;
         }
@@ -687,18 +707,16 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
     {
         return Err("chromosome and feature dictionaries must be sorted and unique".to_string());
     }
-    if index.strands.len() != index.feature_ids.len() {
+    if content.strand_count != content.feature_id_count {
         return Err(format!(
             "feature_meta declares {} strands for {} feature ids",
-            index.strands.len(),
-            index.feature_ids.len()
+            content.strand_count, content.feature_id_count
         ));
     }
-    if content.feature_set_count != index.feature_ids.len() {
+    if content.feature_set_count != content.feature_id_count {
         return Err(format!(
             "feature_sets covers {} features for {} feature ids",
-            content.feature_sets.len(),
-            index.feature_ids.len()
+            content.feature_set_count, content.feature_id_count
         ));
     }
     if entries.starts.len() != entries.ends.len() || entries.starts.len() != entries.fids.len() {
@@ -771,7 +789,7 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
                 ));
             }
             previous_entry = Some((start, end, fid));
-            if fid as usize >= index.feature_ids.len() {
+            if fid as usize >= content.feature_id_count {
                 return Err(format!(
                     "chromosome {}: entry {k} references feature id {fid} out of range",
                     chr
@@ -849,19 +867,9 @@ fn derive_content(records: &[FeatureRecord], params: &BuildParams) -> Result<Con
     };
 
     let entries = &content.index.entries;
-    // KCI v1 stores per-feature unions across chromosomes. The query index
-    // computes its chromosome-scoped unions from the raw blocks.
-    content.feature_set_count = content.index.feature_ids.len();
-    content.feature_sets = vec![Vec::new(); content.feature_set_count];
-    for i in 0..entries.starts.len() {
-        content.feature_sets[entries.fids[i] as usize].push(Interval {
-            start: entries.starts[i],
-            end: entries.ends[i],
-        });
-    }
-    for segments in &mut content.feature_sets {
-        merge_segments(segments);
-    }
+    content.feature_id_count = content.index.feature_ids.len();
+    content.strand_count = content.index.strands.len();
+    content.feature_set_count = content.feature_id_count;
 
     // Genomic bins: for each bin the index (within the chromosome's entry
     // range) of the first entry starting in or after the bin. At most one
@@ -1079,8 +1087,13 @@ fn decode_content(
             .ok_or_else(|| format!("missing required section {} (tag {tag})", section_name(tag)))?;
         let payload = section_payload(bytes, section)
             .ok_or_else(|| format!("section {} is out of bounds", section_name(tag)))?;
-        decode_into(tag, Reader::new(payload, section.length), &mut content)
-            .map_err(|e| format!("section {}: {e}", section_name(tag)))?;
+        decode_into(
+            tag,
+            Reader::new(payload, section.length),
+            &mut content,
+            DecodeFor::Count,
+        )
+        .map_err(|e| format!("section {}: {e}", section_name(tag)))?;
     }
     validate_content(&content)?;
     Ok(content)
@@ -1109,6 +1122,88 @@ fn build_with_provenance(
     let mut bytes = Cursor::new(Vec::new());
     write_index_to(&mut bytes, records, params, dictionary, provenance)?;
     Ok(bytes.into_inner())
+}
+
+/// A compact permutation over existing coordinates for the legacy global
+/// feature unions. Counting builds its separate per-contig unions from the
+/// original interval section.
+struct LegacyFeatureSets<'a> {
+    entries: &'a IndexEntries,
+    by_feature: Vec<usize>,
+    counts: Vec<u64>,
+    length: u64,
+}
+
+impl<'a> LegacyFeatureSets<'a> {
+    fn new(index: &'a IndexData) -> Result<Self> {
+        let entries = &index.entries;
+        let mut by_feature: Vec<_> = (0..entries.starts.len()).collect();
+        by_feature.sort_unstable_by_key(|&i| (entries.fids[i], entries.starts[i], entries.ends[i]));
+        let mut sets = Self {
+            entries,
+            by_feature,
+            counts: vec![0; index.feature_ids.len()],
+            length: 0,
+        };
+        for group in sets
+            .by_feature
+            .chunk_by(|&a, &b| entries.fids[a] == entries.fids[b])
+        {
+            sets.counts[entries.fids[group[0]] as usize] =
+                merged_entry_spans(entries, group).count() as u64;
+        }
+        sets.length = sets
+            .counts
+            .iter()
+            .try_fold(4u64, |total, &count| {
+                total
+                    .checked_add(8)?
+                    .checked_add(count.checked_mul(SEGMENT_STRIDE)?)
+            })
+            .ok_or_else(|| Error::Unsupported("KCI feature_sets exceeds 64-bit length".into()))?;
+        Ok(sets)
+    }
+
+    fn write(&self, out: &mut impl Write) -> Result<()> {
+        let count = u32::try_from(self.counts.len())
+            .map_err(|_| Error::Unsupported("too many KCI features".into()))?;
+        push_u32(out, count)?;
+        let mut groups = self
+            .by_feature
+            .chunk_by(|&a, &b| self.entries.fids[a] == self.entries.fids[b]);
+        for &count in &self.counts {
+            push_u64(out, count)?;
+            if count == 0 {
+                continue;
+            }
+            let group = groups.next().expect("positive count has an entry group");
+            for span in merged_entry_spans(self.entries, group) {
+                push_u64(out, span.start)?;
+                push_u64(out, span.end)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn merged_entry_spans<'a>(
+    entries: &'a IndexEntries,
+    indexes: &'a [usize],
+) -> impl Iterator<Item = Interval> + 'a {
+    let mut spans = indexes
+        .iter()
+        .map(|&i| Interval {
+            start: entries.starts[i],
+            end: entries.ends[i],
+        })
+        .peekable();
+    std::iter::from_fn(move || {
+        let mut span = spans.next()?;
+        while let Some(next) = spans.next_if(|next| next.start <= span.end) {
+            span.end = span.end.max(next.end);
+        }
+        Some(span)
+    })
 }
 
 /// Estimates encoded section lengths without retaining another copy.
@@ -1180,16 +1275,28 @@ fn write_index_to(
     let header_bytes = vec![0; offset as usize];
     out.write_all(&header_bytes)?;
     for &tag in &tags {
-        let mut size = CountBytes::default();
-        encode_payload(tag, &content, &mut size)?;
-        let CountBytes(length) = size;
+        // This extra ordering is only needed while writing the legacy unions.
+        let feature_sets = (tag == SEC_FEATURE_SETS)
+            .then(|| LegacyFeatureSets::new(&content.index))
+            .transpose()?;
+        let length = if let Some(sets) = &feature_sets {
+            sets.length
+        } else {
+            let mut size = CountBytes::default();
+            encode_payload(tag, &content, &mut size)?;
+            size.0
+        };
         fingerprint_section_header(&mut fingerprint, tag, length);
         let mut writer = CheckedWrite {
             inner: out,
             crc: crc32fast::Hasher::new(),
             fingerprint: &mut fingerprint,
         };
-        encode_payload(tag, &content, &mut writer)?;
+        if let Some(sets) = feature_sets {
+            sets.write(&mut writer)?;
+        } else {
+            encode_payload(tag, &content, &mut writer)?;
+        }
 
         push_u32(&mut directory, tag)?;
         push_u32(&mut directory, 0)?;
@@ -1317,11 +1424,12 @@ impl<R: Read> Read for CheckedRead<'_, R> {
     }
 }
 
-/// Loads a KCI from a bounded buffer without materializing the file bytes.
-pub fn load_file(path: &Path, buffer_bytes: usize) -> Result<KciIndex> {
-    let file = File::open(path)?;
-    let size = file.metadata()?.len();
-    let mut source = BufReader::with_capacity(buffer_bytes.clamp(1, 64 * 1024), file);
+type SectionDirectory = BTreeMap<u32, RawSection>;
+
+fn read_stream_directory(
+    source: &mut impl Read,
+    size: u64,
+) -> Result<(Header, std::result::Result<SectionDirectory, String>)> {
     let mut header_bytes = vec![0; HEADER_SIZE as usize];
     source.read_exact(&mut header_bytes)?;
     let sections = read_u32_at(&header_bytes, 36);
@@ -1336,7 +1444,26 @@ pub fn load_file(path: &Path, buffer_bytes: usize) -> Result<KciIndex> {
     );
     source.read_exact(&mut header_bytes[HEADER_SIZE as usize..])?;
     let header = read_header(&header_bytes).map_err(Error::Corrupt)?;
-    let sections = read_directory_for(&header_bytes, &header, size).map_err(Error::Corrupt)?;
+    let sections = read_directory_for(&header_bytes, &header, size);
+    Ok((header, sections))
+}
+
+fn open_index(path: &Path) -> Result<(File, u64)> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    Ok((file, size))
+}
+
+fn read_buffer_size(buffer_bytes: usize) -> usize {
+    buffer_bytes.clamp(1, 64 * 1024)
+}
+
+/// Loads a KCI from a bounded buffer without materializing the file bytes.
+pub fn load_file(path: &Path, buffer_bytes: usize) -> Result<KciIndex> {
+    let (mut file, size) = open_index(path)?;
+    let (header, sections) = read_stream_directory(&mut file, size)?;
+    let sections = sections.map_err(Error::Corrupt)?;
+    let mut source = BufReader::with_capacity(read_buffer_size(buffer_bytes), file);
     let mut content = Content::default();
     let mut fingerprint = FNV_OFFSET;
     for tag in BASE_TAGS {
@@ -1355,7 +1482,12 @@ pub fn load_file(path: &Path, buffer_bytes: usize) -> Result<KciIndex> {
             crc: crc32fast::Hasher::new(),
             fingerprint: &mut fingerprint,
         };
-        let decoded = decode_into(tag, Reader::new(&mut input, section.length), &mut content);
+        let decoded = decode_into(
+            tag,
+            Reader::new(&mut input, section.length),
+            &mut content,
+            DecodeFor::Count,
+        );
         decoded
             .map_err(|error| Error::Corrupt(format!("section {}: {error}", section_name(tag))))?;
         if input.crc.finalize() != section.crc32 {
@@ -1406,143 +1538,215 @@ pub struct KciValidationReport {
     pub issues: Vec<String>,
 }
 
-/// Validates a KCI byte stream without loading it.
-///
-/// Returns [`Ok`] with a report whenever the header itself is readable;
-/// every other defect (bad version, CRC failures, fingerprint mismatches,
-/// out-of-bounds or misaligned sections, structural inconsistencies) is
-/// recorded in [`KciValidationReport::issues`]. Only a file too short or
-/// with an unreadable header is a hard [`Err`]. Never panics.
-pub fn validate(bytes: &[u8]) -> Result<KciValidationReport> {
-    let header = match read_header(bytes) {
-        Ok(header) => header,
-        Err(reason) => return Err(Error::Corrupt(reason)),
-    };
-    let mut report = KciValidationReport {
-        version: header.version,
-        section_count: header.section_count,
-        all_crc_ok: true,
-        fingerprints_match: true,
-        n_features: 0,
-        n_chromosomes: 0,
-        issues: Vec::new(),
-    };
-    let sections = match read_directory(bytes, &header) {
-        Ok(sections) => sections,
-        Err(issue) => {
-            report.all_crc_ok = false;
-            report.fingerprints_match = false;
-            report.issues.push(issue);
-            return Ok(report);
-        }
-    };
-    for (tag, section) in &sections {
-        let payload = match section_payload(bytes, section) {
-            Some(payload) => payload,
-            None => {
-                report.all_crc_ok = false;
-                report
-                    .issues
-                    .push(format!("section {}: out of bounds", section_name(*tag)));
-                continue;
-            }
-        };
-        if crc32fast::hash(payload) != section.crc32 {
-            report.all_crc_ok = false;
-            report
-                .issues
-                .push(format!("section {}: CRC mismatch", section_name(*tag)));
-        }
-    }
-    match decode_content(bytes, &sections) {
-        Ok(content) => {
-            report.n_features = content.index.feature_ids.len();
-            report.n_chromosomes = content.index.chromosomes.len();
-            if content_fingerprint_from(bytes, &sections) != header.content_fingerprint {
-                report.fingerprints_match = false;
-                report
-                    .issues
-                    .push("content fingerprint mismatch".to_string());
-            }
-            let actual_params = params_fingerprint_of(
-                &content.param_feature_type,
-                &content.param_group_by,
-                &content.param_format,
-                content.bin_size,
-                content.provenance.as_ref(),
-            );
-            if !actual_params.is_ok_and(|hash| hash == header.params_fingerprint) {
-                report.fingerprints_match = false;
-                report
-                    .issues
-                    .push("params fingerprint mismatch".to_string());
-            }
-        }
-        Err(issue) => {
-            report.fingerprints_match = false;
-            report.issues.push(issue);
-        }
-    }
-    Ok(report)
+struct ValidationScan {
+    report: KciValidationReport,
+    crc_status: BTreeMap<u32, bool>,
+    provenance: Option<BuildProvenance>,
 }
 
-/// Human-readable summary: header fields, the section table with CRC status
-/// and the validation result. Never panics.
-pub fn inspect(bytes: &[u8]) -> Result<String> {
+impl ValidationScan {
+    fn new(header: &Header) -> Self {
+        Self {
+            report: KciValidationReport {
+                version: header.version,
+                section_count: header.section_count,
+                all_crc_ok: true,
+                fingerprints_match: true,
+                n_features: 0,
+                n_chromosomes: 0,
+                issues: Vec::new(),
+            },
+            crc_status: BTreeMap::new(),
+            provenance: None,
+        }
+    }
+
+    fn unreadable_directory(header: &Header, issue: String) -> Self {
+        let mut scan = Self::new(header);
+        scan.report.all_crc_ok = false;
+        scan.report.fingerprints_match = false;
+        scan.report.issues.push(issue);
+        scan
+    }
+}
+
+fn scan_index(
+    mut source: impl Read + Seek,
+    header: &Header,
+    sections: &SectionDirectory,
+    buffer_bytes: usize,
+) -> Result<ValidationScan> {
+    let mut scan = ValidationScan::new(header);
+    let mut content = Content::default();
+    let mut fingerprint = FNV_OFFSET;
+    let mut decode_error = BASE_TAGS
+        .iter()
+        .find(|tag| !sections.contains_key(tag))
+        .map(|tag| format!("missing required section {}", section_name(*tag)));
+    for (&tag, section) in sections {
+        source.seek(SeekFrom::Start(section.offset))?;
+        fingerprint_section_header(&mut fingerprint, tag, section.length);
+        let mut limit = source.by_ref().take(section.length);
+        let mut input = BufReader::with_capacity(
+            read_buffer_size(buffer_bytes),
+            CheckedRead {
+                inner: &mut limit,
+                crc: crc32fast::Hasher::new(),
+                fingerprint: &mut fingerprint,
+            },
+        );
+        if decode_error.is_none() {
+            decode_error = decode_into(
+                tag,
+                Reader::new(&mut input, section.length),
+                &mut content,
+                DecodeFor::Validate,
+            )
+            .err()
+            .map(|issue| format!("section {}: {issue}", section_name(tag)));
+        }
+        // Continue checking all CRCs even if the structural decoder stopped.
+        io::copy(&mut input, &mut io::sink())?;
+        let checked = input.into_inner();
+        let crc_ok = checked.inner.limit() == 0 && checked.crc.finalize() == section.crc32;
+        scan.crc_status.insert(tag, crc_ok);
+        if !crc_ok {
+            scan.report.all_crc_ok = false;
+            scan.report
+                .issues
+                .push(format!("section {}: CRC mismatch", section_name(tag)));
+        }
+    }
+    if let Some(issue) = decode_error.or_else(|| validate_content(&content).err()) {
+        scan.report.fingerprints_match = false;
+        scan.report.issues.push(issue);
+        return Ok(scan);
+    }
+    scan.report.n_features = content.feature_id_count;
+    scan.report.n_chromosomes = content.index.chromosomes.len();
+    if fingerprint != header.content_fingerprint {
+        scan.report.fingerprints_match = false;
+        scan.report
+            .issues
+            .push("content fingerprint mismatch".into());
+    }
+    let params = params_fingerprint_of(
+        &content.param_feature_type,
+        &content.param_group_by,
+        &content.param_format,
+        content.bin_size,
+        content.provenance.as_ref(),
+    );
+    if !params.is_ok_and(|hash| hash == header.params_fingerprint) {
+        scan.report.fingerprints_match = false;
+        scan.report
+            .issues
+            .push("params fingerprint mismatch".into());
+    }
+    scan.provenance = content.provenance;
+    Ok(scan)
+}
+
+/// Validate a KCI byte stream and report its structural and checksum issues.
+pub fn validate(bytes: &[u8]) -> Result<KciValidationReport> {
     let header = read_header(bytes).map_err(Error::Corrupt)?;
-    let mut out = String::new();
-    out.push_str(&format!(
-        "KCI index: version {}, {} sections, flags 0x{:X}\n",
-        header.version, header.section_count, header.flags
-    ));
-    out.push_str(&format!(
-        "content fingerprint 0x{:016X}\n",
-        header.content_fingerprint
-    ));
-    out.push_str(&format!(
-        "params fingerprint 0x{:016X}\n",
+    let scan = match read_directory(bytes, &header) {
+        Ok(sections) => scan_index(Cursor::new(bytes), &header, &sections, 64 * 1024)?,
+        Err(issue) => ValidationScan::unreadable_directory(&header, issue),
+    };
+    Ok(scan.report)
+}
+
+/// Validate a KCI file using a bounded input buffer and decoded index data.
+/// The complete serialized file is never materialized.
+pub fn validate_file(path: &Path, buffer_bytes: usize) -> Result<KciValidationReport> {
+    let (mut source, size) = open_index(path)?;
+    let (header, sections) = read_stream_directory(&mut source, size)?;
+    let scan = match sections {
+        Ok(sections) => scan_index(source, &header, &sections, buffer_bytes)?,
+        Err(issue) => ValidationScan::unreadable_directory(&header, issue),
+    };
+    Ok(scan.report)
+}
+
+fn describe_index(
+    header: &Header,
+    sections: std::result::Result<&SectionDirectory, &String>,
+    scan: Option<ValidationScan>,
+) -> String {
+    let mut out = format!(
+        "KCI index: version {}, {} sections, flags 0x{:X}\ncontent fingerprint 0x{:016X}\nparams fingerprint 0x{:016X}\n",
+        header.version,
+        header.section_count,
+        header.flags,
+        header.content_fingerprint,
         header.params_fingerprint
-    ));
-    match read_directory(bytes, &header) {
+    );
+    match sections {
         Ok(sections) => {
             out.push_str(&format!("sections ({}):\n", sections.len()));
-            for (tag, section) in &sections {
-                let crc_ok = section_payload(bytes, section)
-                    .is_some_and(|payload| crc32fast::hash(payload) == section.crc32);
+            for (&tag, section) in sections {
+                let status = match scan.as_ref().and_then(|scan| scan.crc_status.get(&tag)) {
+                    Some(true) => "ok",
+                    Some(false) => "FAILED",
+                    None => "not checked",
+                };
                 out.push_str(&format!(
                     "  {:12} offset {:>8} length {:>8} crc {}\n",
-                    section_name(*tag),
+                    section_name(tag),
                     section.offset,
                     section.length,
-                    if crc_ok { "ok" } else { "FAILED" }
+                    status
                 ));
             }
         }
         Err(issue) => out.push_str(&format!("directory unreadable: {issue}\n")),
     }
-    let report = validate(bytes).unwrap_or_else(|error| KciValidationReport {
-        version: header.version,
-        section_count: header.section_count,
-        all_crc_ok: false,
-        fingerprints_match: false,
-        n_features: 0,
-        n_chromosomes: 0,
-        issues: vec![error.to_string()],
-    });
-    if report.issues.is_empty() {
-        out.push_str("validation: ok\n");
-        if let Some(provenance) = load(bytes)?.content.provenance {
-            out.push_str(&format!("build provenance {}\n", provenance.json()));
-        } else {
-            out.push_str("build provenance unavailable\n");
+    match scan {
+        Some(scan) if scan.report.issues.is_empty() => {
+            out.push_str("validation: ok\n");
+            if let Some(provenance) = scan.provenance {
+                out.push_str(&format!("build provenance {}\n", provenance.json()));
+            } else {
+                out.push_str("build provenance unavailable\n");
+            }
         }
-    } else {
-        out.push_str(&format!("validation: {} issue(s)\n", report.issues.len()));
-        for issue in &report.issues {
-            out.push_str(&format!("  - {issue}\n"));
+        Some(scan) => {
+            out.push_str(&format!(
+                "validation: {} issue(s)\n",
+                scan.report.issues.len()
+            ));
+            for issue in &scan.report.issues {
+                out.push_str(&format!("  - {issue}\n"));
+            }
         }
+        None => out.push_str("validation: not run (header only)\n"),
     }
-    Ok(out)
+    out
+}
+
+/// Summarize a KCI byte stream, including its validation results.
+pub fn inspect(bytes: &[u8]) -> Result<String> {
+    let header = read_header(bytes).map_err(Error::Corrupt)?;
+    let sections = read_directory(bytes, &header);
+    let scan = match &sections {
+        Ok(sections) => scan_index(Cursor::new(bytes), &header, sections, 64 * 1024)?,
+        Err(issue) => ValidationScan::unreadable_directory(&header, issue.clone()),
+    };
+    Ok(describe_index(&header, sections.as_ref(), Some(scan)))
+}
+
+/// Summarize a file without retaining the serialized bytes. For selective
+/// inspection, `header_only` reads just the header and directory.
+pub fn inspect_file(path: &Path, buffer_bytes: usize, header_only: bool) -> Result<String> {
+    let (mut source, size) = open_index(path)?;
+    let (header, sections) = read_stream_directory(&mut source, size)?;
+    let scan = match &sections {
+        Ok(sections) if !header_only => Some(scan_index(source, &header, sections, buffer_bytes)?),
+        Ok(_) => None,
+        Err(issue) => Some(ValidationScan::unreadable_directory(&header, issue.clone())),
+    };
+    Ok(describe_index(&header, sections.as_ref(), scan))
 }
 
 impl KciIndex {

@@ -3446,3 +3446,50 @@ fn kci_records_grouping_and_alias_provenance() {
         );
     }
 }
+
+#[test]
+fn inspection_and_validation_stream_kci_sections() {
+    let temp = TempDir::new("kci-stream");
+    let kci = path_text(&temp.path().join("genes.kci"));
+    let annotation = path_text(&fixture("genes.gtf"));
+    let (code, _, stderr) = run_cli(&["index", "--annotation", &annotation, "--output", &kci]);
+    assert_success(code, &stderr, "KCI build");
+
+    let (code, good, stderr) = run_cli(&["--memory-limit", "13", "inspect", "--index", &kci]);
+    assert_success(code, &stderr, "streamed KCI inspection");
+    assert!(good.contains("validation: ok"), "{good}");
+    assert!(good.contains("build provenance "), "{good}");
+    let (code, _, stderr) = run_cli(&["--memory-limit", "13", "validate", "--index", &kci]);
+    assert_success(code, &stderr, "streamed KCI validation");
+
+    let mut bytes = fs::read(&kci).unwrap();
+    let n = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as usize;
+    let entry = bytes[40..40 + n * 32]
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .find(|row| row[..4] == 9u32.to_le_bytes())
+        .unwrap();
+    let offset = u64::from_le_bytes(entry[8..16].try_into().unwrap()) as usize;
+    let length = u64::from_le_bytes(entry[16..24].try_into().unwrap()) as usize;
+    bytes[offset + length - 1] ^= 1;
+    fs::write(&kci, bytes).unwrap();
+
+    let (code, header, stderr) = run_cli(&["inspect", "--index", &kci, "--header-only"]);
+    assert_success(code, &stderr, "header-only KCI inspection");
+    assert!(
+        header.contains("validation: not run (header only)"),
+        "{header}"
+    );
+    assert!(header.contains("crc not checked"), "{header}");
+    let (code, full, stderr) = run_cli(&["--memory-limit", "13", "inspect", "--index", &kci]);
+    assert_success(code, &stderr, "display KCI corruption");
+    assert!(full.contains("build_provenance: CRC mismatch"), "{full}");
+    assert!(!full.contains("validation: ok"), "{full}");
+    let (code, _, stderr) = run_cli(&["--memory-limit", "13", "validate", "--index", &kci]);
+    assert_ne!(code, 0);
+    assert!(
+        stderr.contains("build_provenance: CRC mismatch"),
+        "{stderr}"
+    );
+}
