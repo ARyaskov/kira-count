@@ -3683,3 +3683,70 @@ fn counting_enforces_kci_table_budget_independently_of_io_buffer() {
     assert_success(code, &stderr, "direct annotation control");
     assert_eq!(counts, direct);
 }
+
+#[test]
+fn chromosome_aliases_cannot_merge_annotation_contigs() {
+    let tmp = TempDir::new("alias-collision");
+    let aliases = tmp.path().join("alias.tsv");
+    let output = tmp.path().join("annotation.kci");
+    let sam = path_text(&fixture("reads.sam"));
+    let output = path_text(&output);
+    let count_output = path_text(&tmp.path().join("counts.tsv"));
+    let cases = [
+        (
+            "gtf",
+            "1\ts\texon\t1\t5\t.\t+\t.\tgene_id \"one\";\n2\ts\texon\t1\t5\t.\t+\t.\tgene_id \"two\";\n",
+        ),
+        (
+            "gff3",
+            "1\ts\texon\t1\t5\t.\t+\t.\tgene_id=one\n2\ts\texon\t1\t5\t.\t+\t.\tgene_id=two\n",
+        ),
+        ("bed3", "1\t0\t5\n2\t0\t5\n"),
+        ("bed", "1\t0\t5\tone\t0\t+\n2\t0\t5\ttwo\t0\t+\n"),
+        (
+            "bed12",
+            "1\t0\t5\tone\t0\t+\t0\t5\t0\t1\t5\t0\n2\t0\t5\ttwo\t0\t+\t0\t5\t0\t1\t5\t0\n",
+        ),
+        ("saf", "one\t1\t1\t5\t+\ntwo\t2\t1\t5\t+\n"),
+    ];
+    for (format, contents) in cases {
+        let annotation = tmp.path().join(format!("ann.{format}"));
+        fs::write(&annotation, contents).unwrap();
+        let annotation = path_text(&annotation);
+        let alias_path = path_text(&aliases);
+        let input = [
+            "--annotation",
+            annotation.as_str(),
+            "--format",
+            format,
+            "--alias-map",
+            alias_path.as_str(),
+        ];
+
+        fs::write(&aliases, "1\tchr1\n1\tchr1\n2\tchr2\n").unwrap();
+        let (code, _, stderr) = run_cli(&[&["index"], &input[..], &["--output", &output]].concat());
+        assert_success(code, &stderr, format);
+
+        for (aliases_text, expected) in [
+            ("1\tchr1\n1\tchrX\n", "conflicting chromosome aliases"),
+            ("1\tchr1\n2\tchr1\n", "chromosome alias collision"),
+            ("1\t2\n", "chromosome alias collision"),
+        ] {
+            fs::write(&aliases, aliases_text).unwrap();
+            let (code, _, stderr) =
+                run_cli(&[&["index"], &input[..], &["--output", &output]].concat());
+            assert_ne!(code, 0, "{format} index accepted {aliases_text:?}");
+            assert!(stderr.contains(expected), "{format}: {stderr}");
+            let (code, _, stderr) = run_cli(
+                &[
+                    &["count", "--bam", &sam],
+                    &input[..],
+                    &["--output", &count_output],
+                ]
+                .concat(),
+            );
+            assert_ne!(code, 0, "{format} count accepted {aliases_text:?}");
+            assert!(stderr.contains(expected), "{format}: {stderr}");
+        }
+    }
+}

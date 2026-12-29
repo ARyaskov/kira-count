@@ -215,7 +215,19 @@ impl AliasMap {
                     "alias line has an empty field: `{line}`"
                 )));
             }
-            map.insert(from.trim().to_string(), to.trim().to_string());
+            let (from, to) = (from.trim(), to.trim());
+            match map.entry(from.to_owned()) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(to.to_owned());
+                }
+                std::collections::btree_map::Entry::Occupied(entry) if entry.get() != to => {
+                    return Err(Error::Format(format!(
+                        "conflicting chromosome aliases for `{from}`: `{}` and `{to}`",
+                        entry.get()
+                    )));
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {}
+            }
         }
         Ok(Self { map })
     }
@@ -230,11 +242,36 @@ impl AliasMap {
     }
 }
 
-/// Applies an alias table to a reference name, if one is supplied.
-fn apply_alias(alias: Option<&AliasMap>, chr: String) -> String {
-    match alias.and_then(|a| a.get(&chr)) {
-        Some(mapped) => mapped.to_string(),
-        None => chr,
+/// Rejects distinct source chromosomes resolving to the same name within one input.
+#[derive(Default)]
+struct AliasResolver<'a> {
+    aliases: Option<&'a AliasMap>,
+    sources: BTreeMap<String, String>,
+}
+
+impl<'a> AliasResolver<'a> {
+    fn new(aliases: Option<&'a AliasMap>) -> Self {
+        Self {
+            aliases,
+            sources: BTreeMap::new(),
+        }
+    }
+
+    fn resolve(&mut self, name: &str) -> Result<String> {
+        let Some(aliases) = self.aliases else {
+            return Ok(name.to_owned());
+        };
+        let canonical = aliases.get(name).unwrap_or(name);
+        if let Some(source) = self.sources.get(canonical) {
+            if source != name {
+                return Err(Error::Format(format!(
+                    "chromosome alias collision: `{source}` and `{name}` both resolve to `{canonical}`"
+                )));
+            }
+        } else {
+            self.sources.insert(canonical.to_owned(), name.to_owned());
+        }
+        Ok(canonical.to_owned())
     }
 }
 
@@ -633,6 +670,7 @@ fn parse_gtf(
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
 ) -> Result<Vec<FeatureRecord>> {
+    let mut resolver = AliasResolver::new(alias);
     let mut records = Vec::new();
     for (line_number, line) in lines.lines().enumerate() {
         let line = line?;
@@ -667,7 +705,7 @@ fn parse_gtf(
             .collect();
         let mut record = FeatureRecord {
             group_id: String::new(),
-            chr: apply_alias(alias, fields[0].to_string()),
+            chr: resolver.resolve(fields[0])?,
             start,
             end,
             strand,
@@ -699,6 +737,7 @@ fn parse_gff3(
     group_by: &str,
     alias: Option<&AliasMap>,
 ) -> Result<Vec<FeatureRecord>> {
+    let mut resolver = AliasResolver::new(alias);
     let mut all = Vec::new();
     let mut by_id: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (line_number, line) in lines.lines().enumerate() {
@@ -731,7 +770,7 @@ fn parse_gff3(
         }
         all.push(FeatureRecord {
             group_id: String::new(),
-            chr: apply_alias(alias, fields[0].to_string()),
+            chr: resolver.resolve(fields[0])?,
             start,
             end,
             strand,
@@ -932,6 +971,7 @@ impl GffGraph<'_> {
 const SAF_HEADER: [&str; 5] = ["geneid", "chr", "start", "end", "strand"];
 
 fn parse_saf(lines: Box<dyn BufRead>, alias: Option<&AliasMap>) -> Result<Vec<FeatureRecord>> {
+    let mut resolver = AliasResolver::new(alias);
     let mut records = Vec::new();
     let mut header_checked = false;
     for line in lines.lines() {
@@ -956,7 +996,7 @@ fn parse_saf(lines: Box<dyn BufRead>, alias: Option<&AliasMap>) -> Result<Vec<Fe
         let strand = parse_strand(fields[4], &context)?;
         records.push(FeatureRecord {
             group_id: fields[0].to_string(),
-            chr: apply_alias(alias, fields[1].to_string()),
+            chr: resolver.resolve(fields[1])?,
             start,
             end,
             strand,
@@ -975,6 +1015,7 @@ fn parse_bed(
     feature_type: &str,
     alias: Option<&AliasMap>,
 ) -> Result<Vec<FeatureRecord>> {
+    let mut resolver = AliasResolver::new(alias);
     let mut records = Vec::new();
     for line in lines.lines() {
         let line = line?;
@@ -1001,7 +1042,7 @@ fn parse_bed(
                 "{context}: chromStart {start} is not less than chromEnd {end}"
             )));
         }
-        let chr = apply_alias(alias, fields[0].to_string());
+        let chr = resolver.resolve(fields[0])?;
         let group_id = fields
             .get(3)
             .map(|name| (*name).to_string())
@@ -1155,7 +1196,7 @@ fn parse_kref(
         let (start, end) = (span.start(), span.end());
         records.push(FeatureRecord {
             group_id: group.to_owned(),
-            chr: apply_alias(alias, chr.to_owned()),
+            chr: alias.and_then(|map| map.get(chr)).unwrap_or(chr).to_owned(),
             start,
             end,
             strand: match strand {
@@ -1245,9 +1286,10 @@ fn kref_dictionary(
     let kref_error = |error: kira_reference::Error| Error::Format(format!("KREF: {error}"));
     let mut dictionary = ReferenceDictionary::new();
     let mut names = BTreeMap::new();
+    let mut resolver = AliasResolver::new(alias);
     for entry in db.contigs() {
         let (source_name, length) = entry.map_err(kref_error)?;
-        let canonical = apply_alias(alias, source_name.to_owned());
+        let canonical = resolver.resolve(source_name)?;
         if names.insert(source_name, canonical.clone()).is_some()
             || dictionary
                 .insert(canonical.clone(), SequenceIdentity { length, md5: None })

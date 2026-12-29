@@ -66,7 +66,8 @@ kira-count inspect --index genes.kci
 
 `index` filters by `--feature-type` (default `exon`) and groups by `--group-by`
 (default `gene_id`). `--alias-map` resolves chromosome names at build time and stores
-the resolved names in the index. Both library and CLI counting require aliases and
+the resolved names in the index. Conflicting definitions and distinct source
+chromosomes resolving to the same name within an annotation are rejected. Both library and CLI counting require aliases and
 multivalued grouping policy to be configured when building the index. `count --index` checks any
 explicit `--group-by`, `--feature-type` (alias for `--feature`) or `--format` against the
 stored build parameters. The loader checks the file magic, version, CRC32 and
