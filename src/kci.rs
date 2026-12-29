@@ -1460,7 +1460,11 @@ fn read_buffer_size(buffer_bytes: usize) -> usize {
 
 /// Loads a KCI from a bounded buffer without materializing the file bytes.
 pub fn load_file(path: &Path, buffer_bytes: usize) -> Result<KciIndex> {
-    let (mut file, size) = open_index(path)?;
+    let (file, size) = open_index(path)?;
+    load_buffered(file, size, buffer_bytes)
+}
+
+fn load_buffered(mut file: File, size: u64, buffer_bytes: usize) -> Result<KciIndex> {
     let (header, sections) = read_stream_directory(&mut file, size)?;
     let sections = sections.map_err(Error::Corrupt)?;
     let mut source = BufReader::with_capacity(read_buffer_size(buffer_bytes), file);
@@ -1501,20 +1505,19 @@ pub fn load_file(path: &Path, buffer_bytes: usize) -> Result<KciIndex> {
     checked_index(header, content, fingerprint).map_err(Error::Corrupt)
 }
 
-/// Loads a KCI index from `path` through a read-only memory map and feeds
-/// the mapped bytes through the same validating [`load`] parser.
-///
-/// The mapping is lazy: the OS pages in sections on access, so `mmap` does
-/// not preload the file. No `transmute` and no borrowed casts are used —
-/// the mapped bytes go through the identical bounds-checked owned parser.
+/// Loads a KCI using a read-only mapping when the OS can prove the backing
+/// file immutable. Regular mutable files and platforms without that proof
+/// use the bounded buffered parser. Both routes return an owned index.
 #[cfg(feature = "mmap")]
 pub fn load_mmap(path: &Path) -> Result<KciIndex> {
-    let file = std::fs::File::open(path)?;
-    // SAFETY: the mapping is file-backed and read-only for the lifetime of
-    // `mmap`; nothing mutates the file or the mapping in this scope, so no
-    // mutable aliasing is possible. Only `&[u8]` access is taken.
-    let mmap = unsafe { memmap2::Mmap::map(&file)? };
-    load(&mmap[..])
+    let (file, size) = open_index(path)?;
+    match memmap2::Mmap::map_if_safe(&file) {
+        Ok(mapping) => load(&mapping),
+        Err(error) if error.not_supported() || error.not_safe() => {
+            load_buffered(file, size, 64 * 1024)
+        }
+        Err(error) => Err(io::Error::from(error).into()),
+    }
 }
 
 /// Outcome of a non-failing structural validation. `validate` collects
@@ -2339,7 +2342,13 @@ mod tests {
         fs::create_dir_all(&dir).expect("mkdir");
         let path = dir.join("index.kci");
         write_index(&path, &sample_records(), &params()).expect("write_index");
-        let kci = load_mmap(&path).expect("load_mmap");
+        let writable = File::options().write(true).open(&path).unwrap();
+        let kci = load_mmap(&path).expect("load mutable file through the buffered fallback");
+        writable.set_len(0).unwrap();
+        assert!(
+            load_mmap(&path).is_err(),
+            "truncated files must fail cleanly"
+        );
         assert_eq!(kci.n_features(), 3);
         assert_eq!(kci.n_chromosomes(), 2);
         let in_memory = load(&valid_bytes()).expect("load bytes");

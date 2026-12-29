@@ -180,7 +180,8 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 
 The `hts` feature enables CRAM support by default. Build with
 `--no-default-features` for SAM and BAM only. The optional `mmap` feature
-enables memory-mapped KCI loading. The source repository includes the
+allows memory-mapped KCI loading for files the OS can prove immutable.
+Other files use buffered reads. The source repository includes the
 integration tests, their fixtures and the differential comparison scripts.
 
 ## Input selection and interoperability
