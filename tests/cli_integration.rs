@@ -3616,3 +3616,62 @@ fn index_input_policy_is_shared_by_library_and_cli() {
         .expect("configuration error");
     assert!(failure.to_string().contains("--annotation conflicts"));
 }
+
+#[test]
+fn counting_enforces_kci_table_budget_independently_of_io_buffer() {
+    let root = TempDir::new("kci-decoded-budget");
+    let kci = path_text(&root.path().join("genes.kci"));
+    let gtf = path_text(&fixture("genes.gtf"));
+    let sam = path_text(&fixture("reads.sam"));
+    let (code, _, stderr) = run_cli(&["index", "--annotation", &gtf, "--output", &kci]);
+    assert_success(code, &stderr, "build KCI");
+    let (_, memory) = kira_count::kci::load_file_with_budget(Path::new(&kci), 1, u64::MAX)
+        .expect("load independently of the I/O buffer size");
+    for limit in [1, memory.decoded_bytes] {
+        let (code, _, stderr) = run_cli(&[
+            "--memory-limit",
+            &limit.to_string(),
+            "count",
+            "--index",
+            &kci,
+            "--bam",
+            &sam,
+            "--unit",
+            "alignment",
+        ]);
+        assert_ne!(code, 0);
+        assert!(
+            stderr.contains("KCI table memory limit exceeded"),
+            "{stderr}"
+        );
+    }
+    let (code, counts, stderr) = run_cli(&[
+        "--memory-limit",
+        "1M",
+        "--verbose",
+        "count",
+        "--index",
+        &kci,
+        "--bam",
+        &sam,
+        "--unit",
+        "alignment",
+    ]);
+    assert_success(
+        code,
+        &stderr,
+        "count with room for decoded and derived tables",
+    );
+    assert!(stderr.contains("KCI table estimate"));
+    let (code, direct, stderr) = run_cli(&[
+        "count",
+        "--annotation",
+        &gtf,
+        "--bam",
+        &sam,
+        "--unit",
+        "alignment",
+    ]);
+    assert_success(code, &stderr, "direct annotation control");
+    assert_eq!(counts, direct);
+}

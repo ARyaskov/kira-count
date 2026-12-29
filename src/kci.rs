@@ -164,7 +164,9 @@ impl BuildProvenance {
             return Err("invalid source annotation fingerprint".into());
         }
         let mut aliases = BTreeMap::new();
-        for _ in 0..reader.bounded_count(8)? {
+        let count = reader.bounded_count(8)?;
+        reader.reserve(count as u64, map_entry_bytes::<String, String>())?;
+        for _ in 0..count {
             let source = reader.string()?;
             let target = reader.string()?;
             if source.is_empty()
@@ -243,16 +245,15 @@ fn params_fingerprint_of(
     bin_size: u32,
     provenance: Option<&BuildProvenance>,
 ) -> Result<u64> {
-    let mut bytes = Vec::new();
-    // Length prefixes cannot fail: the strings came from &str values.
-    push_string(&mut bytes, feature_type)?;
-    push_string(&mut bytes, group_by)?;
-    push_string(&mut bytes, format)?;
-    push_u32(&mut bytes, bin_size)?;
+    let mut hash = FingerprintWriter(FNV_OFFSET);
+    push_string(&mut hash, feature_type)?;
+    push_string(&mut hash, group_by)?;
+    push_string(&mut hash, format)?;
+    push_u32(&mut hash, bin_size)?;
     if let Some(provenance) = provenance {
-        provenance.encode(&mut bytes)?;
+        provenance.encode(&mut hash)?;
     }
-    Ok(fnv1a(&bytes))
+    Ok(hash.0)
 }
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -264,10 +265,17 @@ fn update_fingerprint(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET;
-    update_fingerprint(&mut hash, bytes);
-    hash
+struct FingerprintWriter(u64);
+
+impl Write for FingerprintWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        update_fingerprint(&mut self.0, bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn push_u32(out: &mut impl Write, value: u32) -> Result<()> {
@@ -302,17 +310,75 @@ fn read_u64_at(bytes: &[u8], offset: usize) -> u64 {
 }
 
 /// Bounds-checked little-endian cursor over one section payload.
-struct Reader<R> {
-    input: R,
-    remaining: u64,
+struct DecodeBudget {
+    limit: u64,
+    used: u64,
+    exceeded: Option<u64>,
 }
 
-impl<R: Read> Reader<R> {
+impl DecodeBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: 0,
+            exceeded: None,
+        }
+    }
+
+    fn reserve(&mut self, bytes: u64) -> bool {
+        let required = self.used.saturating_add(bytes);
+        if required > self.limit {
+            self.exceeded = Some(required);
+            false
+        } else {
+            self.used = required;
+            true
+        }
+    }
+}
+
+// Estimate node links and unused allocations in addition to key/value payload.
+fn map_entry_bytes<K, V>() -> u64 {
+    (3 * size_of::<(K, V)>() + 2 * size_of::<usize>()) as u64
+}
+
+struct Reader<'a, R> {
+    input: R,
+    remaining: u64,
+    budget: Option<&'a mut DecodeBudget>,
+}
+
+impl<'a, R: Read> Reader<'a, R> {
     fn new(input: R, length: u64) -> Self {
         Self {
             input,
             remaining: length,
+            budget: None,
         }
+    }
+
+    fn with_budget(mut self, budget: &'a mut DecodeBudget) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    fn reserve(&mut self, count: u64, stride: u64) -> std::result::Result<(), String> {
+        if let Some(budget) = self.budget.as_deref_mut()
+            && !budget.reserve(count.saturating_mul(stride))
+        {
+            return Err("decoded KCI table exceeds the memory limit".into());
+        }
+        Ok(())
+    }
+
+    fn vector<T>(&mut self, count: u64) -> std::result::Result<Vec<T>, String> {
+        self.reserve(count, size_of::<T>() as u64)?;
+        let count = usize::try_from(count).map_err(|_| "decoded table length exceeds usize")?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .map_err(|error| format!("could not reserve {count} decoded table entries: {error}"))?;
+        Ok(values)
     }
 
     fn remaining(&self) -> u64 {
@@ -380,7 +446,8 @@ impl<R: Read> Reader<R> {
     /// Reads a length-prefixed UTF-8 string.
     fn string(&mut self) -> std::result::Result<String, String> {
         let len = self.bounded_count(1)?;
-        let mut bytes = vec![0; len];
+        let mut bytes = self.vector(len as u64)?;
+        bytes.resize(len, 0);
         self.read(&mut bytes)?;
         String::from_utf8(bytes)
             .map_err(|_| "section contains invalid UTF-8 in a length-prefixed string".to_string())
@@ -561,7 +628,7 @@ fn decode_into(
                     previous = Some(next);
                 }
             } else {
-                let mut values = Vec::with_capacity(count);
+                let mut values = reader.vector(count as u64)?;
                 for _ in 0..count {
                     values.push(reader.string()?);
                 }
@@ -578,11 +645,11 @@ fn decode_into(
             content.param_group_by = reader.string()?;
             content.param_format = reader.string()?;
             content.strand_count = count;
-            let mut strands = Vec::with_capacity(if purpose == DecodeFor::Count {
-                count
+            let mut strands = reader.vector(if purpose == DecodeFor::Count {
+                count as u64
             } else {
                 0
-            });
+            })?;
             for _ in 0..count {
                 let code = reader.u8()?;
                 let strand = match code {
@@ -599,9 +666,9 @@ fn decode_into(
         }
         SEC_INTERVALS => {
             let total = reader.bounded_count64(INTERVAL_STRIDE)?;
-            let mut starts = Vec::with_capacity(total as usize);
-            let mut ends = Vec::with_capacity(total as usize);
-            let mut fids = Vec::with_capacity(total as usize);
+            let mut starts = reader.vector(total)?;
+            let mut ends = reader.vector(total)?;
+            let mut fids = reader.vector(total)?;
             for _ in 0..total {
                 starts.push(reader.u64()?);
                 ends.push(reader.u64()?);
@@ -629,12 +696,12 @@ fn decode_into(
         }
         SEC_CHR_INDEX => {
             let count = reader.bounded_count(16)?;
-            let mut chr_index = Vec::with_capacity(count);
-            let mut prefix = Vec::with_capacity(count);
+            let mut chr_index = reader.vector(count as u64)?;
+            let mut prefix = reader.vector(count as u64)?;
             for _ in 0..count {
                 let first = reader.u64()?;
                 let entries = reader.bounded_count64(8)?;
-                let mut max_ends = Vec::with_capacity(entries as usize);
+                let mut max_ends = reader.vector(entries)?;
                 for _ in 0..entries {
                     max_ends.push(reader.u64()?);
                 }
@@ -647,10 +714,10 @@ fn decode_into(
         SEC_BINS => {
             content.bin_size = reader.u32()?;
             let count = reader.bounded_count(8)?;
-            let mut bins = Vec::with_capacity(count);
+            let mut bins = reader.vector(count as u64)?;
             for _ in 0..count {
                 let entries = reader.bounded_count64(8)?;
-                let mut chr_bins = Vec::with_capacity(entries as usize);
+                let mut chr_bins = reader.vector(entries)?;
                 for _ in 0..entries {
                     chr_bins.push(reader.u64()?);
                 }
@@ -661,6 +728,7 @@ fn decode_into(
         SEC_REFERENCE_DICTIONARY => {
             let mut dictionary = ReferenceDictionary::new();
             let count = reader.bounded_count(4 + 8 + 4)?;
+            reader.reserve(count as u64, map_entry_bytes::<String, SequenceIdentity>())?;
             for _ in 0..count {
                 let name = reader.string()?;
                 if dictionary
@@ -1458,13 +1526,49 @@ fn read_buffer_size(buffer_bytes: usize) -> usize {
     buffer_bytes.clamp(1, 64 * 1024)
 }
 
-/// Loads a KCI from a bounded buffer without materializing the file bytes.
-pub fn load_file(path: &Path, buffer_bytes: usize) -> Result<KciIndex> {
-    let (file, size) = open_index(path)?;
-    load_buffered(file, size, buffer_bytes)
+/// Estimated heap storage for the decoded KCI tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KciLoadMemory {
+    /// Bytes charged for decoded tables, including estimated map storage.
+    pub decoded_bytes: u64,
+    /// Configured maximum for those tables.
+    pub limit_bytes: u64,
 }
 
-fn load_buffered(mut file: File, size: u64, buffer_bytes: usize) -> Result<KciIndex> {
+/// Loads a KCI without materializing the file bytes. The buffer size is
+/// independent of the decoded table memory. See [`load_file_with_budget`]
+/// to bound both.
+pub fn load_file(path: &Path, buffer_bytes: usize) -> Result<KciIndex> {
+    load_file_with_budget(path, buffer_bytes, u64::MAX).map(|(index, _)| index)
+}
+
+/// Loads a KCI with an independent decoded table budget.
+///
+/// The estimate charges strings, array payload and estimated map storage
+/// before allocating them. It excludes allocator and I/O overhead.
+pub fn load_file_with_budget(
+    path: &Path,
+    buffer_bytes: usize,
+    decoded_limit_bytes: u64,
+) -> Result<(KciIndex, KciLoadMemory)> {
+    let (file, size) = open_index(path)?;
+    let mut budget = DecodeBudget::new(decoded_limit_bytes);
+    let index = load_buffered(file, size, buffer_bytes, &mut budget)?;
+    Ok((
+        index,
+        KciLoadMemory {
+            decoded_bytes: budget.used,
+            limit_bytes: budget.limit,
+        },
+    ))
+}
+
+fn load_buffered(
+    mut file: File,
+    size: u64,
+    buffer_bytes: usize,
+    budget: &mut DecodeBudget,
+) -> Result<KciIndex> {
     let (header, sections) = read_stream_directory(&mut file, size)?;
     let sections = sections.map_err(Error::Corrupt)?;
     let mut source = BufReader::with_capacity(read_buffer_size(buffer_bytes), file);
@@ -1488,10 +1592,16 @@ fn load_buffered(mut file: File, size: u64, buffer_bytes: usize) -> Result<KciIn
         };
         let decoded = decode_into(
             tag,
-            Reader::new(&mut input, section.length),
+            Reader::new(&mut input, section.length).with_budget(budget),
             &mut content,
             DecodeFor::Count,
         );
+        if let Some(required_bytes) = budget.exceeded {
+            return Err(Error::KciMemoryLimit {
+                required_bytes,
+                limit_bytes: budget.limit,
+            });
+        }
         decoded
             .map_err(|error| Error::Corrupt(format!("section {}: {error}", section_name(tag))))?;
         if input.crc.finalize() != section.crc32 {
@@ -1514,7 +1624,7 @@ pub fn load_mmap(path: &Path) -> Result<KciIndex> {
     match memmap2::Mmap::map_if_safe(&file) {
         Ok(mapping) => load(&mapping),
         Err(error) if error.not_supported() || error.not_safe() => {
-            load_buffered(file, size, 64 * 1024)
+            load_buffered(file, size, 64 * 1024, &mut DecodeBudget::new(u64::MAX))
         }
         Err(error) => Err(io::Error::from(error).into()),
     }
@@ -1772,6 +1882,28 @@ impl KciIndex {
         )
     }
 
+    /// Estimate the extra query data built after decoding the KCI tables.
+    /// There can be at most one group per interval. A vector can grow to
+    /// four slots per interval, and coalescing reserves a second vector.
+    pub(crate) fn ensure_counting_budget(&self, memory: KciLoadMemory) -> Result<u64> {
+        let entries = self.content.index.entries.starts.len() as u64;
+        let unions = entries.saturating_mul(
+            5 * size_of::<Interval>() as u64 + map_entry_bytes::<(u32, u32), Vec<Interval>>(),
+        );
+        let lengths = (self.n_features() as u64).saturating_mul(size_of::<u64>() as u64);
+        let required_bytes = memory
+            .decoded_bytes
+            .saturating_add(unions)
+            .saturating_add(lengths);
+        if required_bytes > memory.limit_bytes {
+            return Err(Error::KciMemoryLimit {
+                required_bytes,
+                limit_bytes: memory.limit_bytes,
+            });
+        }
+        Ok(required_bytes)
+    }
+
     /// One-line header summary (version, sections, fingerprints, counts).
     pub fn header_summary(&self) -> String {
         format!(
@@ -1929,8 +2061,11 @@ mod tests {
 
     #[test]
     fn fnv1a_known_vectors() {
-        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+        let mut hash = FingerprintWriter(FNV_OFFSET);
+        hash.write_all(b"").unwrap();
+        assert_eq!(hash.0, 0xcbf2_9ce4_8422_2325);
+        hash.write_all(b"a").unwrap();
+        assert_eq!(hash.0, 0xaf63_dc4c_8601_ec8c);
     }
 
     #[test]
@@ -2283,6 +2418,16 @@ mod tests {
             valid_bytes(),
             "file and in-memory encoding must match"
         );
+        let (budgeted, memory) = load_file_with_budget(&path, 3, 8192).unwrap();
+        assert_eq!(budgeted.n_features(), 3);
+        assert!(memory.decoded_bytes > 3);
+        assert_eq!(memory.limit_bytes, 8192);
+        let one_byte_short = memory.decoded_bytes - 1;
+        assert!(matches!(
+            load_file_with_budget(&path, 8192, one_byte_short),
+            Err(Error::KciMemoryLimit { required_bytes, limit_bytes })
+                if required_bytes == memory.decoded_bytes && limit_bytes == one_byte_short
+        ));
         let stream = load_file(&path, 3).expect("load through a tiny buffer");
         let kci = load(&bytes).expect("load written index");
         assert_eq!(kci.n_features(), 3);

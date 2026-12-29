@@ -54,7 +54,7 @@ struct Cli {
     /// Counting worker threads (at least 1)
     #[arg(long, global = true, value_name = "N")]
     threads: Option<usize>,
-    /// Working budget for reference tables, collation, counters and queued batches, e.g. 2G
+    /// Working budget for reference and KCI tables, collation, counters and queued batches, e.g. 2G
     #[arg(long, global = true, value_name = "SIZE", default_value = "2G")]
     memory_limit: String,
     /// Directory for external-memory temporary files

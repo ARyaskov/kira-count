@@ -23,6 +23,16 @@ pub enum Error {
     /// A valid input that the current configuration cannot handle.
     #[error("unsupported: {0}")]
     Unsupported(String),
+    /// Decoding a KCI index would exceed its configured table budget.
+    #[error(
+        "KCI table memory limit exceeded: need at least {required_bytes} bytes, limit is {limit_bytes} bytes"
+    )]
+    KciMemoryLimit {
+        /// Estimated total at the allocation that crossed the limit.
+        required_bytes: u64,
+        /// Configured maximum for the tables.
+        limit_bytes: u64,
+    },
     /// Invalid user configuration or option combination.
     #[error("configuration error: {0}")]
     Config(String),

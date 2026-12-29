@@ -70,7 +70,12 @@ the resolved names in the index. Both library and CLI counting require aliases a
 multivalued grouping policy to be configured when building the index. `count --index` checks any
 explicit `--group-by`, `--feature-type` (alias for `--feature`) or `--format` against the
 stored build parameters. The loader checks the file magic, version, CRC32 and
-FNV-1a fingerprints before using the index.
+FNV-1a fingerprints before using the index. For counting with a KCI,
+`--memory-limit` caps the estimated decoded table memory, including a
+conservative bound for the feature unions. Raise the limit if the tables
+exceed it. The estimate covers table payload, including map storage.
+Allocator overhead and other process memory are separate. Use `--verbose`
+to print the estimate.
 
 With the KREF adapter enabled, indexes built from KREF store a verified
 reference dictionary in KCI and can serve `count --strict-reference`.

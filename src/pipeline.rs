@@ -82,7 +82,7 @@ pub struct CountParams {
     pub seed: u64,
     /// Worker threads (at least 1).
     pub threads: usize,
-    /// Working budget for KREF tables, collation, and parallel counting buffers.
+    /// Working budget for KREF and KCI tables, collation, and counting buffers.
     pub memory_limit: u64,
     /// Directory for external-memory temporary files.
     pub tmp_dir: Option<PathBuf>,
@@ -846,8 +846,19 @@ fn load_features(
                 "sequence or semantic verification requires the original KREF annotation".into(),
             ));
         }
-        let kci_index = kci::load_file(index_path, memory_limit)?;
+        let (kci_index, memory) =
+            kci::load_file_with_budget(index_path, memory_limit, params.memory_limit)?;
         check_index_settings(params, &kci_index)?;
+        let total = kci_index.ensure_counting_budget(memory)?;
+        if params.verbose {
+            progress(
+                params,
+                format!(
+                    "KCI table estimate: {} decoded bytes, {total} with feature unions, limit {} bytes",
+                    memory.decoded_bytes, memory.limit_bytes
+                ),
+            );
+        }
         let fingerprint = format!("kci-{:016x}", kci_index.content_fingerprint());
         let provenance = kci_index.provenance().cloned();
         let (index, dictionary) = kci_index.into_counting_parts();
