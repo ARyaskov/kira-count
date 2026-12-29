@@ -31,7 +31,8 @@ use crate::output::{
 };
 use crate::pairing::InputOrder;
 use crate::pipeline::{
-    ReferenceCoverage, annotation_format_name, count_reader, parse_annotation_format,
+    CountOptions, ReferenceCheckOptions, ReferenceCoverage, annotation_format_name, count_reader,
+    parse_annotation_format, run_count_with_options,
 };
 
 pub use crate::pipeline::{CountInput, CountParams, CountRun, run_count};
@@ -630,7 +631,7 @@ fn cmd_index(
         alias.as_ref(),
         group_values,
         AnnotationLoadOptions::new(
-            ReferenceVerification::IndexBuild,
+            ReferenceVerification::Dictionary,
             usize::try_from(globals.memory_limit).unwrap_or(usize::MAX),
             globals.tmp_dir.as_deref(),
         ),
@@ -649,6 +650,20 @@ fn cmd_index(
     kci::write_index_with_provenance(output, &records, &params, dictionary, Some(provenance))
 }
 
+impl CountArgs {
+    fn count_options(&self) -> CountOptions {
+        CountOptions {
+            reference: ReferenceCheckOptions {
+                verification: self.reference_verification,
+                coverage: self.reference_coverage,
+                strict: self.strict_reference,
+            },
+            group_values: self.group_values.unwrap_or_default(),
+            retain_annotation_records: false,
+        }
+    }
+}
+
 fn cmd_count(
     args: &CountArgs,
     output: Option<&Path>,
@@ -659,13 +674,7 @@ fn cmd_count(
         return Err(Error::Config("mtx-bundle requires --output DIR".into()));
     }
     let params = count_params(args, None, globals)?;
-    let run = crate::pipeline::run_compact(
-        &params,
-        args.strict_reference,
-        args.group_values.unwrap_or_default(),
-        args.reference_verification,
-        args.reference_coverage,
-    )?;
+    let run = run_count_with_options(&params, &args.count_options())?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let fractional = output_fractional(&params.filters, params.nonunique);
@@ -734,13 +743,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     };
     let params = count_params(args, feature_type.as_deref(), globals)?;
     let started = Instant::now();
-    let run = crate::pipeline::run_compact(
-        &params,
-        args.strict_reference,
-        args.group_values.unwrap_or_default(),
-        args.reference_verification,
-        args.reference_coverage,
-    )?;
+    let run = run_count_with_options(&params, &args.count_options())?;
     let runtime = started.elapsed();
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
@@ -773,7 +776,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         out_dir,
         &meta,
         run.annotation_provenance.as_ref(),
-        &run.reference_report,
+        &run.reference_report().json(),
         |buffer| {
             emit_native(
                 buffer,
@@ -1030,12 +1033,12 @@ fn cmd_htseq(
         quiet,
         verbose: globals.verbose,
     };
-    let run = crate::pipeline::run_compact(
+    let run = run_count_with_options(
         &params,
-        false,
-        GroupValuePolicy::Strict,
-        ReferenceVerification::Dictionary,
-        ReferenceCoverage::Shared,
+        &CountOptions {
+            retain_annotation_records: false,
+            ..CountOptions::default()
+        },
     )?;
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let feature_ids = &run.feature_ids;

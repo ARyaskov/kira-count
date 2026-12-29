@@ -51,3 +51,10 @@ contig is absent from the alignment dictionary, the per-input summary
 records incomplete coverage and lists the missing contigs even when
 the shared identities match. `coverage_status` describes selected contig
 coverage. `identity_status` describes evidence on the shared dictionary.
+
+Rust callers can select the same policies through
+`pipeline::run_count_with_options`. Set verification, coverage and strictness
+in `ReferenceCheckOptions`. `CountRun::reference_report` returns typed
+evidence for each evaluated alignment. The existing `run_count` and
+`run_count_strict_reference` wrappers preserve their dictionary defaults and
+retain the parsed annotation records.

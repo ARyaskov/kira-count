@@ -9,7 +9,7 @@ use crate::aggregate::Counter;
 use crate::alignment::{Header, LibraryCheck, Reader};
 use crate::annotation::{
     self, AliasMap, AnnotationFormat, AnnotationLoadOptions, FeatureRecord, GroupValuePolicy,
-    ReferenceDictionary, ReferenceVerification, valid_m5,
+    ReferenceDictionary, valid_m5,
 };
 use crate::counting::{
     AssignmentScratch, CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats,
@@ -20,6 +20,8 @@ use crate::index::FeatureIndex;
 use crate::interval::OverlapMode;
 use crate::kci;
 use crate::pairing::{self, InputOrder};
+
+pub use crate::annotation::ReferenceVerification;
 
 /// One alignment input for [`run_count`].
 #[derive(Debug, Clone)]
@@ -136,13 +138,131 @@ pub enum ReferenceCoverage {
 }
 
 impl ReferenceCoverage {
-    fn name(self) -> &'static str {
+    /// CLI and report name for the coverage policy.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Shared => "shared",
             Self::Selected => "selected",
             Self::Complete => "complete",
             Self::Ordered => "ordered",
         }
+    }
+}
+
+/// Independent policies for comparing alignment and annotation references.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReferenceCheckOptions {
+    /// Extent of checking the KREF payload.
+    pub verification: ReferenceVerification,
+    /// Required coverage when comparing dictionaries.
+    pub coverage: ReferenceCoverage,
+    /// Require lengths and M5 values for the shared dictionary.
+    pub strict: bool,
+}
+
+/// Optional counting behavior shared by the library and native CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CountOptions {
+    /// Selection of reference verification and coverage.
+    pub reference: ReferenceCheckOptions,
+    /// Policy for repeated annotation grouping attributes.
+    pub group_values: GroupValuePolicy,
+    /// Keep the parsed records alongside the query index.
+    pub retain_annotation_records: bool,
+}
+
+impl Default for CountOptions {
+    fn default() -> Self {
+        Self {
+            reference: ReferenceCheckOptions::default(),
+            group_values: GroupValuePolicy::Strict,
+            retain_annotation_records: true,
+        }
+    }
+}
+
+/// The input that supplied the annotation dictionary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceSource {
+    /// Original annotation file.
+    Annotation,
+    /// Precompiled KCI index.
+    Index,
+}
+
+/// Per-input evidence for the reference checks in a counting run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AlignmentReferenceReport {
+    /// Alignment input path (or `-` for stdin).
+    pub alignment: String,
+    /// Shared contigs with matching lengths and M5 values.
+    pub matched: Vec<String>,
+    /// Shared contigs without a comparable length or M5 value.
+    pub missing_evidence: Vec<String>,
+    /// Contigs only present in the alignment dictionary.
+    pub absent_from_annotation: Vec<String>,
+    /// Contigs only present in the annotation dictionary.
+    pub absent_from_alignment: Vec<String>,
+    /// Selected annotation contigs absent from the alignment dictionary.
+    pub missing_selected_contigs: Vec<String>,
+    /// Counted units that refer to an unknown contig.
+    pub unknown_reference_units: u64,
+    /// Each shared contig was verified and at least one has selected features.
+    pub identity_confirmed: bool,
+}
+
+impl AlignmentReferenceReport {
+    /// Whether the alignment dictionary lists all contigs with selected features.
+    pub fn selected_coverage_complete(&self) -> bool {
+        self.missing_selected_contigs.is_empty()
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let covered = self.selected_coverage_complete();
+        serde_json::json!({
+            "alignment": self.alignment,
+            "matched": self.matched,
+            "missing_evidence": self.missing_evidence,
+            "absent_from_annotation": self.absent_from_annotation,
+            "absent_from_alignment": self.absent_from_alignment,
+            "missing_selected_contigs": self.missing_selected_contigs,
+            "unknown_reference_units": self.unknown_reference_units,
+            "identity_status": if self.identity_confirmed { "matched" } else { "incomplete" },
+            "coverage_status": if covered { "complete" } else { "incomplete" },
+            "status": if self.identity_confirmed && covered { "matched" } else { "incomplete" },
+        })
+    }
+}
+
+/// Evidence from dictionary and payload verification when counting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ReferenceCheckReport {
+    /// Effective verification level, absent when no reference dictionary was supplied.
+    pub verification: Option<ReferenceVerification>,
+    /// Original annotation or a compiled index.
+    pub source: ReferenceSource,
+    /// Coverage required by the caller.
+    pub coverage: ReferenceCoverage,
+    /// Whether the caller required matching length and M5 for the shared dictionary.
+    pub strict_dictionary: bool,
+    /// Evidence per alignment input, in input order, when a dictionary was supplied.
+    pub alignments: Vec<AlignmentReferenceReport>,
+}
+
+impl ReferenceCheckReport {
+    pub(crate) fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "level": self.verification.map_or("none", ReferenceVerification::name),
+            "source": match self.source {
+                ReferenceSource::Annotation => "annotation",
+                ReferenceSource::Index => "index",
+            },
+            "strict_dictionary": self.strict_dictionary,
+            "coverage": self.coverage.name(),
+            "alignments": self.alignments.iter().map(AlignmentReferenceReport::json).collect::<Vec<_>>(),
+        })
     }
 }
 
@@ -159,7 +279,14 @@ pub struct CountRun {
     /// Content fingerprint of the annotation source.
     pub fingerprint: String,
     pub(crate) annotation_provenance: Option<kci::BuildProvenance>,
-    pub(crate) reference_report: serde_json::Value,
+    reference_report: ReferenceCheckReport,
+}
+
+impl CountRun {
+    /// Reference checks performed during this run and the associated evidence.
+    pub fn reference_report(&self) -> &ReferenceCheckReport {
+        &self.reference_report
+    }
 }
 
 /// Runs the counting pipeline: loads features, then counts every input
@@ -173,55 +300,36 @@ pub struct CountRun {
 /// worker-index order; weights are exact fixed-point integers, so results
 /// are identical across thread counts.
 pub fn run_count(params: &CountParams) -> Result<CountRun> {
-    run_with_records(
-        params,
-        true,
-        false,
-        GroupValuePolicy::Strict,
-        ReferenceVerification::Dictionary,
-        ReferenceCoverage::Shared,
-    )
+    run_count_with_options(params, &CountOptions::default())
 }
 
 /// Count against a KREF annotation or KREF-derived KCI and require length and
 /// M5 agreement for the shared dictionary. At least one counted reference must match.
 pub fn run_count_strict_reference(params: &CountParams) -> Result<CountRun> {
-    run_with_records(
+    run_count_with_options(
         params,
-        true,
-        true,
-        GroupValuePolicy::Strict,
-        ReferenceVerification::Dictionary,
-        ReferenceCoverage::Shared,
+        &CountOptions {
+            reference: ReferenceCheckOptions {
+                strict: true,
+                ..ReferenceCheckOptions::default()
+            },
+            ..CountOptions::default()
+        },
     )
 }
 
-/// Native and HTSeq tables need only the normalized annotation index.
-pub(crate) fn run_compact(
-    params: &CountParams,
-    strict_reference: bool,
-    group_values: GroupValuePolicy,
-    verify: ReferenceVerification,
-    coverage: ReferenceCoverage,
-) -> Result<CountRun> {
-    run_with_records(
-        params,
-        false,
-        strict_reference,
+/// Count with the same policy controls as the native CLI.
+pub fn run_count_with_options(params: &CountParams, options: &CountOptions) -> Result<CountRun> {
+    let CountOptions {
+        reference:
+            ReferenceCheckOptions {
+                verification: verify,
+                coverage,
+                strict: strict_reference,
+            },
         group_values,
-        verify,
-        coverage,
-    )
-}
-
-fn run_with_records(
-    params: &CountParams,
-    retain_records: bool,
-    strict_reference: bool,
-    group_values: GroupValuePolicy,
-    verify: ReferenceVerification,
-    coverage: ReferenceCoverage,
-) -> Result<CountRun> {
+        retain_annotation_records,
+    } = *options;
     let config = params.resolve_counting_config()?;
     let LoadedFeatures {
         records,
@@ -247,7 +355,11 @@ fn run_with_records(
             "ordered reference coverage requires an original KREF with complete FASTA order".into(),
         ));
     }
-    let records = if retain_records { records } else { Vec::new() };
+    let records = if retain_annotation_records {
+        records
+    } else {
+        Vec::new()
+    };
     let index = Arc::new(index);
     if params.verbose {
         progress(params, format!("resolved counting config: {config:?}"));
@@ -333,18 +445,16 @@ fn run_with_records(
             );
         }
         if let Some(check) = check {
-            reference_inputs.push(serde_json::json!({
-                "alignment": input.path,
-                "matched": check.matched,
-                "missing_evidence": check.missing_evidence,
-                "absent_from_annotation": check.absent_from_annotation,
-                "absent_from_alignment": check.absent_from_alignment,
-                "missing_selected_contigs": check.missing_selected_contigs,
-                "unknown_reference_units": counter.stats.unknown_chromosome,
-                "identity_status": if check.warning.is_some() { "incomplete" } else { "matched" },
-                "coverage_status": if check.missing_selected_contigs.is_empty() { "complete" } else { "incomplete" },
-                "status": if check.warning.is_some() || !check.missing_selected_contigs.is_empty() { "incomplete" } else { "matched" },
-            }));
+            reference_inputs.push(AlignmentReferenceReport {
+                alignment: input.path.clone(),
+                matched: check.matched,
+                missing_evidence: check.missing_evidence,
+                absent_from_annotation: check.absent_from_annotation,
+                absent_from_alignment: check.absent_from_alignment,
+                missing_selected_contigs: check.missing_selected_contigs,
+                unknown_reference_units: counter.stats.unknown_chromosome,
+                identity_confirmed: check.warning.is_none(),
+            });
             if let Some(reason) = check.warning {
                 counter.stats.warnings.push(reason);
             }
@@ -358,13 +468,17 @@ fn run_with_records(
         counters,
         fingerprint,
         annotation_provenance: provenance,
-        reference_report: serde_json::json!({
-            "level": if dictionary.is_some() { verify.name() } else { "none" },
-            "source": if params.index.is_some() { "index" } else { "annotation" },
-            "strict_dictionary": strict_reference,
-            "coverage": coverage.name(),
-            "alignments": reference_inputs,
-        }),
+        reference_report: ReferenceCheckReport {
+            verification: dictionary.is_some().then_some(verify),
+            source: if params.index.is_some() {
+                ReferenceSource::Index
+            } else {
+                ReferenceSource::Annotation
+            },
+            strict_dictionary: strict_reference,
+            coverage,
+            alignments: reference_inputs,
+        },
     })
 }
 

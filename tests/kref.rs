@@ -518,3 +518,112 @@ fn reference_coverage_distinguishes_identity_from_missing_and_reordered_contigs(
     assert_eq!(ordered.stdout, b"A\t1\nB\t0\n");
     check_failure(count("ordered", true), "requires an original KREF");
 }
+
+#[test]
+fn library_count_exposes_verification_options_and_typed_evidence() {
+    use kira_count::{
+        alignment::LibraryCheck,
+        annotation::GroupValuePolicy,
+        counting::{CountingUnit, Filters, NonUnique, Strandedness},
+        interval::OverlapMode,
+        pairing::InputOrder,
+        pipeline::{
+            CountInput, CountOptions, CountParams, ReferenceCheckOptions, ReferenceCoverage,
+            ReferenceSource, ReferenceVerification, run_count, run_count_strict_reference,
+            run_count_with_options,
+        },
+    };
+    let root = TestDirectory::new("kref-library");
+    let kref = root.0.join("genes.kref");
+    let reads = root.0.join("reads.sam");
+    let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+    builder
+        .add_annotation(
+            &b"chr1\ttest\texon\t1\t3\t.\t+\t.\tgene_id \"A\";\n"[..],
+            Format::Gtf,
+        )
+        .unwrap();
+    let source = format!(">unused\n{}\n>chr1\nAAAAAAAAAAAA\n", "C".repeat(65536));
+    builder.add_fasta(source.as_bytes()).unwrap();
+    builder.finish(&kref).unwrap();
+    fs::write(
+        &reads,
+        concat!(
+            "@SQ\tSN:chr1\tLN:12\tM5:02737e4e8c87d7466b623c1f844fdd71\n",
+            "r\t0\tchr1\t1\t60\t3M\t*\t0\t0\tAAA\tIII\n",
+        ),
+    )
+    .unwrap();
+    let params = CountParams {
+        inputs: vec![CountInput {
+            path: reads.to_string_lossy().into_owned(),
+            name: "test".into(),
+        }],
+        annotation: Some(kref.clone()),
+        index: None,
+        alias_map: None,
+        annotation_format: None,
+        feature_type: "exon".into(),
+        group_by: "gene_id".into(),
+        feature_type_explicit: false,
+        group_by_explicit: false,
+        alignment_format: None,
+        library_check: LibraryCheck::Any,
+        reference: None,
+        region: None,
+        unit: CountingUnit::Alignment,
+        mode: OverlapMode::Union,
+        strandedness: Strandedness::Unstranded,
+        nonunique: NonUnique::None,
+        order: InputOrder::Unsorted,
+        filters: Filters::default(),
+        htseq_accounting: false,
+        seed: 0,
+        threads: 1,
+        memory_limit: 1 << 20,
+        tmp_dir: None,
+        quiet: true,
+        verbose: false,
+    };
+    let mut options = CountOptions {
+        reference: ReferenceCheckOptions {
+            verification: ReferenceVerification::Sequences,
+            coverage: ReferenceCoverage::Selected,
+            strict: true,
+        },
+        group_values: GroupValuePolicy::Strict,
+        retain_annotation_records: false,
+    };
+    let run = run_count_with_options(&params, &options).unwrap();
+    assert!(run.records.is_empty());
+    assert_eq!(run.feature_ids, ["A"]);
+    assert_eq!(run.counters[0].stats.assigned, 1);
+    let report = run.reference_report();
+    assert_eq!(report.source, ReferenceSource::Annotation);
+    assert_eq!(report.verification, Some(ReferenceVerification::Sequences));
+    assert_eq!(report.coverage, ReferenceCoverage::Selected);
+    assert!(report.strict_dictionary);
+    assert!(report.alignments[0].identity_confirmed);
+    assert!(report.alignments[0].selected_coverage_complete());
+    assert_eq!(report.alignments[0].matched, ["chr1"]);
+    assert_eq!(report.alignments[0].absent_from_alignment, ["unused"]);
+
+    let mut bytes = fs::read(&kref).unwrap();
+    let offset = bytes
+        .windows(512)
+        .position(|part| part.iter().all(|&byte| byte == b'C'))
+        .unwrap();
+    bytes[offset] = b'T';
+    fs::write(&kref, bytes).unwrap();
+
+    assert!(run_count_with_options(&params, &options).is_ok());
+    options.reference.verification = ReferenceVerification::Semantic;
+    assert!(run_count_with_options(&params, &options).is_err());
+    assert_eq!(run_count(&params).unwrap().records.len(), 1);
+    let strict = run_count_strict_reference(&params).unwrap();
+    assert_eq!(
+        strict.reference_report().verification,
+        Some(ReferenceVerification::Dictionary)
+    );
+    assert!(strict.reference_report().strict_dictionary);
+}

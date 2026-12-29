@@ -289,7 +289,7 @@ pub(crate) type ReferenceDictionary = BTreeMap<String, SequenceIdentity>;
 
 /// Extent of verification performed on the KREF annotation payload.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
-pub(crate) enum ReferenceVerification {
+pub enum ReferenceVerification {
     /// Match the stored reference dictionary against the alignment header.
     #[default]
     Dictionary,
@@ -297,18 +297,15 @@ pub(crate) enum ReferenceVerification {
     Sequences,
     /// Also run complete semantic verification of the KREF.
     Semantic,
-    /// Validate available sequence identities before caching them in an index.
-    #[value(skip)]
-    IndexBuild,
 }
 
 impl ReferenceVerification {
-    pub(crate) fn name(self) -> &'static str {
+    /// CLI and report name for the verification level.
+    pub fn name(self) -> &'static str {
         match self {
             Self::Dictionary => "dictionary",
             Self::Sequences => "sequences",
             Self::Semantic => "semantic",
-            Self::IndexBuild => "index-build",
         }
     }
 }
@@ -321,6 +318,8 @@ pub(crate) struct AnnotationLoadOptions {
     tmp_dir: Option<std::path::PathBuf>,
     #[cfg(feature = "kref")]
     capture_order: bool,
+    #[cfg(feature = "kref")]
+    for_index: bool,
 }
 
 impl AnnotationLoadOptions {
@@ -337,6 +336,8 @@ impl AnnotationLoadOptions {
             tmp_dir: _tmp_dir.map(Path::to_path_buf),
             #[cfg(feature = "kref")]
             capture_order: false,
+            #[cfg(feature = "kref")]
+            for_index: false,
         }
     }
 
@@ -386,9 +387,13 @@ pub(crate) fn parse_for_index(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
-    mut options: AnnotationLoadOptions,
+    options: AnnotationLoadOptions,
 ) -> Result<ParsedAnnotation> {
-    options.verify = ReferenceVerification::IndexBuild;
+    #[cfg(feature = "kref")]
+    let options = AnnotationLoadOptions {
+        for_index: true,
+        ..options
+    };
     parse_annotation(path, format, feature_type, group_by, alias, policy, options)
 }
 
@@ -1134,8 +1139,7 @@ fn parse_kref(
     .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
     let (dictionary, reference_order) = kref_dictionary(&db, alias, options.capture_order)?;
     if verify == ReferenceVerification::Semantic
-        || (verify == ReferenceVerification::IndexBuild
-            && dictionary.values().any(|entry| entry.md5.is_some()))
+        || (options.for_index && dictionary.values().any(|entry| entry.md5.is_some()))
     {
         db.verify_with_budget(
             kira_reference::VerificationLevel::Semantic,
