@@ -428,6 +428,7 @@ pub(crate) fn parse_for_index(
 ) -> Result<ParsedAnnotation> {
     #[cfg(feature = "kref")]
     let options = AnnotationLoadOptions {
+        capture_order: true,
         for_index: true,
         ..options
     };

@@ -1,4 +1,4 @@
-# KCI format specification (version 1)
+# KCI format specification
 
 This document describes the **actual** on-disk layout produced by
 `src/kci.rs` (`build`) and consumed by `load`/`validate`, precisely enough
@@ -43,7 +43,7 @@ annotation. Files carry the extension `.kci`.
 | Offset | Size | Field | Value / meaning |
 |---|---|---|---|
 | 0 | 4 | magic | `4B "KCI\0"` (`KCI\0` = 0x4B 0x43 0x49 0x00) |
-| 4 | 4 | version | u32, `1` (`FORMAT_VERSION`) |
+| 4 | 4 | version | u32, 1 through 4 |
 | 8 | 4 | endian_mark | u32, `0x01020304` |
 | 12 | 8 | flags | u64, reserved, **must be 0** in v1 |
 | 20 | 8 | content_fingerprint | u64, FNV-1a 64 (see below) |
@@ -142,6 +142,21 @@ are NOT consumed by `to_feature_index` or `FeatureIndex::query` today —
 queries scan the tag-6 prefix max-end ranges instead. No correctness
 impact either way.
 
+## Dictionary extensions
+
+The original seven sections are present in every version. KCI v2 adds the
+reference dictionary (tag 8), sorted by name, with a sequence length and
+M5 value for each entry. KCI v3 adds build provenance (tag 9), including
+the grouping rule, source annotation fingerprint and alias pairs.
+
+KCI v4 requires both of those sections and stores the original FASTA order
+in tag 10. It contains a `u32` contig count and one length-prefixed UTF-8
+name per contig in source FASTA order. Names are the alias-resolved names
+in tag 8. Each name must appear exactly once and have a length and M5
+value in the dictionary. Tag 10 contributes to the content fingerprint,
+while tag 9 also contributes to the parameters fingerprint. Older files
+do not contain FASTA order evidence.
+
 ## Fingerprints
 
 Both are FNV-1a 64: `hash = 0xcbf29ce484222325`, per byte
@@ -215,6 +230,9 @@ unreadable header is a hard error there.
 
 ## mmap
 
-With the optional `mmap` feature (off by default), `load_mmap` maps the
-file read-only and feeds the mapped bytes through the same `load`
-function — lazy paging, no preload, no borrowed casts.
+With the optional `mmap` feature, `load_mmap` uses a read-only mapping when
+the operating system can prove the file immutable. Otherwise it uses the
+buffered decoder. Both branches return an owned index.
+`load_mmap_with_budget`, `load_file_with_budget` and `load_with_budget`
+apply an explicit decoded table budget for mapped, buffered and in-memory
+bytes respectively.

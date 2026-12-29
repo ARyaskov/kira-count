@@ -511,12 +511,27 @@ fn reference_coverage_distinguishes_identity_from_missing_and_reordered_contigs(
     check_failure(count("complete", false), "alignment_only");
     input(&format!("{a}{b}{extra}"));
     assert_eq!(count("complete", true).stdout, b"A\t1\nB\t0\n");
-    check_failure(count("ordered", false), "dictionary order disagrees");
+    for use_index in [false, true] {
+        check_failure(count("ordered", use_index), "dictionary order disagrees");
+    }
     input(&format!("{b}{a}{extra}"));
-    let ordered = count("ordered", false);
-    assert!(ordered.status.success(), "{ordered:?}");
-    assert_eq!(ordered.stdout, b"A\t1\nB\t0\n");
-    check_failure(count("ordered", true), "requires an original KREF");
+    for use_index in [false, true] {
+        let ordered = count("ordered", use_index);
+        assert!(ordered.status.success(), "{ordered:?}");
+        assert_eq!(ordered.stdout, b"A\t1\nB\t0\n");
+    }
+    let inspected = Command::new(bin)
+        .args(["inspect", "--index"])
+        .arg(&index)
+        .output()
+        .unwrap();
+    assert!(inspected.status.success(), "{inspected:?}");
+    let summary = String::from_utf8(inspected.stdout).unwrap();
+    assert!(summary.contains("KCI index: version 4"), "{summary}");
+    assert!(
+        summary.contains("source FASTA order available"),
+        "{summary}"
+    );
 }
 
 #[test]

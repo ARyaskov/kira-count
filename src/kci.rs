@@ -17,7 +17,7 @@
 //! ```text
 //! header (40 bytes):
 //!   offset  0  magic "KCI\0"                ([MAGIC])
-//!   offset  4  version u32                  (1, 2 or 3)
+//!   offset  4  version u32                  (1, 2, 3 or 4)
 //!   offset  8  endian_mark u32              ([ENDIAN_MARK])
 //!   offset 12  flags u64                    (reserved, must be 0)
 //!   offset 20  content_fingerprint u64      (FNV-1a 64, see below)
@@ -56,14 +56,18 @@
 //!   indices (the index, within the chromosome's entry range, of the first
 //!   entry whose start lies in or after the bin). At most one bin per entry
 //!   is stored; readers clamp positions beyond the last stored bin.
-//! * `reference_dictionary` (tag 8, versions 2 and 3): a `u32` entry count,
+//! * `reference_dictionary` (tag 8, versions 2 through 4): a `u32` entry count,
 //!   then the contig name, a `u64` length (0 for unknown), and the M5
 //!   checksum (empty for unknown), in sorted contig name order. Names and
 //!   checksums are length-prefixed UTF-8. Names include any aliases resolved
 //!   at build time. The dictionary may contain additional uncounted contigs.
-//! * `build_provenance` (tag 9, version 3): length-prefixed grouping policy
+//! * `build_provenance` (tag 9, versions 3 and 4): length-prefixed grouping policy
 //!   and source annotation fingerprint, followed by a u32 pair count and
 //!   sorted length-prefixed source and destination names for applied aliases.
+//! * `reference_order` (tag 10, version 4): `u32` contig count, then
+//!   length-prefixed alias-resolved sequence names in source FASTA order.
+//!   A complete dictionary with sequence identities is required.
+//!   Each source dictionary name occurs exactly once.
 //!
 //! # Fingerprints
 //!
@@ -98,6 +102,8 @@ pub const FORMAT_VERSION: u32 = 1;
 pub const IDENTITY_FORMAT_VERSION: u32 = 2;
 /// Format version for indexes that record annotation provenance.
 pub const PROVENANCE_FORMAT_VERSION: u32 = 3;
+/// Format version for indexes that preserve the source FASTA order.
+pub const ORDERED_FORMAT_VERSION: u32 = 4;
 /// Little-endianness mark; a byte-swapped file shows the reversed value and
 /// is rejected with a clear error instead of being misparsed.
 pub const ENDIAN_MARK: u32 = 0x0102_0304;
@@ -120,6 +126,8 @@ pub const SEC_BINS: u32 = 7;
 pub const SEC_REFERENCE_DICTIONARY: u32 = 8;
 /// Section tag: grouping policy, source fingerprint and alias map.
 pub const SEC_BUILD_PROVENANCE: u32 = 9;
+/// Section tag: sequence names in source FASTA order.
+pub const SEC_REFERENCE_ORDER: u32 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BuildProvenance {
@@ -327,6 +335,20 @@ impl DecodeBudget {
         }
     }
 
+    fn memory_error(&self) -> Option<Error> {
+        self.exceeded.map(|required_bytes| Error::KciMemoryLimit {
+            required_bytes,
+            limit_bytes: self.limit,
+        })
+    }
+
+    fn report(&self) -> KciLoadMemory {
+        KciLoadMemory {
+            decoded_bytes: self.used,
+            limit_bytes: self.limit,
+        }
+    }
+
     fn reserve(&mut self, bytes: u64) -> bool {
         let required = self.used.saturating_add(bytes);
         if required > self.limit {
@@ -484,6 +506,7 @@ struct Content {
     bins: Vec<Vec<u64>>,
     dictionary: Option<ReferenceDictionary>,
     provenance: Option<BuildProvenance>,
+    reference_order: Option<Vec<String>>,
 }
 
 /// Human-readable name of a section tag.
@@ -498,6 +521,7 @@ fn section_name(tag: u32) -> &'static str {
         SEC_BINS => "bins",
         SEC_REFERENCE_DICTIONARY => "reference_dictionary",
         SEC_BUILD_PROVENANCE => "build_provenance",
+        SEC_REFERENCE_ORDER => "reference_order",
         _ => "unknown",
     }
 }
@@ -578,6 +602,15 @@ fn encode_payload(tag: u32, content: &Content, out: &mut impl Write) -> Result<(
                 push_string(out, name)?;
                 push_u64(out, identity.length.unwrap_or(0))?;
                 push_string(out, identity.md5.as_deref().unwrap_or_default())?;
+            }
+        }
+        SEC_REFERENCE_ORDER => {
+            let order = content.reference_order.as_deref().unwrap_or_default();
+            let count = u32::try_from(order.len())
+                .map_err(|_| Error::Unsupported("too many KCI reference sequences".into()))?;
+            push_u32(out, count)?;
+            for name in order {
+                push_string(out, name)?;
             }
         }
         SEC_BUILD_PROVENANCE => {
@@ -762,6 +795,22 @@ fn decode_into(
             }
             content.dictionary = Some(dictionary);
         }
+        SEC_REFERENCE_ORDER => {
+            let count = reader.bounded_count(5)?;
+            let mut order = reader.vector(count as u64)?;
+            for _ in 0..count {
+                order.push(reader.string()?);
+            }
+            let mut sorted_names = reader.vector::<&str>(count as u64)?;
+            sorted_names.extend(order.iter().map(String::as_str));
+            sorted_names.sort_unstable();
+            if sorted_names.windows(2).any(|names| names[0] == names[1]) {
+                return Err("duplicate reference order sequence name".into());
+            }
+            drop(sorted_names);
+            reader.release(count * size_of::<&str>());
+            content.reference_order = Some(order);
+        }
         SEC_BUILD_PROVENANCE => {
             content.provenance = Some(BuildProvenance::decode(&mut reader)?);
         }
@@ -815,6 +864,20 @@ fn validate_metadata(content: &Content) -> std::result::Result<(), String> {
             {
                 return Err(format!("invalid reference dictionary identity for {name}"));
             }
+        }
+    }
+    if let Some(order) = &content.reference_order {
+        let Some(dictionary) = &content.dictionary else {
+            return Err("reference order requires a sequence dictionary".into());
+        };
+        if order.len() != dictionary.len()
+            || order.iter().any(|name| {
+                !dictionary
+                    .get(name)
+                    .is_some_and(|identity| identity.length.is_some() && identity.md5.is_some())
+            })
+        {
+            return Err("reference order must cover the complete sequence dictionary".into());
         }
     }
     Ok(())
@@ -1081,7 +1144,10 @@ fn read_header(bytes: &[u8]) -> std::result::Result<Header, String> {
     let version = read_u32_at(bytes, 4);
     if !matches!(
         version,
-        FORMAT_VERSION | IDENTITY_FORMAT_VERSION | PROVENANCE_FORMAT_VERSION
+        FORMAT_VERSION
+            | IDENTITY_FORMAT_VERSION
+            | PROVENANCE_FORMAT_VERSION
+            | ORDERED_FORMAT_VERSION
     ) {
         return Err(format!("unsupported KCI version {version}"));
     }
@@ -1140,8 +1206,9 @@ fn read_directory_for(
         let identity_section =
             header.version >= IDENTITY_FORMAT_VERSION && tag == SEC_REFERENCE_DICTIONARY;
         let provenance_section =
-            header.version == PROVENANCE_FORMAT_VERSION && tag == SEC_BUILD_PROVENANCE;
-        if !BASE_TAGS.contains(&tag) && !identity_section && !provenance_section {
+            header.version >= PROVENANCE_FORMAT_VERSION && tag == SEC_BUILD_PROVENANCE;
+        let order_section = header.version == ORDERED_FORMAT_VERSION && tag == SEC_REFERENCE_ORDER;
+        if !BASE_TAGS.contains(&tag) && !identity_section && !provenance_section && !order_section {
             return Err(format!("unknown section tag {tag}"));
         }
         if map.contains_key(&tag) {
@@ -1179,8 +1246,16 @@ fn read_directory_for(
     if header.version == IDENTITY_FORMAT_VERSION && !map.contains_key(&SEC_REFERENCE_DICTIONARY) {
         return Err("KCI v2 requires a reference dictionary section".into());
     }
-    if header.version == PROVENANCE_FORMAT_VERSION && !map.contains_key(&SEC_BUILD_PROVENANCE) {
-        return Err("KCI v3 requires a build provenance section".into());
+    if header.version >= PROVENANCE_FORMAT_VERSION && !map.contains_key(&SEC_BUILD_PROVENANCE) {
+        return Err(format!(
+            "KCI v{} requires a build provenance section",
+            header.version
+        ));
+    }
+    if header.version == ORDERED_FORMAT_VERSION
+        && (!map.contains_key(&SEC_REFERENCE_ORDER) || !map.contains_key(&SEC_REFERENCE_DICTIONARY))
+    {
+        return Err("KCI v4 requires a reference dictionary and source FASTA order".into());
     }
     let mut ranges: Vec<_> = map
         .values()
@@ -1221,12 +1296,17 @@ fn fingerprint_section_header(hash: &mut u64, tag: u32, length: u64) {
 fn decode_content(
     bytes: &[u8],
     sections: &BTreeMap<u32, RawSection>,
+    budget: &mut DecodeBudget,
 ) -> std::result::Result<Content, String> {
     let mut content = Content::default();
     for tag in BASE_TAGS.into_iter().chain(
-        [SEC_REFERENCE_DICTIONARY, SEC_BUILD_PROVENANCE]
-            .into_iter()
-            .filter(|tag| sections.contains_key(tag)),
+        [
+            SEC_REFERENCE_DICTIONARY,
+            SEC_BUILD_PROVENANCE,
+            SEC_REFERENCE_ORDER,
+        ]
+        .into_iter()
+        .filter(|tag| sections.contains_key(tag)),
     ) {
         let section = sections
             .get(&tag)
@@ -1235,7 +1315,7 @@ fn decode_content(
             .ok_or_else(|| format!("section {} is out of bounds", section_name(tag)))?;
         decode_into(
             tag,
-            Reader::new(payload, section.length),
+            Reader::new(payload, section.length).with_budget(budget),
             &mut content,
             DecodeFor::Count,
         )
@@ -1266,7 +1346,7 @@ fn build_with_provenance(
     provenance: Option<BuildProvenance>,
 ) -> Result<Vec<u8>> {
     let mut bytes = Cursor::new(Vec::new());
-    write_index_to(&mut bytes, records, params, dictionary, provenance)?;
+    write_index_to(&mut bytes, records, params, dictionary, provenance, None)?;
     Ok(bytes.into_inner())
 }
 
@@ -1395,6 +1475,7 @@ fn write_index_to(
     params: &BuildParams,
     dictionary: Option<ReferenceDictionary>,
     provenance: Option<BuildProvenance>,
+    reference_order: Option<Vec<String>>,
 ) -> Result<()> {
     if params.bin_size == 0 {
         return Err(Error::Config("KCI bin_size must be positive".to_string()));
@@ -1402,6 +1483,7 @@ fn write_index_to(
     let mut content = derive_content(records, params)?;
     content.provenance = provenance;
     content.dictionary = dictionary;
+    content.reference_order = reference_order;
     let mut tags = BASE_TAGS.to_vec();
     let mut version = FORMAT_VERSION;
     if content.dictionary.is_some() {
@@ -1412,6 +1494,15 @@ fn write_index_to(
     if content.provenance.is_some() {
         tags.push(SEC_BUILD_PROVENANCE);
         version = PROVENANCE_FORMAT_VERSION;
+    }
+    if content.reference_order.is_some() {
+        if content.provenance.is_none() || content.dictionary.is_none() {
+            return Err(Error::Config(
+                "KCI reference order requires provenance and a sequence dictionary".into(),
+            ));
+        }
+        tags.push(SEC_REFERENCE_ORDER);
+        version = ORDERED_FORMAT_VERSION;
     }
 
     let mut fingerprint = FNV_OFFSET;
@@ -1471,7 +1562,7 @@ fn write_index_to(
 /// [`crate::output::atomic_write`]: a failed run leaves no complete-looking
 /// output behind.
 pub fn write_index(path: &Path, records: &[FeatureRecord], params: &BuildParams) -> Result<()> {
-    write_index_with_provenance(path, records, params, None, None)
+    write_index_with_provenance(path, records, params, None, None, None)
 }
 
 pub(crate) fn write_index_with_provenance(
@@ -1480,9 +1571,17 @@ pub(crate) fn write_index_with_provenance(
     params: &BuildParams,
     dictionary: Option<ReferenceDictionary>,
     provenance: Option<BuildProvenance>,
+    reference_order: Option<Vec<String>>,
 ) -> Result<()> {
     crate::output::atomic_write_file(path, |buffer| {
-        write_index_to(buffer, records, params, dictionary, provenance)
+        write_index_to(
+            buffer,
+            records,
+            params,
+            dictionary,
+            provenance,
+            reference_order,
+        )
     })
 }
 
@@ -1511,6 +1610,15 @@ pub(crate) struct KciLoadPhases {
 /// any mismatch is [`Error::Corrupt`]. The parser never panics and never
 /// uses `unsafe` or borrowed casts on untrusted bytes.
 pub fn load(bytes: &[u8]) -> Result<KciIndex> {
+    load_with_budget(bytes, u64::MAX).map(|(index, _)| index)
+}
+
+/// Parses a KCI byte stream with a decoded table budget.
+pub fn load_with_budget(
+    bytes: &[u8],
+    decoded_limit_bytes: u64,
+) -> Result<(KciIndex, KciLoadMemory)> {
+    let mut budget = DecodeBudget::new(decoded_limit_bytes);
     let checked = (|| -> std::result::Result<KciIndex, String> {
         let header = read_header(bytes)?;
         let sections = read_directory(bytes, &header)?;
@@ -1521,10 +1629,13 @@ pub fn load(bytes: &[u8]) -> Result<KciIndex> {
                 return Err(format!("section {}: CRC mismatch", section_name(*tag)));
             }
         }
-        let content = decode_content(bytes, &sections)?;
+        let content = decode_content(bytes, &sections, &mut budget)?;
         checked_index(header, content, content_fingerprint_from(bytes, &sections))
     })();
-    checked.map_err(Error::Corrupt)
+    if let Some(error) = budget.memory_error() {
+        return Err(error);
+    }
+    Ok((checked.map_err(Error::Corrupt)?, budget.report()))
 }
 
 fn checked_index(
@@ -1640,13 +1751,7 @@ pub fn load_file_with_budget(
     let (file, size) = open_index(path)?;
     let mut budget = DecodeBudget::new(decoded_limit_bytes);
     let index = load_buffered(file, size, buffer_bytes, &mut budget)?;
-    Ok((
-        index,
-        KciLoadMemory {
-            decoded_bytes: budget.used,
-            limit_bytes: budget.limit,
-        },
-    ))
+    Ok((index, budget.report()))
 }
 
 fn load_buffered(
@@ -1688,11 +1793,8 @@ fn load_buffered(
             &mut content,
             DecodeFor::Count,
         );
-        if let Some(required_bytes) = budget.exceeded {
-            return Err(Error::KciMemoryLimit {
-                required_bytes,
-                limit_bytes: budget.limit,
-            });
+        if let Some(error) = budget.memory_error() {
+            return Err(error);
         }
         decoded
             .map_err(|error| Error::Corrupt(format!("section {}: {error}", section_name(tag))))?;
@@ -1719,11 +1821,22 @@ fn load_buffered(
 /// use the bounded buffered parser. Both routes return an owned index.
 #[cfg(feature = "mmap")]
 pub fn load_mmap(path: &Path) -> Result<KciIndex> {
+    load_mmap_with_budget(path, u64::MAX).map(|(index, _)| index)
+}
+
+/// Applies the same decoded table budget to mapping and buffered fallback.
+#[cfg(feature = "mmap")]
+pub fn load_mmap_with_budget(
+    path: &Path,
+    decoded_limit_bytes: u64,
+) -> Result<(KciIndex, KciLoadMemory)> {
     let (file, size) = open_index(path)?;
     match memmap2::Mmap::map_if_safe(&file) {
-        Ok(mapping) => load(&mapping),
+        Ok(mapping) => load_with_budget(&mapping, decoded_limit_bytes),
         Err(error) if error.not_supported() || error.not_safe() => {
-            load_buffered(file, size, 64 * 1024, &mut DecodeBudget::new(u64::MAX))
+            let mut budget = DecodeBudget::new(decoded_limit_bytes);
+            let index = load_buffered(file, size, 64 * 1024, &mut budget)?;
+            Ok((index, budget.report()))
         }
         Err(error) => Err(io::Error::from(error).into()),
     }
@@ -1753,6 +1866,7 @@ pub struct KciValidationReport {
 struct ValidationScan {
     report: KciValidationReport,
     crc_status: BTreeMap<u32, bool>,
+    ordered_dictionary: bool,
     provenance: Option<BuildProvenance>,
 }
 
@@ -1769,6 +1883,7 @@ impl ValidationScan {
                 issues: Vec::new(),
             },
             crc_status: BTreeMap::new(),
+            ordered_dictionary: false,
             provenance: None,
         }
     }
@@ -1826,7 +1941,7 @@ fn scan_query_tables<S: Read + Seek>(
     content: &mut Content,
 ) -> std::result::Result<(), String> {
     let source = RefCell::new(source);
-    let capacity = read_buffer_size(buffer_bytes / 3);
+    let capacity = (read_buffer_size(buffer_bytes) / 3).max(1);
     let interval_section = &sections[&SEC_INTERVALS];
     let mut intervals = section_reader(&source, interval_section, 0, capacity);
     let total = intervals.bounded_count64(INTERVAL_STRIDE)?;
@@ -1958,11 +2073,8 @@ fn scan_index(
                 .push(format!("section {}: CRC mismatch", section_name(tag)));
         }
     }
-    if let Some(required_bytes) = budget.exceeded {
-        return Err(Error::KciMemoryLimit {
-            required_bytes,
-            limit_bytes: budget.limit,
-        });
+    if let Some(error) = budget.memory_error() {
+        return Err(error);
     }
     if let Some(issue) = decode_error
         .or_else(|| scan_query_tables(source, sections, buffer_bytes, &mut content).err())
@@ -1993,6 +2105,7 @@ fn scan_index(
             .push("params fingerprint mismatch".into());
     }
     scan.provenance = content.provenance;
+    scan.ordered_dictionary = content.reference_order.is_some();
     Ok(scan)
 }
 
@@ -2068,6 +2181,9 @@ fn describe_index(
     match scan {
         Some(scan) if scan.report.issues.is_empty() => {
             out.push_str("validation: ok\n");
+            if scan.ordered_dictionary {
+                out.push_str("source FASTA order available\n");
+            }
             if let Some(provenance) = scan.provenance {
                 out.push_str(&format!("build provenance {}\n", provenance.json()));
             } else {
@@ -2140,11 +2256,18 @@ impl KciIndex {
     }
 
     /// Transfers the query arrays and their source sequence dictionary.
-    pub(crate) fn into_counting_parts(self) -> (FeatureIndex, Option<ReferenceDictionary>) {
+    pub(crate) fn into_counting_parts(
+        self,
+    ) -> (
+        FeatureIndex,
+        Option<ReferenceDictionary>,
+        Option<Vec<String>>,
+    ) {
         (
             FeatureIndex::from_normalized(self.content.index)
                 .with_bins(self.content.bin_size, self.content.bins),
             self.content.dictionary,
+            self.content.reference_order,
         )
     }
 
@@ -2455,7 +2578,8 @@ mod tests {
         let index = load(&v2).unwrap();
         let different = load(&build_kref("11111111111111111111111111111111")).unwrap();
         assert_ne!(index.content_fingerprint(), different.content_fingerprint());
-        let (index, dictionary) = index.into_counting_parts();
+        let (index, dictionary, reference_order) = index.into_counting_parts();
+        assert!(reference_order.is_none());
         let dictionary = dictionary.unwrap();
         assert_eq!(
             dictionary["chr1"].md5.as_deref(),
@@ -2474,6 +2598,88 @@ mod tests {
         let offset = read_u64_at(&damaged, directory_offset + 8) as usize;
         damaged[offset + 4] ^= 1;
         expect_corrupt(damaged);
+    }
+
+    #[test]
+    fn reference_order_is_optional_in_legacy_files_and_checked_in_v4() {
+        let params = BuildParams {
+            format: "kref".into(),
+            ..params()
+        };
+        let dictionary = ReferenceDictionary::from([
+            (
+                "chr1".into(),
+                SequenceIdentity {
+                    length: Some(1_000),
+                    md5: Some("00000000000000000000000000000000".into()),
+                },
+            ),
+            (
+                "chr2".into(),
+                SequenceIdentity {
+                    length: Some(1_000),
+                    md5: Some("11111111111111111111111111111111".into()),
+                },
+            ),
+        ]);
+        let provenance = BuildProvenance {
+            group_values: "strict",
+            source_fingerprint: "0123456789abcdef".into(),
+            aliases: BTreeMap::new(),
+        };
+        let build = |order| {
+            let mut out = Cursor::new(Vec::new());
+            write_index_to(
+                &mut out,
+                &sample_records(),
+                &params,
+                Some(dictionary.clone()),
+                Some(provenance.clone()),
+                order,
+            )
+            .map(|()| out.into_inner())
+        };
+        let v3 = build(None).unwrap();
+        assert_eq!(read_u32_at(&v3, 4), PROVENANCE_FORMAT_VERSION);
+        assert!(load(&v3).unwrap().into_counting_parts().2.is_none());
+        assert!(validate(&v3).unwrap().issues.is_empty());
+
+        let order = vec!["chr2".to_owned(), "chr1".to_owned()];
+        let mut v4 = build(Some(order.clone())).unwrap();
+        assert_eq!(read_u32_at(&v4, 4), ORDERED_FORMAT_VERSION);
+        let (index, memory) = load_with_budget(&v4, 8192).unwrap();
+        assert_eq!(index.into_counting_parts().2, Some(order));
+        assert_eq!(memory.limit_bytes, 8192);
+        assert!(matches!(
+            load_with_budget(&v4, 1),
+            Err(Error::KciMemoryLimit { limit_bytes: 1, .. })
+        ));
+        assert!(validate(&v4).unwrap().issues.is_empty());
+
+        let header = read_header(&v4).unwrap();
+        let sections = read_directory(&v4, &header).unwrap();
+        let order = &sections[&SEC_REFERENCE_ORDER];
+        let name = order.offset as usize + 4 + 4;
+        v4[name..name + 4].copy_from_slice(b"chr1");
+        let crc = crc32fast::hash(section_payload(&v4, order).unwrap());
+        let order_crc_offset = HEADER_SIZE as usize + 9 * DIRECTORY_ENTRY_SIZE as usize + 24;
+        v4[order_crc_offset..order_crc_offset + 4].copy_from_slice(&crc.to_le_bytes());
+        let fingerprint = content_fingerprint_from(&v4, &sections);
+        v4[20..28].copy_from_slice(&fingerprint.to_le_bytes());
+        assert!(
+            load(&v4)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate reference order")
+        );
+        let report = validate(&v4).unwrap();
+        assert!(report.all_crc_ok);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.contains("duplicate reference order"))
+        );
     }
 
     #[test]
@@ -2762,7 +2968,13 @@ mod tests {
         let path = dir.join("index.kci");
         write_index(&path, &sample_records(), &params()).expect("write_index");
         let writable = File::options().write(true).open(&path).unwrap();
-        let kci = load_mmap(&path).expect("load mutable file through the buffered fallback");
+        let (kci, memory) = load_mmap_with_budget(&path, 8192)
+            .expect("load mutable file through the buffered fallback");
+        assert!(memory.decoded_bytes > 1);
+        assert!(matches!(
+            load_mmap_with_budget(&path, 1),
+            Err(Error::KciMemoryLimit { limit_bytes: 1, .. })
+        ));
         writable.set_len(0).unwrap();
         assert!(
             load_mmap(&path).is_err(),

@@ -81,6 +81,10 @@ to print the estimate.
 With the KREF adapter enabled, indexes built from KREF store a verified
 reference dictionary in KCI and can serve `count --strict-reference`.
 KCI v3 records the grouping policy, aliases and source annotation fingerprint.
+An explicit `--group-values` during KCI counting requires the stored policy
+to match. Omit it to inherit the index policy.
+KCI v4 also records the original FASTA order when all contigs in the KREF
+dictionary have sequence identities.
 Existing KCI v1 and v2 files remain readable.
 
 ### Count alignments

@@ -18,13 +18,14 @@ KCI stores the reference dictionary when built from KREF. Index creation
 checks the source identities against the sequence payload when M5 values exist.
 Use `kira-count index --annotation reference.kref --output genes.kci` to bake
 the verified dictionary into the index. Any alias table is applied at index
-creation. Then run `kira-count count --index genes.kci --bam reads.bam
---strict-reference`. KREF v1 remains unchanged. Existing KCI v1 and v2 files are readable.
-The `index` command writes KCI v3 to preserve the grouping rule, canonical
-alias table and source file fingerprint. Inspect these fields with `inspect`
-or read `annotation_provenance` in `run`'s `summary.json`. Builders and readers
-that predate v3 require an upgrade to use newly generated indexes. Indexes with no sequence
-identity evidence cannot satisfy strict reference checking.
+creation. Then run `kira-count count --index genes.kci --bam reads.bam --strict-reference`.
+KREF v1 remains unchanged. Existing KCI v1 through v3 files are readable.
+KCI v3 preserves the grouping rule, canonical alias table and source file
+fingerprint. Inspect these fields with `inspect` or read `annotation_provenance`
+in `run`'s `summary.json`. The `index` command writes KCI v4 when a KREF has
+complete FASTA order evidence. Readers of newly generated ordered indexes
+must support v4. Indexes with no sequence identity evidence cannot satisfy
+strict reference checking.
 
 Use `--reference-verification sequences` with an original KREF annotation
 to verify the sequence identities for contigs carrying selected features.
@@ -42,8 +43,9 @@ Dictionary coverage and identity checking are independent.
 header. `complete` also requires identical dictionary name sets.
 `ordered` additionally compares the order with the original KREF FASTA
 manifest and requires that manifest to cover the entire reference.
-KCI v1 through v3 do not store source FASTA order. Counting with a KCI
-supports the other coverage policies. An alias table applies to the KREF
+The ordered policy can use the order stored in a KCI v4 index. Older KCI
+versions support the other coverage policies. Rebuild one from the source
+KREF to capture FASTA order. An alias table applies to the KREF
 names before comparing either their membership or their order.
 
 The default shared policy preserves subset counting. If any selected
@@ -57,4 +59,6 @@ Rust callers can select the same policies through
 in `ReferenceCheckOptions`. `CountRun::reference_report` returns typed
 evidence for each evaluated alignment. The existing `run_count` and
 `run_count_strict_reference` wrappers preserve their dictionary defaults and
-retain the parsed annotation records.
+retain the parsed annotation records. Use `pipeline::run_count_with_group_requirement`
+to explicitly require any grouping policy including Strict. The CLI
+`--group-values` option carries the same requirement during indexed counts.

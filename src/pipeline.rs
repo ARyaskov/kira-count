@@ -169,7 +169,9 @@ pub struct CountOptions {
     pub reference: ReferenceCheckOptions,
     /// Policy for repeated grouping attributes in source annotations.
     /// The default (Strict) inherits the baked policy when using KCI.
-    /// Nondefault values require rebuilding the KCI with the desired policy.
+    /// Nondefault values must match the policy saved in the KCI.
+    /// To explicitly require Strict for indexed input, use
+    /// [`run_count_with_group_requirement`].
     pub group_values: GroupValuePolicy,
     /// Keep the parsed records alongside the query index.
     pub retain_annotation_records: bool,
@@ -183,6 +185,16 @@ impl Default for CountOptions {
             retain_annotation_records: true,
         }
     }
+}
+
+/// Select how to interpret repeated grouping attributes for a count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GroupValueRequirement {
+    /// Use the policy stored in KCI, or Strict when reading an annotation.
+    #[default]
+    Inherit,
+    /// Apply this policy to an annotation or require it to match KCI provenance.
+    Require(GroupValuePolicy),
 }
 
 /// The input that supplied the annotation dictionary.
@@ -322,17 +334,22 @@ pub fn run_count_strict_reference(params: &CountParams) -> Result<CountRun> {
     )
 }
 
-/// Count with the same policy controls as the native CLI.
+/// Count with the legacy `CountOptions` grouping defaults.
 pub fn run_count_with_options(params: &CountParams, options: &CountOptions) -> Result<CountRun> {
-    let group_override =
-        (options.group_values != GroupValuePolicy::default()).then_some(options.group_values);
-    run_count_with_group_override(params, options, group_override)
+    let requirement = if options.group_values == GroupValuePolicy::default() {
+        GroupValueRequirement::Inherit
+    } else {
+        GroupValueRequirement::Require(options.group_values)
+    };
+    run_count_with_group_requirement(params, options, requirement)
 }
 
-pub(crate) fn run_count_with_group_override(
+/// Count using an explicit grouping requirement, independent of `options.group_values`.
+/// This is also the entry point used by the native CLI.
+pub fn run_count_with_group_requirement(
     params: &CountParams,
     options: &CountOptions,
-    group_override: Option<GroupValuePolicy>,
+    group_requirement: GroupValueRequirement,
 ) -> Result<CountRun> {
     let CountOptions {
         reference:
@@ -352,7 +369,7 @@ pub(crate) fn run_count_with_group_override(
         dictionary,
         provenance,
         reference_order,
-    } = load_features(params, group_override, verify, coverage)?;
+    } = load_features(params, group_requirement, verify, coverage)?;
     if strict_reference && dictionary.is_none() {
         return Err(Error::Config(
             "--strict-reference requires sequence identities from a KREF annotation or KCI index"
@@ -366,7 +383,7 @@ pub(crate) fn run_count_with_group_override(
     }
     if coverage == ReferenceCoverage::Ordered && reference_order.is_none() {
         return Err(Error::Config(
-            "ordered reference coverage requires an original KREF with complete FASTA order".into(),
+            "ordered reference coverage requires an original KREF or a KCI with complete FASTA order".into(),
         ));
     }
     let records = if retain_annotation_records {
@@ -830,7 +847,7 @@ struct LoadedFeatures {
 /// Loads annotation features from `--annotation` or `--index`.
 fn load_features(
     params: &CountParams,
-    group_override: Option<GroupValuePolicy>,
+    group_requirement: GroupValueRequirement,
     verify: ReferenceVerification,
     coverage: ReferenceCoverage,
 ) -> Result<LoadedFeatures> {
@@ -844,11 +861,6 @@ fn load_features(
                 "--alias-map is fixed by the KCI index; set it when building the index".into(),
             ));
         }
-        if group_override.is_some() {
-            return Err(Error::Config(
-                "--group-values is fixed by the KCI index; set it when building the index".into(),
-            ));
-        }
         if verify != ReferenceVerification::Dictionary {
             return Err(Error::Config(
                 "sequence or semantic verification requires the original KREF annotation".into(),
@@ -856,7 +868,7 @@ fn load_features(
         }
         let (kci_index, memory) =
             kci::load_file_with_budget(index_path, memory_limit, params.memory_limit)?;
-        check_index_settings(params, &kci_index)?;
+        check_index_settings(params, &kci_index, group_requirement)?;
         let total = kci_index.ensure_counting_budget(memory)?;
         if params.verbose {
             progress(
@@ -871,7 +883,7 @@ fn load_features(
         let provenance = kci_index.provenance().cloned();
         let load_phases = kci_index.load_phases;
         let unions = Instant::now();
-        let (index, dictionary) = kci_index.into_counting_parts();
+        let (index, dictionary, reference_order) = kci_index.into_counting_parts();
         if params.verbose
             && let Some(phases) = load_phases
         {
@@ -891,7 +903,7 @@ fn load_features(
             fingerprint,
             dictionary,
             provenance,
-            reference_order: None,
+            reference_order,
         });
     }
     let Some(annotation_path) = &params.annotation else {
@@ -899,7 +911,10 @@ fn load_features(
             "either --annotation or --index is required".to_string(),
         ));
     };
-    let group_values = group_override.unwrap_or_default();
+    let group_values = match group_requirement {
+        GroupValueRequirement::Inherit => GroupValuePolicy::default(),
+        GroupValueRequirement::Require(policy) => policy,
+    };
     let alias = params
         .alias_map
         .as_deref()
@@ -940,7 +955,27 @@ fn load_features(
 }
 
 /// Absent requirements inherit the build settings stored in the index.
-fn check_index_settings(params: &CountParams, index: &kci::KciIndex) -> Result<()> {
+fn check_index_settings(
+    params: &CountParams,
+    index: &kci::KciIndex,
+    group_requirement: GroupValueRequirement,
+) -> Result<()> {
+    if let GroupValueRequirement::Require(policy) = group_requirement {
+        let expected = policy.name();
+        match index.provenance().map(|provenance| provenance.group_values) {
+            Some(actual) if actual == expected => {}
+            Some(actual) => {
+                return Err(Error::Config(format!(
+                    "--group-values {expected} conflicts with the KCI index built with --group-values {actual}"
+                )));
+            }
+            None => {
+                return Err(Error::Config(format!(
+                    "KCI lacks provenance to verify --group-values {expected}; rebuild the index"
+                )));
+            }
+        }
+    }
     let format = params
         .annotation_format
         .as_deref()

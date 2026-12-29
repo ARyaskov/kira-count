@@ -31,8 +31,9 @@ use crate::output::{
 };
 use crate::pairing::InputOrder;
 use crate::pipeline::{
-    CountOptions, ReferenceCheckOptions, ReferenceCoverage, annotation_format_name, count_reader,
-    parse_annotation_format, run_count_with_group_override, run_count_with_options,
+    CountOptions, GroupValueRequirement, ReferenceCheckOptions, ReferenceCoverage,
+    annotation_format_name, count_reader, parse_annotation_format,
+    run_count_with_group_requirement, run_count_with_options,
 };
 
 pub use crate::pipeline::{CountInput, CountParams, CountRun, run_count};
@@ -622,7 +623,7 @@ fn cmd_index(
     let annotation::ParsedAnnotation {
         records,
         dictionary,
-        ..
+        reference_order,
     } = annotation::parse_for_index(
         annotation,
         resolved,
@@ -647,7 +648,14 @@ fn cmd_index(
         source_fingerprint: crate::pipeline::file_fingerprint(annotation)?,
         aliases: alias.map(AliasMap::into_map).unwrap_or_default(),
     };
-    kci::write_index_with_provenance(output, &records, &params, dictionary, Some(provenance))
+    kci::write_index_with_provenance(
+        output,
+        &records,
+        &params,
+        dictionary,
+        Some(provenance),
+        reference_order,
+    )
 }
 
 impl CountArgs {
@@ -674,7 +682,14 @@ fn cmd_count(
         return Err(Error::Config("mtx-bundle requires --output DIR".into()));
     }
     let params = count_params(args, None, globals)?;
-    let run = run_count_with_group_override(&params, &args.count_options(), args.group_values)?;
+    let run = run_count_with_group_requirement(
+        &params,
+        &args.count_options(),
+        args.group_values.map_or(
+            GroupValueRequirement::Inherit,
+            GroupValueRequirement::Require,
+        ),
+    )?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let fractional = output_fractional(&params.filters, params.nonunique);
@@ -743,7 +758,14 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     };
     let params = count_params(args, feature_type.as_deref(), globals)?;
     let started = Instant::now();
-    let run = run_count_with_group_override(&params, &args.count_options(), args.group_values)?;
+    let run = run_count_with_group_requirement(
+        &params,
+        &args.count_options(),
+        args.group_values.map_or(
+            GroupValueRequirement::Inherit,
+            GroupValueRequirement::Require,
+        ),
+    )?;
     let runtime = started.elapsed();
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();

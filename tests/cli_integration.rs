@@ -3502,7 +3502,10 @@ fn index_input_policy_is_shared_by_library_and_cli() {
     use kira_count::error::Error;
     use kira_count::interval::OverlapMode;
     use kira_count::pairing::InputOrder;
-    use kira_count::pipeline::{CountInput, CountOptions, CountParams, run_count_with_options};
+    use kira_count::pipeline::{
+        CountInput, CountOptions, CountParams, GroupValueRequirement,
+        run_count_with_group_requirement, run_count_with_options,
+    };
 
     let root = TempDir::new("index-input-options");
     let reads = root.path().join("reads.sam");
@@ -3565,6 +3568,40 @@ fn index_input_policy_is_shared_by_library_and_cli() {
     let result = run_count_with_options(&params, &options).unwrap();
     assert_eq!(result.feature_ids, ["A"]);
     assert_eq!(result.counters[0].stats.assigned, 1);
+
+    let check_group_requirement = |policy, text, matches| {
+        let result = run_count_with_group_requirement(
+            &params,
+            &options,
+            GroupValueRequirement::Require(policy),
+        );
+        let (code, stdout, stderr) = run_cli(&[
+            "count",
+            "--bam",
+            &path_text(&reads),
+            "--index",
+            &path_text(&index),
+            "--group-values",
+            text,
+        ]);
+        if matches {
+            let run = result.unwrap();
+            assert_eq!(run.feature_ids, ["A"]);
+            assert_eq!(run.counters[0].stats.assigned, 1);
+            assert_success(code, &stderr, "matching grouping requirement");
+            assert_eq!(stdout, "A\t1\n");
+        } else {
+            let failure = result.err().expect("grouping mismatch");
+            assert_ne!(code, 0);
+            assert!(stderr.contains(&failure.to_string()), "{stderr}");
+            assert!(
+                stderr.contains("--group-values strict conflicts"),
+                "{stderr}"
+            );
+        }
+    };
+    check_group_requirement(GroupValuePolicy::Strict, "strict", false);
+    check_group_requirement(GroupValuePolicy::First, "first", true);
 
     for (flag, value) in [("--group-values", "all"), ("--alias-map", "missing.tsv")] {
         if flag == "--group-values" {
