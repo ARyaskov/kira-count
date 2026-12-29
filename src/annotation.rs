@@ -1303,7 +1303,7 @@ fn kref_dictionary(
     }
 
     let mut order = capture_order.then(|| Vec::with_capacity(dictionary.len()));
-    for entry in db.sequence_identities().map_err(kref_error)? {
+    for entry in db.checked_sequence_identities().map_err(kref_error)? {
         let entry = entry.map_err(kref_error)?;
         let name = entry.name.as_ref();
         let canonical = names
