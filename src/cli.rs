@@ -31,7 +31,9 @@ use crate::output::{
     write_native_multi,
 };
 use crate::pairing::InputOrder;
-use crate::pipeline::{annotation_format_name, count_reader, parse_annotation_format};
+use crate::pipeline::{
+    ReferenceCoverage, annotation_format_name, count_reader, parse_annotation_format,
+};
 
 pub use crate::pipeline::{CountInput, CountParams, CountRun, run_count};
 
@@ -302,6 +304,9 @@ struct CountArgs {
     /// Select verification of the KREF dictionary, selected sequence payload, or full semantics.
     #[arg(long, value_enum, default_value = "dictionary")]
     reference_verification: ReferenceVerification,
+    /// Require shared, selected, complete, or ordered dictionary coverage.
+    #[arg(long, value_enum, default_value = "shared")]
+    reference_coverage: ReferenceCoverage,
     /// Alignment input (SAM, BAM or CRAM); repeatable; `-` reads SAM/BAM stdin
     #[arg(long = "bam", value_name = "PATH")]
     bams: Vec<String>,
@@ -609,6 +614,7 @@ fn cmd_index(
     let annotation::ParsedAnnotation {
         records,
         dictionary,
+        ..
     } = annotation::parse_for_index(
         annotation,
         resolved,
@@ -651,6 +657,7 @@ fn cmd_count(
         args.strict_reference,
         args.group_values.unwrap_or_default(),
         args.reference_verification,
+        args.reference_coverage,
     )?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
@@ -725,6 +732,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         args.strict_reference,
         args.group_values.unwrap_or_default(),
         args.reference_verification,
+        args.reference_coverage,
     )?;
     let runtime = started.elapsed();
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
@@ -1013,6 +1021,7 @@ fn cmd_htseq(
         false,
         GroupValuePolicy::Strict,
         ReferenceVerification::Dictionary,
+        ReferenceCoverage::Shared,
     )?;
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let feature_ids = &run.feature_ids;

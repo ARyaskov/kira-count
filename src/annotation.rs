@@ -319,6 +319,8 @@ pub(crate) struct AnnotationLoadOptions {
     memory_limit: usize,
     #[cfg(feature = "kref")]
     tmp_dir: Option<std::path::PathBuf>,
+    #[cfg(feature = "kref")]
+    capture_order: bool,
 }
 
 impl AnnotationLoadOptions {
@@ -333,7 +335,21 @@ impl AnnotationLoadOptions {
             memory_limit: _memory_limit,
             #[cfg(feature = "kref")]
             tmp_dir: _tmp_dir.map(Path::to_path_buf),
+            #[cfg(feature = "kref")]
+            capture_order: false,
         }
+    }
+
+    pub(crate) fn with_reference_order(self, _capture_order: bool) -> Self {
+        #[cfg(feature = "kref")]
+        {
+            Self {
+                capture_order: _capture_order,
+                ..self
+            }
+        }
+        #[cfg(not(feature = "kref"))]
+        self
     }
 }
 
@@ -347,6 +363,7 @@ pub(crate) struct ParsedAnnotation {
     pub records: Vec<FeatureRecord>,
     /// Present for KREF, even if it contains annotations only.
     pub dictionary: Option<ReferenceDictionary>,
+    pub reference_order: Option<Vec<String>>,
 }
 
 pub(crate) fn parse_with_dictionary(
@@ -385,12 +402,12 @@ fn parse_annotation(
     options: AnnotationLoadOptions,
 ) -> Result<ParsedAnnotation> {
     validate_group_policy(format, group_by, policy)?;
-    let (records, dictionary) = match format {
+    let (records, dictionary, reference_order) = match format {
         #[cfg(feature = "kref")]
         AnnotationFormat::Kref => {
-            let (records, dictionary) =
+            let (records, dictionary, reference_order) =
                 parse_kref(path, feature_type, group_by, alias, policy, options)?;
-            (records, Some(dictionary))
+            (records, Some(dictionary), reference_order)
         }
         format => {
             if matches!(
@@ -412,7 +429,7 @@ fn parse_annotation(
                 #[cfg(feature = "kref")]
                 AnnotationFormat::Kref => unreachable!("KREF handled above"),
             }?;
-            (records, None)
+            (records, None, None)
         }
     };
     if records.is_empty() {
@@ -431,6 +448,7 @@ fn parse_annotation(
     Ok(ParsedAnnotation {
         records,
         dictionary,
+        reference_order,
     })
 }
 
@@ -1105,7 +1123,7 @@ fn parse_kref(
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
     options: AnnotationLoadOptions,
-) -> Result<(Vec<FeatureRecord>, ReferenceDictionary)> {
+) -> Result<(Vec<FeatureRecord>, ReferenceDictionary, Option<Vec<String>>)> {
     use kira_reference::annotation::Strand as RefStrand;
     let verify = options.verify;
     let db = kira_reference::ReferenceDb::open_auto_in(
@@ -1114,7 +1132,7 @@ fn parse_kref(
         options.tmp_dir.as_deref(),
     )
     .map_err(|error| Error::Format(format!("{}: {error}", path.display())))?;
-    let dictionary = kref_dictionary(&db, alias)?;
+    let (dictionary, reference_order) = kref_dictionary(&db, alias, options.capture_order)?;
     if verify == ReferenceVerification::Semantic
         || (verify == ReferenceVerification::IndexBuild
             && dictionary.values().any(|entry| entry.md5.is_some()))
@@ -1211,14 +1229,15 @@ fn parse_kref(
         db.verify_sequence_identities_for(&original_names)
             .map_err(kref_error)?;
     }
-    Ok((records, dictionary))
+    Ok((records, dictionary, reference_order))
 }
 
 #[cfg(feature = "kref")]
 fn kref_dictionary(
     db: &kira_reference::ReferenceDb,
     alias: Option<&AliasMap>,
-) -> Result<ReferenceDictionary> {
+    capture_order: bool,
+) -> Result<(ReferenceDictionary, Option<Vec<String>>)> {
     let kref_error = |error: kira_reference::Error| Error::Format(format!("KREF: {error}"));
     let mut dictionary = ReferenceDictionary::new();
     let mut names = BTreeMap::new();
@@ -1238,20 +1257,27 @@ fn kref_dictionary(
 
     let manifest = db.identity().map_err(kref_error)?;
     let Some(entries) = manifest.get("sequences") else {
-        return Ok(dictionary);
+        return Ok((dictionary, None));
     };
     let entries = entries
         .as_array()
         .ok_or_else(|| Error::Format("invalid KREF sequence dictionary".into()))?;
     let mut declared = BTreeSet::new();
+    let mut order = (capture_order && entries.len() == dictionary.len())
+        .then(|| Vec::with_capacity(entries.len()));
     for entry in entries {
         let name = entry["name"]
             .as_str()
             .ok_or_else(|| Error::Format("invalid KREF sequence name".into()))?;
-        let identity = names
+        let canonical = names
             .get(name)
-            .and_then(|canonical| dictionary.get_mut(canonical))
             .ok_or_else(|| Error::Format(format!("unknown sequence {name} in KREF manifest")))?;
+        let identity = dictionary
+            .get_mut(canonical)
+            .ok_or_else(|| Error::Format(format!("unknown sequence {name} in KREF dictionary")))?;
+        if let Some(order) = &mut order {
+            order.push(canonical.clone());
+        }
         if !declared.insert(name)
             || identity.length.is_none()
             || identity.length != entry["length"].as_u64()
@@ -1268,7 +1294,7 @@ fn kref_dictionary(
             identity.md5 = Some(md5.to_owned());
         }
     }
-    Ok(dictionary)
+    Ok((dictionary, order))
 }
 
 pub(crate) fn valid_m5(value: &str) -> bool {

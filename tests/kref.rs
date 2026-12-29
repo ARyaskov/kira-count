@@ -403,3 +403,118 @@ fn reference_verification_can_check_selected_payload_and_report_under_quiet() {
     let out = run("sequences", "bad-selected");
     assert!(!out.status.success(), "{out:?}");
 }
+
+#[test]
+fn reference_coverage_distinguishes_identity_from_missing_and_reordered_contigs() {
+    const A: &str = "02737e4e8c87d7466b623c1f844fdd71";
+    const B: &str = "42b1b7320f7929acb590ba8254085d4d";
+    let root = TestDirectory::new("kref-coverage");
+    let reference = root.0.join("genes.kref");
+    let index = root.0.join("genes.kci");
+    let reads = root.0.join("reads.sam");
+    let summary = root.0.join("run");
+    let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+    builder
+        .add_annotation(
+            concat!(
+                "chr1\ttest\texon\t1\t3\t.\t+\t.\tgene_id \"A\";\n",
+                "chrM\ttest\texon\t4\t6\t.\t+\t.\tgene_id \"B\";\n",
+            )
+            .as_bytes(),
+            Format::Gtf,
+        )
+        .unwrap();
+    // Deliberately differ from the lexical order of names in the storage tables.
+    builder
+        .add_fasta(&b">chrM\nCCCCCCCCCCCC\n>chr1\nAAAAAAAAAAAA\n>extra\nAAAAAAAAAAAA\n"[..])
+        .unwrap();
+    builder.finish(&reference).unwrap();
+    let bin = env!("CARGO_BIN_EXE_kira-count");
+    assert!(
+        Command::new(bin)
+            .args(["index", "--annotation"])
+            .arg(&reference)
+            .arg("--output")
+            .arg(&index)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let a = format!("@SQ\tSN:chr1\tLN:12\tM5:{A}\n");
+    let b = format!("@SQ\tSN:chrM\tLN:12\tM5:{B}\n");
+    let extra = format!("@SQ\tSN:extra\tLN:12\tM5:{A}\n");
+    let extra_alignment = format!("@SQ\tSN:alignment_only\tLN:12\tM5:{A}\n");
+    let input = |header: &str| {
+        fs::write(
+            &reads,
+            format!("{header}r\t0\tchr1\t1\t60\t3M\t*\t0\t0\tAAA\tIII\n"),
+        )
+        .unwrap()
+    };
+    let count = |mode, use_index| {
+        Command::new(bin)
+            .args(["count", "--bam"])
+            .arg(&reads)
+            .arg(if use_index { "--index" } else { "--annotation" })
+            .arg(if use_index { &index } else { &reference })
+            .args([
+                "--unit",
+                "alignment",
+                "--strict-reference",
+                "--reference-coverage",
+                mode,
+            ])
+            .output()
+            .unwrap()
+    };
+    let check_failure = |output: std::process::Output, reason| {
+        assert!(!output.status.success(), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{output:?}"
+        );
+    };
+
+    input(&a);
+    for use_index in [false, true] {
+        assert_eq!(count("shared", use_index).stdout, b"A\t1\nB\t0\n");
+        check_failure(count("selected", use_index), "chrM");
+    }
+    let run = Command::new(bin)
+        .args(["--quiet", "run", "--bam"])
+        .arg(&reads)
+        .arg("--annotation")
+        .arg(&reference)
+        .arg("--out-dir")
+        .arg(&summary)
+        .args(["--unit", "alignment", "--strict-reference"])
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(summary.join("summary.json")).unwrap()).unwrap();
+    let alignment = &report["reference_verification"]["alignments"][0];
+    assert_eq!(alignment["identity_status"], "matched");
+    assert_eq!(alignment["coverage_status"], "incomplete");
+    assert_eq!(alignment["status"], "incomplete");
+    assert_eq!(
+        alignment["missing_selected_contigs"],
+        serde_json::json!(["chrM"])
+    );
+
+    input(&format!("{a}{b}"));
+    assert_eq!(count("selected", true).stdout, b"A\t1\nB\t0\n");
+    check_failure(count("complete", true), "only in annotation");
+    input(&format!("{a}{b}{extra}{extra_alignment}"));
+    check_failure(count("complete", false), "alignment_only");
+    input(&format!("{a}{b}{extra}"));
+    assert_eq!(count("complete", true).stdout, b"A\t1\nB\t0\n");
+    check_failure(count("ordered", false), "dictionary order disagrees");
+    input(&format!("{b}{a}{extra}"));
+    let ordered = count("ordered", false);
+    assert!(ordered.status.success(), "{ordered:?}");
+    assert_eq!(ordered.stdout, b"A\t1\nB\t0\n");
+    check_failure(count("ordered", true), "requires an original KREF");
+}

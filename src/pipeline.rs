@@ -121,6 +121,31 @@ impl CountParams {
     }
 }
 
+/// Required coverage of the annotation and alignment dictionaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum ReferenceCoverage {
+    /// Compare identities for names present in both dictionaries.
+    #[default]
+    Shared,
+    /// Also require every contig used by selected annotation features.
+    Selected,
+    /// Also require that both dictionaries contain exactly the same names.
+    Complete,
+    /// Also require the alignment dictionary to follow the KREF FASTA order.
+    Ordered,
+}
+
+impl ReferenceCoverage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Selected => "selected",
+            Self::Complete => "complete",
+            Self::Ordered => "ordered",
+        }
+    }
+}
+
 /// Result of a counting run: one counter per input, in input order.
 pub struct CountRun {
     /// Interned feature identifiers (counter row order).
@@ -154,6 +179,7 @@ pub fn run_count(params: &CountParams) -> Result<CountRun> {
         false,
         GroupValuePolicy::Strict,
         ReferenceVerification::Dictionary,
+        ReferenceCoverage::Shared,
     )
 }
 
@@ -166,6 +192,7 @@ pub fn run_count_strict_reference(params: &CountParams) -> Result<CountRun> {
         true,
         GroupValuePolicy::Strict,
         ReferenceVerification::Dictionary,
+        ReferenceCoverage::Shared,
     )
 }
 
@@ -175,8 +202,16 @@ pub(crate) fn run_compact(
     strict_reference: bool,
     group_values: GroupValuePolicy,
     verify: ReferenceVerification,
+    coverage: ReferenceCoverage,
 ) -> Result<CountRun> {
-    run_with_records(params, false, strict_reference, group_values, verify)
+    run_with_records(
+        params,
+        false,
+        strict_reference,
+        group_values,
+        verify,
+        coverage,
+    )
 }
 
 fn run_with_records(
@@ -185,6 +220,7 @@ fn run_with_records(
     strict_reference: bool,
     group_values: GroupValuePolicy,
     verify: ReferenceVerification,
+    coverage: ReferenceCoverage,
 ) -> Result<CountRun> {
     let config = params.resolve_counting_config()?;
     let LoadedFeatures {
@@ -193,11 +229,22 @@ fn run_with_records(
         fingerprint,
         dictionary,
         provenance,
-    } = load_features(params, group_values, verify)?;
+        reference_order,
+    } = load_features(params, group_values, verify, coverage)?;
     if strict_reference && dictionary.is_none() {
         return Err(Error::Config(
             "--strict-reference requires sequence identities from a KREF annotation or KCI index"
                 .into(),
+        ));
+    }
+    if coverage != ReferenceCoverage::Shared && dictionary.is_none() {
+        return Err(Error::Config(
+            "--reference-coverage requires a KREF annotation or KREF-derived KCI index".into(),
+        ));
+    }
+    if coverage == ReferenceCoverage::Ordered && reference_order.is_none() {
+        return Err(Error::Config(
+            "ordered reference coverage requires an original KREF with complete FASTA order".into(),
         ));
     }
     let records = if retain_records { records } else { Vec::new() };
@@ -229,7 +276,16 @@ fn run_with_records(
             )?;
             let check = dictionary
                 .as_ref()
-                .map(|dict| check_reference(&reader, dict, &index, &input.path))
+                .map(|dict| {
+                    check_reference(
+                        &reader,
+                        dict,
+                        &index,
+                        &input.path,
+                        coverage,
+                        reference_order.as_deref(),
+                    )
+                })
                 .transpose()?;
             if let Some(reason) = check.as_ref().and_then(|check| check.warning.as_ref())
                 && strict_reference
@@ -283,8 +339,11 @@ fn run_with_records(
                 "missing_evidence": check.missing_evidence,
                 "absent_from_annotation": check.absent_from_annotation,
                 "absent_from_alignment": check.absent_from_alignment,
+                "missing_selected_contigs": check.missing_selected_contigs,
                 "unknown_reference_units": counter.stats.unknown_chromosome,
-                "status": if check.warning.is_some() { "incomplete" } else { "matched" },
+                "identity_status": if check.warning.is_some() { "incomplete" } else { "matched" },
+                "coverage_status": if check.missing_selected_contigs.is_empty() { "complete" } else { "incomplete" },
+                "status": if check.warning.is_some() || !check.missing_selected_contigs.is_empty() { "incomplete" } else { "matched" },
             }));
             if let Some(reason) = check.warning {
                 counter.stats.warnings.push(reason);
@@ -303,6 +362,7 @@ fn run_with_records(
             "level": if dictionary.is_some() { verify.name() } else { "none" },
             "source": if params.index.is_some() { "index" } else { "annotation" },
             "strict_dictionary": strict_reference,
+            "coverage": coverage.name(),
             "alignments": reference_inputs,
         }),
     })
@@ -516,6 +576,7 @@ struct ReferenceCheck {
     missing_evidence: Vec<String>,
     absent_from_annotation: Vec<String>,
     absent_from_alignment: Vec<String>,
+    missing_selected_contigs: Vec<String>,
     warning: Option<String>,
 }
 
@@ -525,6 +586,8 @@ fn check_reference(
     dictionary: &ReferenceDictionary,
     index: &FeatureIndex,
     path: &str,
+    coverage: ReferenceCoverage,
+    reference_order: Option<&[String]>,
 ) -> Result<ReferenceCheck> {
     let mut shared_counted_reference = false;
     let mut check = ReferenceCheck::default();
@@ -571,6 +634,41 @@ fn check_reference(
             .filter(|name| !alignment_names.contains(name.as_str()))
             .cloned(),
     );
+    check.missing_selected_contigs = index
+        .chromosomes
+        .iter()
+        .filter(|name| !alignment_names.contains(name.as_str()))
+        .cloned()
+        .collect();
+    if coverage != ReferenceCoverage::Shared && !check.missing_selected_contigs.is_empty() {
+        return Err(Error::Config(format!(
+            "alignment {path}: selected annotation contigs absent from the alignment dictionary: {}",
+            check.missing_selected_contigs.join(", ")
+        )));
+    }
+    if matches!(
+        coverage,
+        ReferenceCoverage::Complete | ReferenceCoverage::Ordered
+    ) && (!check.absent_from_alignment.is_empty() || !check.absent_from_annotation.is_empty())
+    {
+        return Err(Error::Config(format!(
+            "alignment {path}: complete reference coverage requires equal dictionary names (only in annotation: {:?}, only in alignment: {:?})",
+            check.absent_from_alignment, check.absent_from_annotation
+        )));
+    }
+    if coverage == ReferenceCoverage::Ordered
+        && reader
+            .reference_dictionary()
+            .map(|(name, _)| name)
+            .ne(reference_order
+                .ok_or_else(|| Error::Config("missing source FASTA order".into()))?
+                .iter()
+                .map(String::as_str))
+    {
+        return Err(Error::Config(format!(
+            "alignment {path}: alignment dictionary order disagrees with the KREF FASTA order"
+        )));
+    }
     let unverified = check.missing_evidence.len();
     if unverified > 0 || !shared_counted_reference {
         let detail = if unverified > 0 {
@@ -591,6 +689,7 @@ struct LoadedFeatures {
     fingerprint: String,
     dictionary: Option<ReferenceDictionary>,
     provenance: Option<kci::BuildProvenance>,
+    reference_order: Option<Vec<String>>,
 }
 
 /// Loads annotation features from `--annotation` or `--index`.
@@ -598,6 +697,7 @@ fn load_features(
     params: &CountParams,
     group_values: GroupValuePolicy,
     verify: ReferenceVerification,
+    coverage: ReferenceCoverage,
 ) -> Result<LoadedFeatures> {
     let memory_limit = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
     if let Some(index_path) = &params.index {
@@ -648,6 +748,7 @@ fn load_features(
             fingerprint,
             dictionary,
             provenance,
+            reference_order: None,
         });
     }
     let Some(annotation_path) = &params.annotation else {
@@ -667,6 +768,7 @@ fn load_features(
     let annotation::ParsedAnnotation {
         records,
         dictionary,
+        reference_order,
     } = annotation::parse_with_dictionary(
         annotation_path,
         format,
@@ -674,7 +776,8 @@ fn load_features(
         &params.group_by,
         alias.as_ref(),
         group_values,
-        AnnotationLoadOptions::new(verify, memory_limit, params.tmp_dir.as_deref()),
+        AnnotationLoadOptions::new(verify, memory_limit, params.tmp_dir.as_deref())
+            .with_reference_order(coverage == ReferenceCoverage::Ordered),
     )?;
     let index = FeatureIndex::build(&records)?;
     let fingerprint = file_fingerprint(annotation_path)?;
@@ -688,6 +791,7 @@ fn load_features(
         }),
         fingerprint,
         dictionary,
+        reference_order,
     })
 }
 

@@ -35,3 +35,19 @@ level can use a KREF-derived KCI. The enhanced levels require the sequence
 payload, which KCI does not store. The `run` command records the selected
 level, missing evidence and skipped dictionary entries in `summary.json`
 even with `--quiet`.
+
+Dictionary coverage and identity checking are independent.
+`--reference-coverage shared` (the default) permits partial dictionaries.
+`selected` requires every contig with selected features in the alignment
+header. `complete` also requires identical dictionary name sets.
+`ordered` additionally compares the order with the original KREF FASTA
+manifest and requires that manifest to cover the entire reference.
+KCI v1 through v3 do not store source FASTA order. Counting with a KCI
+supports the other coverage policies. An alias table applies to the KREF
+names before comparing either their membership or their order.
+
+The default shared policy preserves subset counting. If any selected
+contig is absent from the alignment dictionary, the per-input summary
+records incomplete coverage and lists the missing contigs even when
+the shared identities match. `coverage_status` describes selected contig
+coverage. `identity_status` describes evidence on the shared dictionary.
