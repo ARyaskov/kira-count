@@ -32,7 +32,7 @@ use crate::output::{
 use crate::pairing::InputOrder;
 use crate::pipeline::{
     CountOptions, ReferenceCheckOptions, ReferenceCoverage, annotation_format_name, count_reader,
-    parse_annotation_format, run_count_with_options,
+    parse_annotation_format, run_count_with_group_override, run_count_with_options,
 };
 
 pub use crate::pipeline::{CountInput, CountParams, CountRun, run_count};
@@ -320,7 +320,7 @@ struct CountArgs {
     #[arg(long, value_name = "REGION")]
     region: Option<String>,
     /// Annotation file (alternative to --index)
-    #[arg(long, value_name = "PATH", conflicts_with = "index")]
+    #[arg(long, value_name = "PATH")]
     annotation: Option<PathBuf>,
     /// Prebuilt KCI index (alternative to --annotation)
     #[arg(long, value_name = "PATH")]
@@ -332,13 +332,13 @@ struct CountArgs {
     #[arg(long = "group-by", value_name = "ATTR")]
     group_by: Option<String>,
     /// Policy for repeated grouping attributes in GTF and KREF
-    #[arg(long, value_enum, conflicts_with = "index")]
+    #[arg(long, value_enum)]
     group_values: Option<GroupValuePolicy>,
     /// Annotation format (gtf, gff3, bed, bed3, bed12, saf); detected from the file name when omitted
     #[arg(long, value_name = "FORMAT")]
     format: Option<String>,
     /// Chromosome-name alias table (`from<TAB>to` per line)
-    #[arg(long = "alias-map", value_name = "PATH", conflicts_with = "index")]
+    #[arg(long = "alias-map", value_name = "PATH")]
     alias_map: Option<PathBuf>,
     /// Which records form one counting unit
     #[arg(long, value_enum, default_value_t = UnitArg::Fragment)]
@@ -658,7 +658,7 @@ impl CountArgs {
                 coverage: self.reference_coverage,
                 strict: self.strict_reference,
             },
-            group_values: self.group_values.unwrap_or_default(),
+            group_values: GroupValuePolicy::default(),
             retain_annotation_records: false,
         }
     }
@@ -674,7 +674,7 @@ fn cmd_count(
         return Err(Error::Config("mtx-bundle requires --output DIR".into()));
     }
     let params = count_params(args, None, globals)?;
-    let run = run_count_with_options(&params, &args.count_options())?;
+    let run = run_count_with_group_override(&params, &args.count_options(), args.group_values)?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let fractional = output_fractional(&params.filters, params.nonunique);
@@ -743,7 +743,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     };
     let params = count_params(args, feature_type.as_deref(), globals)?;
     let started = Instant::now();
-    let run = run_count_with_options(&params, &args.count_options())?;
+    let run = run_count_with_group_override(&params, &args.count_options(), args.group_values)?;
     let runtime = started.elapsed();
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();

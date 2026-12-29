@@ -49,10 +49,11 @@ pub struct CountParams {
     pub feature_type: String,
     /// Grouping attribute.
     pub group_by: String,
-    /// Gates the KCI `count --index` cross-check so it fires only on
-    /// explicitly-provided flags, not clap defaults.
+    /// Require the feature type to match a KCI even for the default
+    /// ("exon"). Nondefault values always require a match.
     pub feature_type_explicit: bool,
-    /// See [`CountParams::feature_type_explicit`].
+    /// Require the grouping to match a KCI even for the default
+    /// ("gene_id"). Nondefault values always require a match.
     pub group_by_explicit: bool,
     /// Alignment format hint (`sam`/`bam`); auto-detected when `None`.
     pub alignment_format: Option<String>,
@@ -165,7 +166,9 @@ pub struct ReferenceCheckOptions {
 pub struct CountOptions {
     /// Selection of reference verification and coverage.
     pub reference: ReferenceCheckOptions,
-    /// Policy for repeated annotation grouping attributes.
+    /// Policy for repeated grouping attributes in source annotations.
+    /// The default (Strict) inherits the baked policy when using KCI.
+    /// Nondefault values require rebuilding the KCI with the desired policy.
     pub group_values: GroupValuePolicy,
     /// Keep the parsed records alongside the query index.
     pub retain_annotation_records: bool,
@@ -320,6 +323,16 @@ pub fn run_count_strict_reference(params: &CountParams) -> Result<CountRun> {
 
 /// Count with the same policy controls as the native CLI.
 pub fn run_count_with_options(params: &CountParams, options: &CountOptions) -> Result<CountRun> {
+    let group_override =
+        (options.group_values != GroupValuePolicy::default()).then_some(options.group_values);
+    run_count_with_group_override(params, options, group_override)
+}
+
+pub(crate) fn run_count_with_group_override(
+    params: &CountParams,
+    options: &CountOptions,
+    group_override: Option<GroupValuePolicy>,
+) -> Result<CountRun> {
     let CountOptions {
         reference:
             ReferenceCheckOptions {
@@ -327,8 +340,8 @@ pub fn run_count_with_options(params: &CountParams, options: &CountOptions) -> R
                 coverage,
                 strict: strict_reference,
             },
-        group_values,
         retain_annotation_records,
+        ..
     } = *options;
     let config = params.resolve_counting_config()?;
     let LoadedFeatures {
@@ -338,7 +351,7 @@ pub fn run_count_with_options(params: &CountParams, options: &CountOptions) -> R
         dictionary,
         provenance,
         reference_order,
-    } = load_features(params, group_values, verify, coverage)?;
+    } = load_features(params, group_override, verify, coverage)?;
     if strict_reference && dictionary.is_none() {
         return Err(Error::Config(
             "--strict-reference requires sequence identities from a KREF annotation or KCI index"
@@ -809,50 +822,32 @@ struct LoadedFeatures {
 /// Loads annotation features from `--annotation` or `--index`.
 fn load_features(
     params: &CountParams,
-    group_values: GroupValuePolicy,
+    group_override: Option<GroupValuePolicy>,
     verify: ReferenceVerification,
     coverage: ReferenceCoverage,
 ) -> Result<LoadedFeatures> {
     let memory_limit = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
     if let Some(index_path) = &params.index {
+        if params.annotation.is_some() {
+            return Err(Error::Config("--annotation conflicts with --index".into()));
+        }
+        if params.alias_map.is_some() {
+            return Err(Error::Config(
+                "--alias-map is fixed by the KCI index; set it when building the index".into(),
+            ));
+        }
+        if group_override.is_some() {
+            return Err(Error::Config(
+                "--group-values is fixed by the KCI index; set it when building the index".into(),
+            ));
+        }
         if verify != ReferenceVerification::Dictionary {
             return Err(Error::Config(
                 "sequence or semantic verification requires the original KREF annotation".into(),
             ));
         }
         let kci_index = kci::load_file(index_path, memory_limit)?;
-        // The stored build parameters are authoritative: the cached
-        // features were parsed with them, so a conflicting CLI flag would
-        // silently ask a question the index cannot answer.
-        if params.feature_type_explicit && kci_index.feature_type() != params.feature_type {
-            return Err(Error::Config(format!(
-                "--feature-type {} conflicts with the KCI index built with --feature-type {}; \
-                 rebuild the index or pass the matching --feature-type",
-                params.feature_type,
-                kci_index.feature_type(),
-            )));
-        }
-        if params.group_by_explicit && kci_index.group_by() != params.group_by {
-            return Err(Error::Config(format!(
-                "--group-by {} conflicts with the KCI index built with --group-by {}; \
-                 rebuild the index or pass the matching --group-by",
-                params.group_by,
-                kci_index.group_by(),
-            )));
-        }
-        if let Some(format) = &params.annotation_format {
-            // Canonicalize the CLI name (`bed3`, `GTF`, ...) the same way
-            // the annotation path would before comparing.
-            let canonical = annotation_format_name(parse_annotation_format(format)?);
-            if canonical != kci_index.format() {
-                return Err(Error::Config(format!(
-                    "--format {} conflicts with the KCI index built from format {}; \
-                     rebuild the index or pass the matching --format",
-                    canonical,
-                    kci_index.format(),
-                )));
-            }
-        }
+        check_index_settings(params, &kci_index)?;
         let fingerprint = format!("kci-{:016x}", kci_index.content_fingerprint());
         let provenance = kci_index.provenance().cloned();
         let (index, dictionary) = kci_index.into_counting_parts();
@@ -870,6 +865,7 @@ fn load_features(
             "either --annotation or --index is required".to_string(),
         ));
     };
+    let group_values = group_override.unwrap_or_default();
     let alias = params
         .alias_map
         .as_deref()
@@ -907,6 +903,42 @@ fn load_features(
         dictionary,
         reference_order,
     })
+}
+
+/// Absent requirements inherit the build settings stored in the index.
+fn check_index_settings(params: &CountParams, index: &kci::KciIndex) -> Result<()> {
+    let format = params
+        .annotation_format
+        .as_deref()
+        .map(parse_annotation_format)
+        .transpose()?
+        .map(annotation_format_name);
+    let requirements = [
+        (
+            "--feature-type",
+            (params.feature_type_explicit || params.feature_type != "exon")
+                .then_some(params.feature_type.as_str()),
+            index.feature_type(),
+        ),
+        (
+            "--group-by",
+            (params.group_by_explicit || params.group_by != "gene_id")
+                .then_some(params.group_by.as_str()),
+            index.group_by(),
+        ),
+        ("--format", format, index.format()),
+    ];
+    for (flag, required, actual) in requirements {
+        if let Some(expected) = required
+            && expected != actual
+        {
+            return Err(Error::Config(format!(
+                "{flag} {expected} conflicts with the KCI index built with {flag} {actual}; \
+                 rebuild the index or pass the matching {flag}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a fractional threshold is unusable (NaN or outside 0..=1).

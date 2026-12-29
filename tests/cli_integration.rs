@@ -3493,3 +3493,126 @@ fn inspection_and_validation_stream_kci_sections() {
         "{stderr}"
     );
 }
+
+#[test]
+fn index_input_policy_is_shared_by_library_and_cli() {
+    use kira_count::alignment::LibraryCheck;
+    use kira_count::annotation::GroupValuePolicy;
+    use kira_count::counting::{CountingUnit, Filters, NonUnique, Strandedness};
+    use kira_count::error::Error;
+    use kira_count::interval::OverlapMode;
+    use kira_count::pairing::InputOrder;
+    use kira_count::pipeline::{CountInput, CountOptions, CountParams, run_count_with_options};
+
+    let root = TempDir::new("index-input-options");
+    let reads = root.path().join("reads.sam");
+    let annotation = root.path().join("source.gtf");
+    let index = root.path().join("built.kci");
+    fs::write(
+        &reads,
+        "@SQ\tSN:chr1\tLN:20\nr\t0\tchr1\t1\t60\t3M\t*\t0\t0\tAAA\tIII\n",
+    )
+    .unwrap();
+    fs::write(
+        &annotation,
+        "chr1\ttest\texon\t1\t3\t.\t+\t.\ttag \"A\"; tag \"B\";\n",
+    )
+    .unwrap();
+    let (code, _, stderr) = run_cli(&[
+        "index",
+        "--annotation",
+        &path_text(&annotation),
+        "--group-by",
+        "tag",
+        "--group-values",
+        "first",
+        "--output",
+        &path_text(&index),
+    ]);
+    assert_success(code, &stderr, "build KCI with a nondefault policy");
+    let mut params = CountParams {
+        inputs: vec![CountInput {
+            path: path_text(&reads),
+            name: "test".into(),
+        }],
+        annotation: None,
+        index: Some(index.clone()),
+        alias_map: None,
+        annotation_format: None,
+        feature_type: "exon".into(),
+        group_by: "gene_id".into(),
+        feature_type_explicit: false,
+        group_by_explicit: false,
+        alignment_format: None,
+        library_check: LibraryCheck::Any,
+        reference: None,
+        region: None,
+        unit: CountingUnit::Alignment,
+        mode: OverlapMode::Union,
+        strandedness: Strandedness::Unstranded,
+        nonunique: NonUnique::None,
+        order: InputOrder::Unsorted,
+        filters: Filters::default(),
+        htseq_accounting: false,
+        seed: 0,
+        threads: 1,
+        memory_limit: 1 << 20,
+        tmp_dir: None,
+        quiet: true,
+        verbose: false,
+    };
+    let mut options = CountOptions::default();
+    let result = run_count_with_options(&params, &options).unwrap();
+    assert_eq!(result.feature_ids, ["A"]);
+    assert_eq!(result.counters[0].stats.assigned, 1);
+
+    for (flag, value) in [("--group-values", "all"), ("--alias-map", "missing.tsv")] {
+        if flag == "--group-values" {
+            options.group_values = GroupValuePolicy::All;
+        } else {
+            params.alias_map = Some(value.into());
+        }
+        let failure = run_count_with_options(&params, &options)
+            .err()
+            .expect("configuration error");
+        assert!(matches!(failure, Error::Config(_)), "{failure}");
+        assert!(failure.to_string().contains(flag), "{failure}");
+        let (code, _, stderr) = run_cli(&[
+            "count",
+            "--bam",
+            &path_text(&reads),
+            "--index",
+            &path_text(&index),
+            flag,
+            value,
+        ]);
+        assert_ne!(code, 0);
+        assert!(stderr.contains(&failure.to_string()), "{stderr}");
+        options.group_values = GroupValuePolicy::Strict;
+        params.alias_map = None;
+    }
+
+    params.feature_type = "CDS".into();
+    let failure = run_count_with_options(&params, &options)
+        .err()
+        .expect("nondefault feature type mismatch");
+    assert!(failure.to_string().contains("--feature-type CDS conflicts"));
+    params.feature_type = "exon".into();
+    params.group_by = "gene_name".into();
+    let failure = run_count_with_options(&params, &options)
+        .err()
+        .expect("nondefault grouping mismatch");
+    assert!(
+        failure
+            .to_string()
+            .contains("--group-by gene_name conflicts")
+    );
+    params.group_by = "tag".into();
+    assert!(run_count_with_options(&params, &options).is_ok());
+
+    params.annotation = Some(annotation);
+    let failure = run_count_with_options(&params, &options)
+        .err()
+        .expect("configuration error");
+    assert!(failure.to_string().contains("--annotation conflicts"));
+}
