@@ -792,7 +792,8 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
 
 fn cmd_inspect(index: &Path, header_only: bool, globals: &Globals) -> Result<()> {
     let buffer_bytes = usize::try_from(globals.memory_limit).unwrap_or(usize::MAX);
-    let text = kci::inspect_file(index, buffer_bytes, header_only)?;
+    let text =
+        kci::inspect_file_with_budget(index, buffer_bytes, header_only, globals.memory_limit)?;
     println!("{text}");
     Ok(())
 }
@@ -810,10 +811,7 @@ fn cmd_validate(
         failures.push(format!("annotation `{}`: {error}", path.display()));
     }
     if let Some(path) = index
-        && let Err(error) = validate_kci(
-            path,
-            usize::try_from(globals.memory_limit).unwrap_or(usize::MAX),
-        )
+        && let Err(error) = validate_kci(path, globals.memory_limit)
     {
         failures.push(format!("index `{}`: {error}", path.display()));
     }
@@ -835,8 +833,9 @@ fn validate_annotation(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_kci(path: &Path, buffer_bytes: usize) -> Result<()> {
-    let report = kci::validate_file(path, buffer_bytes)?;
+fn validate_kci(path: &Path, memory_limit: u64) -> Result<()> {
+    let buffer_bytes = usize::try_from(memory_limit).unwrap_or(usize::MAX);
+    let report = kci::validate_file_with_budget(path, buffer_bytes, memory_limit)?;
     if report.all_crc_ok && report.fingerprints_match && report.issues.is_empty() {
         return Ok(());
     }

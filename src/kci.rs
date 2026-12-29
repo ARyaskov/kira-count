@@ -77,6 +77,7 @@
 //! and `bins` sections. In v3 the provenance fields also contribute to
 //! the parameters fingerprint.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
@@ -382,6 +383,12 @@ impl<'a, R: Read> Reader<'a, R> {
         Ok(values)
     }
 
+    fn release(&mut self, bytes: usize) {
+        if let Some(budget) = self.budget.as_deref_mut() {
+            budget.used -= bytes as u64;
+        }
+    }
+
     fn remaining(&self) -> u64 {
         self.remaining
     }
@@ -618,16 +625,18 @@ fn decode_into(
                 content.feature_id_count = count;
             }
             if tag == SEC_FEATURE_IDS && purpose == DecodeFor::Validate {
-                let mut previous = None;
-                for _ in 0..count {
+                let mut previous = String::new();
+                for i in 0..count {
                     let next = reader.string()?;
-                    if previous.is_some_and(|value| value >= next) {
+                    if i != 0 && previous >= next {
                         return Err(
                             "chromosome and feature dictionaries must be sorted and unique".into(),
                         );
                     }
-                    previous = Some(next);
+                    reader.release(previous.len());
+                    previous = next;
                 }
+                reader.release(previous.len());
             } else {
                 let mut values = reader.vector(count as u64)?;
                 for _ in 0..count {
@@ -764,10 +773,9 @@ fn decode_into(
     Ok(())
 }
 
-/// Structural cross-checks over the fully decoded content.
-fn validate_content(content: &Content) -> std::result::Result<(), String> {
+/// Checks the metadata used by both validation strategies.
+fn validate_metadata(content: &Content) -> std::result::Result<(), String> {
     let index = &content.index;
-    let entries = &index.entries;
     if !index
         .chromosomes
         .windows(2)
@@ -788,17 +796,8 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
             content.feature_set_count, content.feature_id_count
         ));
     }
-    if entries.starts.len() != entries.ends.len() || entries.starts.len() != entries.fids.len() {
-        return Err("intervals entry arrays have mismatched lengths".to_string());
-    }
-    if entries.chr_index.len() != index.chromosomes.len()
-        || entries.prefix_max_end.len() != index.chromosomes.len()
-        || content.bins.len() != index.chromosomes.len()
-    {
-        return Err("chromosome-indexed sections disagree on chromosome count".to_string());
-    }
     if content.bin_size == 0 {
-        return Err("bins section declares bin size 0".to_string());
+        return Err("bins section declares bin size 0".into());
     }
     if let Some(dictionary) = &content.dictionary {
         if content.param_format != "kref" || dictionary.is_empty() {
@@ -818,15 +817,34 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
             }
         }
     }
+    Ok(())
+}
+
+fn chromosome_length(content: &Content, chr: &str) -> std::result::Result<Option<u64>, String> {
+    content.dictionary.as_ref().map_or(Ok(None), |dictionary| {
+        dictionary
+            .get(chr)
+            .map(|identity| identity.length)
+            .ok_or_else(|| format!("reference dictionary is missing indexed chromosome {chr}"))
+    })
+}
+
+/// Structural cross-checks over the fully decoded content.
+fn validate_content(content: &Content) -> std::result::Result<(), String> {
+    validate_metadata(content)?;
+    let index = &content.index;
+    let entries = &index.entries;
+    if entries.starts.len() != entries.ends.len() || entries.starts.len() != entries.fids.len() {
+        return Err("intervals entry arrays have mismatched lengths".to_string());
+    }
+    if entries.chr_index.len() != index.chromosomes.len()
+        || entries.prefix_max_end.len() != index.chromosomes.len()
+        || content.bins.len() != index.chromosomes.len()
+    {
+        return Err("chromosome-indexed sections disagree on chromosome count".to_string());
+    }
     for (ci, chr) in index.chromosomes.iter().enumerate() {
-        let length = if let Some(dictionary) = &content.dictionary {
-            dictionary
-                .get(chr)
-                .ok_or_else(|| format!("reference dictionary is missing indexed chromosome {chr}"))?
-                .length
-        } else {
-            None
-        };
+        let length = chromosome_length(content, chr)?;
         let (first, count) = entries.chr_index[ci];
         let end = first
             .checked_add(count)
@@ -848,84 +866,143 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
                 end - first
             ));
         }
-        let mut previous_max_end = 0u64;
-        let mut previous_entry = None;
+        let mut check = ChromosomeCheck::new(chr, content.feature_id_count, length);
         for k in first..end {
-            let (start, end, fid) = (entries.starts[k], entries.ends[k], entries.fids[k]);
-            if previous_entry.is_some_and(|previous| previous >= (start, end, fid)) {
-                return Err(format!(
-                    "chromosome {chr}: interval entries must be sorted and unique at entry {k}"
-                ));
-            }
-            previous_entry = Some((start, end, fid));
-            if fid as usize >= content.feature_id_count {
-                return Err(format!(
-                    "chromosome {}: entry {k} references feature id {fid} out of range",
-                    chr
-                ));
-            }
-            if start >= end || length.is_some_and(|length| end > length) {
-                return Err(format!(
-                    "chromosome {}: entry {k} has invalid interval [{}, {})",
-                    chr, start, end
-                ));
-            }
-            let max_end = max_ends[k - first];
-            if max_end < previous_max_end {
-                return Err(format!(
-                    "chromosome {}: prefix max-end decreases at entry {k}",
-                    chr
-                ));
-            }
-            if max_end < end {
-                return Err(format!(
-                    "chromosome {}: prefix max-end {} is below entry end {} at entry {k}",
-                    chr, max_end, end
-                ));
-            }
-            previous_max_end = max_end;
+            check.interval(
+                k as u64,
+                (entries.starts[k], entries.ends[k], entries.fids[k]),
+                max_ends[k - first],
+            )?;
         }
         let chr_bins = &content.bins[ci];
-        if chr_bins.len() > end - first {
-            return Err(format!(
-                "chromosome {}: {} bins exceed {} entries",
-                chr,
-                chr_bins.len(),
-                end - first
-            ));
-        }
-        let mut previous_bin = 0u64;
+        check.bin_count(chr_bins.len() as u64, count)?;
+        let mut previous_bin = 0;
         for (b, &entry) in chr_bins.iter().enumerate() {
-            if entry > count {
-                return Err(format!(
-                    "chromosome {}: bin {b} first-entry index {entry} exceeds {} entries",
-                    chr, count
-                ));
-            }
-            let begin = (b as u64)
-                .checked_mul(u64::from(content.bin_size))
-                .ok_or_else(|| "bin start coordinate overflow".to_string())?;
-            let starts = &index.entries.starts[first..end];
-            // Check the exact lower-bound invariant before the query path
-            // relies on this offset. A monotone table alone is insufficient.
+            check.bin_offset(b as u64, entry, previous_bin, count)?;
             let local = entry as usize;
-            if (local > 0 && starts[local - 1] >= begin)
-                || (local < starts.len() && starts[local] < begin)
-            {
-                return Err(format!(
-                    "chromosome {chr}: incorrect first-entry offset in bin {b}"
-                ));
-            }
-            if entry < previous_bin {
-                return Err(format!(
-                    "chromosome {}: bin offsets are not nondecreasing at bin {b}",
-                    chr
-                ));
-            }
+            check.bin_bounds(
+                b as u64,
+                content.bin_size,
+                local.checked_sub(1).map(|i| entries.starts[first + i]),
+                (first + local < end).then(|| entries.starts[first + local]),
+            )?;
             previous_bin = entry;
         }
     }
     Ok(())
+}
+
+struct ChromosomeCheck<'a> {
+    name: &'a str,
+    features: usize,
+    length: Option<u64>,
+    previous_entry: Option<(u64, u64, u32)>,
+    previous_max_end: u64,
+}
+
+impl<'a> ChromosomeCheck<'a> {
+    fn new(name: &'a str, features: usize, length: Option<u64>) -> Self {
+        Self {
+            name,
+            features,
+            length,
+            previous_entry: None,
+            previous_max_end: 0,
+        }
+    }
+
+    fn interval(
+        &mut self,
+        k: u64,
+        (start, end, fid): (u64, u64, u32),
+        max_end: u64,
+    ) -> std::result::Result<(), String> {
+        let chr = self.name;
+        if self
+            .previous_entry
+            .is_some_and(|previous| previous >= (start, end, fid))
+        {
+            return Err(format!(
+                "chromosome {chr}: interval entries must be sorted and unique at entry {k}"
+            ));
+        }
+        if fid as usize >= self.features {
+            return Err(format!(
+                "chromosome {chr}: entry {k} references feature id {fid} out of range"
+            ));
+        }
+        if start >= end || self.length.is_some_and(|length| end > length) {
+            return Err(format!(
+                "chromosome {chr}: entry {k} has invalid interval [{start}, {end})"
+            ));
+        }
+        if max_end < self.previous_max_end {
+            return Err(format!(
+                "chromosome {chr}: prefix max-end decreases at entry {k}"
+            ));
+        }
+        if max_end < end {
+            return Err(format!(
+                "chromosome {chr}: prefix max-end {max_end} is below entry end {end} at entry {k}"
+            ));
+        }
+        self.previous_entry = Some((start, end, fid));
+        self.previous_max_end = max_end;
+        Ok(())
+    }
+
+    fn bin_count(&self, bins: u64, count: u64) -> std::result::Result<(), String> {
+        if bins > count {
+            return Err(format!(
+                "chromosome {}: {bins} bins exceed {count} entries",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
+    fn bin_offset(
+        &self,
+        bin: u64,
+        entry: u64,
+        previous: u64,
+        count: u64,
+    ) -> std::result::Result<(), String> {
+        if entry > count {
+            return Err(format!(
+                "chromosome {}: bin {bin} first-entry index {entry} exceeds {count} entries",
+                self.name,
+            ));
+        }
+        if entry < previous {
+            return Err(format!(
+                "chromosome {}: bin offsets are not nondecreasing at bin {bin}",
+                self.name,
+            ));
+        }
+        Ok(())
+    }
+
+    fn bin_bounds(
+        &self,
+        bin: u64,
+        size: u32,
+        previous_start: Option<u64>,
+        current_start: Option<u64>,
+    ) -> std::result::Result<(), String> {
+        let begin = bin
+            .checked_mul(u64::from(size))
+            .ok_or_else(|| "bin start coordinate overflow".to_owned())?;
+        if previous_start.is_some_and(|start| start >= begin)
+            || current_start.is_some_and(|start| start < begin)
+        {
+            return Err(format!(
+                "chromosome {}: incorrect first-entry offset in bin {bin}",
+                self.name
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Packages normalized index data with the extra sections stored by KCI v1.
@@ -1705,12 +1782,141 @@ impl ValidationScan {
     }
 }
 
+/// Independent buffered section cursors share one seekable input.
+struct SectionStream<'a, S> {
+    source: &'a RefCell<S>,
+    position: u64,
+    end: u64,
+}
+
+impl<S: Read + Seek> Read for SectionStream<'_, S> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let mut source = self.source.borrow_mut();
+        source.seek(SeekFrom::Start(self.position))?;
+        let width = (self.end - self.position).min(bytes.len() as u64) as usize;
+        let count = source.read(&mut bytes[..width])?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+
+fn section_reader<'a, S: Read + Seek>(
+    source: &'a RefCell<S>,
+    section: &RawSection,
+    skip: u64,
+    capacity: usize,
+) -> Reader<'a, BufReader<SectionStream<'a, S>>> {
+    Reader::new(
+        BufReader::with_capacity(
+            capacity,
+            SectionStream {
+                source,
+                position: section.offset + skip,
+                end: section.offset + section.length,
+            },
+        ),
+        section.length - skip,
+    )
+}
+
+fn scan_query_tables<S: Read + Seek>(
+    source: S,
+    sections: &SectionDirectory,
+    buffer_bytes: usize,
+    content: &mut Content,
+) -> std::result::Result<(), String> {
+    let source = RefCell::new(source);
+    let capacity = read_buffer_size(buffer_bytes / 3);
+    let interval_section = &sections[&SEC_INTERVALS];
+    let mut intervals = section_reader(&source, interval_section, 0, capacity);
+    let total = intervals.bounded_count64(INTERVAL_STRIDE)?;
+    if intervals.remaining() != total * INTERVAL_STRIDE {
+        return Err("trailing interval section payload bytes".into());
+    }
+    let mut prefixes = section_reader(&source, &sections[&SEC_CHR_INDEX], 0, capacity);
+    let mut bins = section_reader(&source, &sections[&SEC_BINS], 0, capacity);
+    content.bin_size = bins.u32()?;
+    let prefix_chromosomes = prefixes.bounded_count(16)?;
+    let bin_chromosomes = bins.bounded_count(8)?;
+    if prefix_chromosomes != content.index.chromosomes.len()
+        || bin_chromosomes != prefix_chromosomes
+    {
+        return Err("chromosome-indexed sections disagree on chromosome count".into());
+    }
+    validate_metadata(content)?;
+    let mut next_interval = 0;
+    for chr in &content.index.chromosomes {
+        let mut check = ChromosomeCheck::new(
+            chr,
+            content.feature_id_count,
+            chromosome_length(content, chr)?,
+        );
+        let first = prefixes.u64()?;
+        let count = prefixes.bounded_count64(8)?;
+        let end = first
+            .checked_add(count)
+            .filter(|&end| end <= total)
+            .ok_or_else(|| format!("chromosome {chr}: entry range exceeds {total} entries"))?;
+        if first != next_interval {
+            intervals = section_reader(
+                &source,
+                interval_section,
+                8 + first * INTERVAL_STRIDE,
+                capacity,
+            );
+        }
+        let bin_count = bins.bounded_count64(8)?;
+        check.bin_count(bin_count, count)?;
+        let mut bin = 0;
+        let mut previous_bin = 0;
+        let mut pending = (bin_count != 0).then(|| bins.u64()).transpose()?;
+        for k in first..end {
+            let entry = (intervals.u64()?, intervals.u64()?, intervals.u32()?);
+            let previous_start = check.previous_entry.map(|value| value.0);
+            while pending == Some(k - first) {
+                check.bin_bounds(bin, content.bin_size, previous_start, Some(entry.0))?;
+                previous_bin = k - first;
+                bin += 1;
+                pending = (bin < bin_count).then(|| bins.u64()).transpose()?;
+                if let Some(offset) = pending {
+                    check.bin_offset(bin, offset, previous_bin, count)?;
+                }
+            }
+            check.interval(k, entry, prefixes.u64()?)?;
+        }
+        while let Some(offset) = pending {
+            check.bin_offset(bin, offset, previous_bin, count)?;
+            if offset != count {
+                return Err(format!(
+                    "chromosome {chr}: incorrect first-entry offset in bin {bin}"
+                ));
+            }
+            check.bin_bounds(
+                bin,
+                content.bin_size,
+                check.previous_entry.map(|value| value.0),
+                None,
+            )?;
+            previous_bin = offset;
+            bin += 1;
+            pending = (bin < bin_count).then(|| bins.u64()).transpose()?;
+        }
+        next_interval = end;
+    }
+    if prefixes.remaining() != 0 || bins.remaining() != 0 {
+        return Err("trailing chromosome index or bin section data".into());
+    }
+    Ok(())
+}
+
 fn scan_index(
     mut source: impl Read + Seek,
     header: &Header,
     sections: &SectionDirectory,
     buffer_bytes: usize,
+    decoded_limit_bytes: u64,
 ) -> Result<ValidationScan> {
+    let mut budget = DecodeBudget::new(decoded_limit_bytes);
     let mut scan = ValidationScan::new(header);
     let mut content = Content::default();
     let mut fingerprint = FNV_OFFSET;
@@ -1730,10 +1936,10 @@ fn scan_index(
                 fingerprint: &mut fingerprint,
             },
         );
-        if decode_error.is_none() {
+        if decode_error.is_none() && !matches!(tag, SEC_INTERVALS | SEC_CHR_INDEX | SEC_BINS) {
             decode_error = decode_into(
                 tag,
-                Reader::new(&mut input, section.length),
+                Reader::new(&mut input, section.length).with_budget(&mut budget),
                 &mut content,
                 DecodeFor::Validate,
             )
@@ -1752,7 +1958,15 @@ fn scan_index(
                 .push(format!("section {}: CRC mismatch", section_name(tag)));
         }
     }
-    if let Some(issue) = decode_error.or_else(|| validate_content(&content).err()) {
+    if let Some(required_bytes) = budget.exceeded {
+        return Err(Error::KciMemoryLimit {
+            required_bytes,
+            limit_bytes: budget.limit,
+        });
+    }
+    if let Some(issue) = decode_error
+        .or_else(|| scan_query_tables(source, sections, buffer_bytes, &mut content).err())
+    {
         scan.report.fingerprints_match = false;
         scan.report.issues.push(issue);
         return Ok(scan);
@@ -1786,19 +2000,33 @@ fn scan_index(
 pub fn validate(bytes: &[u8]) -> Result<KciValidationReport> {
     let header = read_header(bytes).map_err(Error::Corrupt)?;
     let scan = match read_directory(bytes, &header) {
-        Ok(sections) => scan_index(Cursor::new(bytes), &header, &sections, 64 * 1024)?,
+        Ok(sections) => scan_index(Cursor::new(bytes), &header, &sections, 64 * 1024, u64::MAX)?,
         Err(issue) => ValidationScan::unreadable_directory(&header, issue),
     };
     Ok(scan.report)
 }
 
-/// Validate a KCI file using a bounded input buffer and decoded index data.
-/// The complete serialized file is never materialized.
+/// Validate a KCI file with a bounded input buffer.
 pub fn validate_file(path: &Path, buffer_bytes: usize) -> Result<KciValidationReport> {
+    validate_file_with_budget(path, buffer_bytes, u64::MAX)
+}
+
+/// Validate a file with a budget for decoded metadata. Query tables are streamed.
+pub fn validate_file_with_budget(
+    path: &Path,
+    buffer_bytes: usize,
+    decoded_limit_bytes: u64,
+) -> Result<KciValidationReport> {
     let (mut source, size) = open_index(path)?;
     let (header, sections) = read_stream_directory(&mut source, size)?;
     let scan = match sections {
-        Ok(sections) => scan_index(source, &header, &sections, buffer_bytes)?,
+        Ok(sections) => scan_index(
+            source,
+            &header,
+            &sections,
+            buffer_bytes,
+            decoded_limit_bytes,
+        )?,
         Err(issue) => ValidationScan::unreadable_directory(&header, issue),
     };
     Ok(scan.report)
@@ -1865,7 +2093,7 @@ pub fn inspect(bytes: &[u8]) -> Result<String> {
     let header = read_header(bytes).map_err(Error::Corrupt)?;
     let sections = read_directory(bytes, &header);
     let scan = match &sections {
-        Ok(sections) => scan_index(Cursor::new(bytes), &header, sections, 64 * 1024)?,
+        Ok(sections) => scan_index(Cursor::new(bytes), &header, sections, 64 * 1024, u64::MAX)?,
         Err(issue) => ValidationScan::unreadable_directory(&header, issue.clone()),
     };
     Ok(describe_index(&header, sections.as_ref(), Some(scan)))
@@ -1874,10 +2102,26 @@ pub fn inspect(bytes: &[u8]) -> Result<String> {
 /// Summarize a file without retaining the serialized bytes. For selective
 /// inspection, `header_only` reads just the header and directory.
 pub fn inspect_file(path: &Path, buffer_bytes: usize, header_only: bool) -> Result<String> {
+    inspect_file_with_budget(path, buffer_bytes, header_only, u64::MAX)
+}
+
+/// Summarize a file with a budget for decoded metadata during validation.
+pub fn inspect_file_with_budget(
+    path: &Path,
+    buffer_bytes: usize,
+    header_only: bool,
+    decoded_limit_bytes: u64,
+) -> Result<String> {
     let (mut source, size) = open_index(path)?;
     let (header, sections) = read_stream_directory(&mut source, size)?;
     let scan = match &sections {
-        Ok(sections) if !header_only => Some(scan_index(source, &header, sections, buffer_bytes)?),
+        Ok(sections) if !header_only => Some(scan_index(
+            source,
+            &header,
+            sections,
+            buffer_bytes,
+            decoded_limit_bytes,
+        )?),
         Ok(_) => None,
         Err(issue) => Some(ValidationScan::unreadable_directory(&header, issue.clone())),
     };
@@ -2372,6 +2616,14 @@ mod tests {
         bytes[crc_offset..crc_offset + 4].copy_from_slice(&crc.to_le_bytes());
         let fingerprint = content_fingerprint_from(&bytes, &sections);
         bytes[20..28].copy_from_slice(&fingerprint.to_le_bytes());
+        let report = validate(&bytes).expect("read structural validation report");
+        assert!(report.all_crc_ok);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.contains("interval entries must be sorted"))
+        );
         let error = load(&bytes).expect_err("unsorted intervals");
         assert!(
             error

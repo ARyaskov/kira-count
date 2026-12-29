@@ -3455,11 +3455,11 @@ fn inspection_and_validation_stream_kci_sections() {
     let (code, _, stderr) = run_cli(&["index", "--annotation", &annotation, "--output", &kci]);
     assert_success(code, &stderr, "KCI build");
 
-    let (code, good, stderr) = run_cli(&["--memory-limit", "13", "inspect", "--index", &kci]);
+    let (code, good, stderr) = run_cli(&["--memory-limit", "1024", "inspect", "--index", &kci]);
     assert_success(code, &stderr, "streamed KCI inspection");
     assert!(good.contains("validation: ok"), "{good}");
     assert!(good.contains("build provenance "), "{good}");
-    let (code, _, stderr) = run_cli(&["--memory-limit", "13", "validate", "--index", &kci]);
+    let (code, _, stderr) = run_cli(&["--memory-limit", "1024", "validate", "--index", &kci]);
     assert_success(code, &stderr, "streamed KCI validation");
 
     let mut bytes = fs::read(&kci).unwrap();
@@ -3482,11 +3482,11 @@ fn inspection_and_validation_stream_kci_sections() {
         "{header}"
     );
     assert!(header.contains("crc not checked"), "{header}");
-    let (code, full, stderr) = run_cli(&["--memory-limit", "13", "inspect", "--index", &kci]);
+    let (code, full, stderr) = run_cli(&["--memory-limit", "1024", "inspect", "--index", &kci]);
     assert_success(code, &stderr, "display KCI corruption");
     assert!(full.contains("build_provenance: CRC mismatch"), "{full}");
     assert!(!full.contains("validation: ok"), "{full}");
-    let (code, _, stderr) = run_cli(&["--memory-limit", "13", "validate", "--index", &kci]);
+    let (code, _, stderr) = run_cli(&["--memory-limit", "1024", "validate", "--index", &kci]);
     assert_ne!(code, 0);
     assert!(
         stderr.contains("build_provenance: CRC mismatch"),
@@ -3749,4 +3749,63 @@ fn chromosome_aliases_cannot_merge_annotation_contigs() {
             assert!(stderr.contains(expected), "{format}: {stderr}");
         }
     }
+}
+
+#[test]
+fn kci_inspection_streams_query_tables_but_enforces_the_metadata_budget() {
+    let temp = TempDir::new("kci-budgeted-validation");
+    let annotation = temp.path().join("large.gtf");
+    let mut contents = String::new();
+    use std::fmt::Write as _;
+    for chromosome in ["chr1", "chr2"] {
+        for i in 0..2_048 {
+            let start = i * 20_000 + 1;
+            writeln!(
+                contents,
+                "{chromosome}\ts\texon\t{start}\t{}\t.\t+\t.\tgene_id \"one\";",
+                start + 4,
+            )
+            .unwrap();
+        }
+    }
+    fs::write(&annotation, contents).unwrap();
+    let kci_path = temp.path().join("large.kci");
+    let kci = path_text(&kci_path);
+    let (code, _, stderr) = run_cli(&[
+        "index",
+        "--annotation",
+        &path_text(&annotation),
+        "--output",
+        &kci,
+    ]);
+    assert_success(code, &stderr, "KCI build");
+    assert!(fs::metadata(&kci_path).unwrap().len() > 100_000);
+    assert!(matches!(
+        kira_count::kci::load_file_with_budget(&kci_path, 1024, 1024),
+        Err(kira_count::error::Error::KciMemoryLimit { .. })
+    ));
+    for command in ["inspect", "validate"] {
+        let (code, stdout, stderr) = run_cli(&["--memory-limit", "1024", command, "--index", &kci]);
+        assert_success(code, &stderr, command);
+        if command == "inspect" {
+            assert!(stdout.contains("validation: ok"), "{stdout}");
+        }
+
+        let (code, _, stderr) = run_cli(&["--memory-limit", "1", command, "--index", &kci]);
+        assert_ne!(code, 0);
+        assert!(
+            stderr.contains("KCI table memory limit exceeded"),
+            "{stderr}"
+        );
+    }
+    let (code, stdout, stderr) = run_cli(&[
+        "--memory-limit",
+        "1",
+        "inspect",
+        "--index",
+        &kci,
+        "--header-only",
+    ]);
+    assert_success(code, &stderr, "header-only inspection");
+    assert!(stdout.contains("validation: not run (header only)"));
 }
