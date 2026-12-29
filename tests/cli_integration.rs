@@ -3353,6 +3353,103 @@ fn gtf_repeated_group_labels_use_an_explicit_policy() {
 }
 
 #[test]
+fn gff3_group_values_are_consistent_across_input_paths() {
+    let temp = TempDir::new("gff3-group-values");
+    let sam = temp.path().join("reads.sam");
+    fs::write(
+        &sam,
+        concat!(
+            "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:x\tLN:20\n",
+            "read1\t0\tx\t1\t60\t3M\t*\t0\t0\tCCC\tIII\n",
+            "read2\t0\tx\t7\t60\t3M\t*\t0\t0\tAAA\tIII\n",
+        ),
+    )
+    .unwrap();
+    let sam = path_text(&sam);
+    let count_args = ["--bam", &sam, "--unit", "alignment", "--assign-all"];
+    for (scenario, first_alias, strict, first, all) in [
+        (
+            "distinct",
+            "Z,A,Z;Alias=A",
+            None,
+            "A,B\t1\nZ\t1\n",
+            "A\t1\nA,B\t1\nZ\t1\n",
+        ),
+        (
+            "repeated",
+            "Z,Z;Alias=Z",
+            Some("A,B\t1\nZ\t1\n"),
+            "A,B\t1\nZ\t1\n",
+            "A,B\t1\nZ\t1\n",
+        ),
+    ] {
+        let source = format!(
+            "##gff-version 3\nx\ttest\texon\t1\t3\t.\t+\t.\tAlias={first_alias}\nx\ttest\texon\t7\t9\t.\t+\t.\tAlias=A%2CB\n"
+        );
+        let gff3 = temp.path().join(format!("{scenario}.gff3"));
+        fs::write(&gff3, &source).unwrap();
+        let annotations = [gff3];
+        #[cfg(feature = "kref")]
+        let annotations = {
+            use kira_reference::{BuildOptions, ReferenceBuilder, annotation::Format};
+
+            let [gff3] = annotations;
+            let kref = temp.path().join(format!("{scenario}.kref"));
+            let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+            builder
+                .add_annotation(source.as_bytes(), Format::Gff3)
+                .unwrap();
+            builder.finish(&kref).unwrap();
+            [gff3, kref]
+        };
+
+        for path in annotations {
+            let annotation = path_text(&path);
+            for (policy, expected) in [
+                ("strict", strict),
+                ("first", Some(first)),
+                ("all", Some(all)),
+            ] {
+                let group_args = ["--group-by", "Alias", "--group-values", policy];
+                let mut direct = vec!["count", "--annotation", &annotation];
+                direct.extend(count_args);
+                direct.extend(group_args);
+                let (code, output, error) = run_cli(&direct);
+                let context = format!("{annotation} with {policy}");
+                if let Some(expected) = expected {
+                    assert_success(code, &error, &context);
+                    assert_eq!(output, expected, "{context}");
+                } else {
+                    assert_ne!(code, 0, "{context}");
+                    assert!(output.is_empty(), "{context}");
+                    assert!(
+                        error.contains("conflicting Alias values")
+                            || error.contains("conflicting `Alias` values"),
+                        "{context}: {error}"
+                    );
+                }
+
+                let index = format!("{annotation}.{policy}.kci");
+                let mut build = vec!["index", "--annotation", &annotation, "--output", &index];
+                build.extend(group_args);
+                let (code, _, error) = run_cli(&build);
+                if let Some(expected) = expected {
+                    assert_success(code, &error, &context);
+                    let mut indexed = vec!["count", "--index", &index];
+                    indexed.extend(count_args);
+                    let (code, output, error) = run_cli(&indexed);
+                    assert_success(code, &error, &context);
+                    assert_eq!(output, expected, "{context}");
+                } else {
+                    assert_ne!(code, 0, "{context}");
+                    assert!(!Path::new(&index).exists(), "{context}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn strict_reference_refuses_text_derived_kci() {
     let temp = TempDir::new("strict-legacy-kci");
     let kci = path_text(&temp.path().join("genes.kci"));

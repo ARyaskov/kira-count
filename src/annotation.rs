@@ -136,12 +136,12 @@ fn validate_group_policy(
         return Ok(());
     }
     match format {
-        AnnotationFormat::Gtf => {}
+        AnnotationFormat::Gtf | AnnotationFormat::Gff3 => {}
         #[cfg(feature = "kref")]
         AnnotationFormat::Kref => {}
         _ => {
             return Err(Error::Config(
-                "group value policies require GTF or KREF".into(),
+                "group value policies require GTF, GFF3 or KREF".into(),
             ));
         }
     }
@@ -179,7 +179,7 @@ pub struct FeatureRecord {
     pub feature_type: String,
     /// Legacy attribute projection (GTF/GFF3), empty for BED, SAF and KREF.
     /// For GTF this exposes the last occurrence of a key. Grouping is resolved
-    /// separately from the complete ordered list of GTF or KREF values.
+    /// separately from the complete ordered list of source values.
     pub attrs: BTreeMap<String, String>,
     /// Covered blocks within `[start, end)`; a single interval except BED12.
     pub blocks: Vec<Interval>,
@@ -300,7 +300,7 @@ pub fn parse(
     )
 }
 
-/// Parse features with an explicit policy for GTF or KREF grouping attributes.
+/// Parse features with an explicit policy for GTF, GFF3 or KREF grouping attributes.
 /// Biological identifiers use the strict policy in all formats.
 pub fn parse_with_group_policy(
     path: &Path,
@@ -464,7 +464,7 @@ fn parse_annotation(
             let lines = read_lines(path)?;
             let records = match format {
                 AnnotationFormat::Gtf => parse_gtf(lines, feature_type, group_by, alias, policy),
-                AnnotationFormat::Gff3 => parse_gff3(lines, feature_type, group_by, alias),
+                AnnotationFormat::Gff3 => parse_gff3(lines, feature_type, group_by, alias, policy),
                 AnnotationFormat::Saf => parse_saf(lines, alias),
                 AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
                     parse_bed(lines, format, feature_type, alias)
@@ -633,11 +633,18 @@ fn percent_decode(text: &str) -> Result<String> {
     String::from_utf8(out).map_err(|_| Error::Format("invalid UTF-8 in GFF3 attribute".into()))
 }
 
-/// GFF3 attribute parser: `key=value;` fields, percent-decoded, with
-/// comma-separated lists joined for storage and split for `Parent`.
-fn parse_gff3_attributes(text: &str) -> Result<(BTreeMap<String, String>, Vec<String>)> {
-    let mut attrs = BTreeMap::new();
-    let mut parents = Vec::new();
+#[derive(Default)]
+struct Gff3Attributes {
+    legacy: BTreeMap<String, String>,
+    grouping: Vec<String>,
+    parents: Vec<String>,
+    ids: Vec<String>,
+}
+
+/// Decode individual list members after splitting so an escaped comma remains
+/// inside its value. Retain source order for grouping and graph identifiers.
+fn parse_gff3_attributes(text: &str, group_by: &str) -> Result<Gff3Attributes> {
+    let mut attributes = Gff3Attributes::default();
     for field in text.split(';') {
         let field = field.trim();
         if field.is_empty() || field == "." {
@@ -657,11 +664,35 @@ fn parse_gff3_attributes(text: &str) -> Result<(BTreeMap<String, String>, Vec<St
             .map(percent_decode)
             .collect::<Result<_>>()?;
         if key == "Parent" {
-            parents.extend(parts.iter().cloned());
+            attributes.parents.extend(parts.iter().cloned());
         }
-        attrs.insert(key, parts.join(","));
+        if key == "ID" {
+            attributes.ids.extend(parts.iter().cloned());
+        }
+        let joined = parts.join(",");
+        if key == group_by {
+            attributes.grouping.extend(parts);
+        }
+        attributes.legacy.insert(key, joined);
     }
-    Ok((attrs, parents))
+    Ok(attributes)
+}
+
+fn strict_gff3_value<'a>(
+    key: &str,
+    values: &'a [String],
+    context: &str,
+) -> Result<Option<&'a str>> {
+    if values.is_empty() {
+        return Ok(None);
+    }
+    select_group_values(
+        key,
+        values.iter().map(String::as_str),
+        GroupValuePolicy::Strict,
+        context,
+    )
+    .map(|values| values.into_iter().next())
 }
 
 fn parse_gtf(
@@ -737,9 +768,11 @@ fn parse_gff3(
     feature_type: &str,
     group_by: &str,
     alias: Option<&AliasMap>,
+    policy: GroupValuePolicy,
 ) -> Result<Vec<FeatureRecord>> {
     let mut resolver = AliasResolver::new(alias);
     let mut all = Vec::new();
+    let mut group_values = Vec::new();
     let mut by_id: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (line_number, line) in lines.lines().enumerate() {
         let line = line?;
@@ -762,13 +795,14 @@ fn parse_gff3(
                 fields[7]
             )));
         }
-        let (attrs, parents) = parse_gff3_attributes(fields[8])?;
-        if let Some(id) = attrs.get("ID") {
-            if id.is_empty() {
-                return Err(Error::Format(format!("{context}: empty ID")));
+        let mut attributes = parse_gff3_attributes(fields[8], group_by)?;
+        if let Some(id) = strict_gff3_value("ID", &attributes.ids, &context)? {
+            by_id.entry(id.to_owned()).or_default().push(all.len());
+            if attributes.ids.len() > 1 {
+                attributes.legacy.insert("ID".into(), id.to_owned());
             }
-            by_id.entry(id.clone()).or_default().push(all.len());
         }
+        group_values.push(attributes.grouping);
         all.push(FeatureRecord {
             group_id: String::new(),
             chr: resolver.resolve(fields[0])?,
@@ -776,14 +810,15 @@ fn parse_gff3(
             end,
             strand,
             feature_type: fields[2].to_string(),
-            attrs,
+            attrs: attributes.legacy,
             blocks: vec![Interval::new(start, end)?],
-            parents,
+            parents: attributes.parents,
         });
     }
 
     let graph = GffGraph {
         records: &all,
+        group_values: &group_values,
         by_id,
     };
     graph.validate()?;
@@ -797,7 +832,15 @@ fn parse_gff3(
         } else if matches!(group_by, "gene_id" | "transcript_id") {
             graph.groups(i, group_by)?
         } else {
-            record.attrs.get(group_by).cloned().into_iter().collect()
+            select_group_values(
+                group_by,
+                group_values[i].iter().map(String::as_str),
+                policy,
+                "GFF3",
+            )?
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
         };
         if ids.is_empty() || ids.iter().any(String::is_empty) {
             return Err(Error::Format(format!(
@@ -819,6 +862,7 @@ fn parse_gff3(
 
 struct GffGraph<'a> {
     records: &'a [FeatureRecord],
+    group_values: &'a [Vec<String>],
     by_id: BTreeMap<String, Vec<usize>>,
 }
 
@@ -894,7 +938,7 @@ impl GffGraph<'_> {
     }
 
     fn groups(&self, index: usize, group_by: &str) -> Result<Vec<String>> {
-        let direct = self.records[index].attrs.get(group_by);
+        let direct = strict_gff3_value(group_by, &self.group_values[index], "GFF3")?;
         let mut visited = BTreeSet::new();
         let mut ids = BTreeSet::new();
         let mut pending = vec![index];
@@ -928,12 +972,10 @@ impl GffGraph<'_> {
                 _ => false,
             };
             if is_target {
-                let id = record
-                    .attrs
-                    .get(group_by)
-                    .or_else(|| record.attrs.get("ID"))
+                let id = strict_gff3_value(group_by, &self.group_values[i], "GFF3")?
+                    .or_else(|| record.attrs.get("ID").map(String::as_str))
                     .ok_or_else(|| Error::Format(format!("GFF3: {kind} ancestor has no ID")))?;
-                ids.insert(id.clone());
+                ids.insert(id.to_owned());
                 continue;
             }
             if i != index && record.parents.is_empty() {
@@ -959,7 +1001,7 @@ impl GffGraph<'_> {
                     "GFF3: feature {group_by} disagrees with its parent graph ({ids:?})"
                 )));
             }
-            ids.insert(label.clone());
+            ids.insert(label.to_owned());
         }
         Ok(ids.into_iter().collect())
     }
@@ -1519,15 +1561,15 @@ mod tests {
     }
 
     #[test]
-    fn gff3_group_by_id_keeps_joined_value() {
+    fn gff3_group_by_id_preserves_escaped_comma() {
         let path = write_fixture(
             "byid.gff3",
-            b"chr2\t.\texon\t1\t5\t.\t+\t.\tID=E1;Parent=P1\n",
+            b"chr2\t.\texon\t1\t5\t.\t+\t.\tID=E%2C1;Parent=P1\n",
         );
         let records =
             parse(Path::new(&path), AnnotationFormat::Gff3, "exon", "ID", None).expect("parse");
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].group_id, "E1");
+        assert_eq!(records[0].group_id, "E,1");
         assert_eq!(records[0].parents, vec!["P1"]);
     }
 
@@ -1702,8 +1744,8 @@ mod tests {
         let attrs = parse_gtf_attributes(r#"gene_id "G1"; note "one;two";"#).unwrap();
         assert_eq!(attrs["note"], ["one;two"]);
         assert!(parse_gtf_attributes(r#"gene_id "G1;"#).is_err());
-        assert!(parse_gff3_attributes("ID=bad%QX").is_err());
-        assert!(parse_gff3_attributes("ID=%FF").is_err());
+        assert!(parse_gff3_attributes("ID=bad%QX", "ID").is_err());
+        assert!(parse_gff3_attributes("ID=%FF", "ID").is_err());
     }
 
     #[test]
