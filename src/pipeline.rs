@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::aggregate::Counter;
 use crate::alignment::{Header, LibraryCheck, Reader};
@@ -379,6 +380,7 @@ pub(crate) fn run_count_with_group_override(
     }
     let mut counters = Vec::with_capacity(params.inputs.len());
     let mut reference_inputs = Vec::with_capacity(params.inputs.len());
+    let counting = Instant::now();
     for (nth, input) in params.inputs.iter().enumerate() {
         progress(
             params,
@@ -473,6 +475,12 @@ pub(crate) fn run_count_with_group_override(
             }
         }
         counters.push(counter);
+    }
+    if params.verbose {
+        progress(
+            params,
+            format!("alignment counting took {:?}", counting.elapsed()),
+        );
     }
     Ok(CountRun {
         feature_ids: index.feature_ids.clone(),
@@ -861,7 +869,22 @@ fn load_features(
         }
         let fingerprint = format!("kci-{:016x}", kci_index.content_fingerprint());
         let provenance = kci_index.provenance().cloned();
+        let load_phases = kci_index.load_phases;
+        let unions = Instant::now();
         let (index, dictionary) = kci_index.into_counting_parts();
+        if params.verbose
+            && let Some(phases) = load_phases
+        {
+            progress(
+                params,
+                format!(
+                    "KCI reading, decoding and checksums took {:?}, structural validation took {:?}, feature unions took {:?}",
+                    phases.read_decode_and_checksums,
+                    phases.structural_validation,
+                    unions.elapsed()
+                ),
+            );
+        }
         return Ok(LoadedFeatures {
             records: Vec::new(),
             index,

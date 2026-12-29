@@ -3662,7 +3662,15 @@ fn counting_enforces_kci_table_budget_independently_of_io_buffer() {
         &stderr,
         "count with room for decoded and derived tables",
     );
-    assert!(stderr.contains("KCI table estimate"));
+    for label in [
+        "KCI table estimate",
+        "reading, decoding and checksums",
+        "structural validation",
+        "feature unions",
+        "alignment counting",
+    ] {
+        assert!(stderr.contains(label), "{label}: {stderr}");
+    }
     let (code, direct, stderr) = run_cli(&[
         "count",
         "--annotation",

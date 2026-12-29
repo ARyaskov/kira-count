@@ -81,6 +81,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::alignment::SequenceIdentity;
 use crate::annotation::{FeatureRecord, ReferenceDictionary, valid_m5};
@@ -1418,6 +1419,13 @@ pub struct KciIndex {
     content_fingerprint: u64,
     params_fingerprint: u64,
     content: Content,
+    pub(crate) load_phases: Option<KciLoadPhases>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KciLoadPhases {
+    pub(crate) read_decode_and_checksums: Duration,
+    pub(crate) structural_validation: Duration,
 }
 
 /// Parses and fully validates a KCI byte stream.
@@ -1474,6 +1482,7 @@ fn checked_index(
         content_fingerprint: header.content_fingerprint,
         params_fingerprint: header.params_fingerprint,
         content,
+        load_phases: None,
     })
 }
 
@@ -1569,9 +1578,9 @@ fn load_buffered(
     buffer_bytes: usize,
     budget: &mut DecodeBudget,
 ) -> Result<KciIndex> {
+    let reading = Instant::now();
     let (header, sections) = read_stream_directory(&mut file, size)?;
     let sections = sections.map_err(Error::Corrupt)?;
-    let mut source = BufReader::with_capacity(read_buffer_size(buffer_bytes), file);
     let mut content = Content::default();
     let mut fingerprint = FNV_OFFSET;
     for tag in BASE_TAGS {
@@ -1583,13 +1592,19 @@ fn load_buffered(
         }
     }
     for (&tag, section) in &sections {
-        source.seek(SeekFrom::Start(section.offset))?;
+        file.seek(SeekFrom::Start(section.offset))?;
         fingerprint_section_header(&mut fingerprint, tag, section.length);
-        let mut input = CheckedRead {
-            inner: &mut source,
-            crc: crc32fast::Hasher::new(),
-            fingerprint: &mut fingerprint,
-        };
+        let mut section_bytes = (&mut file).take(section.length);
+        // Hash the same bytes the parser sees, in chunks instead of one
+        // checksum update for every decoded number.
+        let mut input = BufReader::with_capacity(
+            read_buffer_size(buffer_bytes),
+            CheckedRead {
+                inner: &mut section_bytes,
+                crc: crc32fast::Hasher::new(),
+                fingerprint: &mut fingerprint,
+            },
+        );
         let decoded = decode_into(
             tag,
             Reader::new(&mut input, section.length).with_budget(budget),
@@ -1604,15 +1619,22 @@ fn load_buffered(
         }
         decoded
             .map_err(|error| Error::Corrupt(format!("section {}: {error}", section_name(tag))))?;
-        if input.crc.finalize() != section.crc32 {
+        let checked = input.into_inner();
+        if checked.inner.limit() != 0 || checked.crc.finalize() != section.crc32 {
             return Err(Error::Corrupt(format!(
                 "section {}: CRC mismatch",
                 section_name(tag)
             )));
         }
     }
+    let validation = Instant::now();
     validate_content(&content).map_err(Error::Corrupt)?;
-    checked_index(header, content, fingerprint).map_err(Error::Corrupt)
+    let mut index = checked_index(header, content, fingerprint).map_err(Error::Corrupt)?;
+    index.load_phases = Some(KciLoadPhases {
+        read_decode_and_checksums: validation.duration_since(reading),
+        structural_validation: validation.elapsed(),
+    });
+    Ok(index)
 }
 
 /// Loads a KCI using a read-only mapping when the OS can prove the backing
@@ -1884,11 +1906,11 @@ impl KciIndex {
 
     /// Estimate the extra query data built after decoding the KCI tables.
     /// There can be at most one group per interval. A vector can grow to
-    /// four slots per interval, and coalescing reserves a second vector.
+    /// four slots per interval.
     pub(crate) fn ensure_counting_budget(&self, memory: KciLoadMemory) -> Result<u64> {
         let entries = self.content.index.entries.starts.len() as u64;
         let unions = entries.saturating_mul(
-            5 * size_of::<Interval>() as u64 + map_entry_bytes::<(u32, u32), Vec<Interval>>(),
+            4 * size_of::<Interval>() as u64 + map_entry_bytes::<(u32, u32), Vec<Interval>>(),
         );
         let lengths = (self.n_features() as u64).saturating_mul(size_of::<u64>() as u64);
         let required_bytes = memory

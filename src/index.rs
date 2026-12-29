@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::annotation::FeatureRecord;
 use crate::error::{Error, Result};
-use crate::interval::{Interval, Strand, merge_segments};
+use crate::interval::{Interval, Strand};
 
 /// Sorted block entries grouped by chromosome, with query accelerators.
 #[derive(Debug, Clone, Default)]
@@ -140,18 +140,23 @@ impl FeatureIndex {
         let mut feature_segments: BTreeMap<(u32, u32), Vec<Interval>> = BTreeMap::new();
         for (chr, &(first, count)) in entries.chr_index.iter().enumerate() {
             for index in first as usize..(first + count) as usize {
-                feature_segments
+                let segments = feature_segments
                     .entry((chr as u32, entries.fids[index]))
-                    .or_default()
-                    .push(Interval {
-                        start: entries.starts[index],
-                        end: entries.ends[index],
-                    });
+                    .or_default();
+                let start = entries.starts[index];
+                let end = entries.ends[index];
+                // Entries are ordered by start within the chromosome.
+                if let Some(last) = segments.last_mut()
+                    && start <= last.end
+                {
+                    last.end = last.end.max(end);
+                } else {
+                    segments.push(Interval { start, end });
+                }
             }
         }
         let mut feature_lengths = vec![0u64; feature_ids.len()];
-        for ((_, fid), segments) in &mut feature_segments {
-            merge_segments(segments);
+        for ((_, fid), segments) in &feature_segments {
             for segment in segments {
                 feature_lengths[*fid as usize] =
                     feature_lengths[*fid as usize].saturating_add(segment.len());
@@ -314,6 +319,21 @@ mod tests {
 
     fn iv(start: u64, end: u64) -> Interval {
         Interval::new(start, end).expect("valid interval")
+    }
+
+    #[test]
+    fn coalesces_interleaved_features_in_start_order() {
+        let index = FeatureIndex::build(&[
+            record("A", "chr1", vec![iv(8, 12), iv(20, 25)]),
+            record("A", "chr2", vec![iv(8, 12)]),
+            record("B", "chr1", vec![iv(1, 40)]),
+            record("A", "chr1", vec![iv(0, 8), iv(2, 3)]),
+        ])
+        .unwrap();
+        assert_eq!(index.segments(0, 0), &[iv(0, 12), iv(20, 25)]);
+        assert_eq!(index.segments(0, 1), &[iv(1, 40)]);
+        assert_eq!(index.segments(1, 0), &[iv(8, 12)]);
+        assert_eq!(index.feature_length(0), 21);
     }
 
     #[test]
