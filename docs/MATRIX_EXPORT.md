@@ -23,8 +23,8 @@ reading the next. Preserve coordinate indices when importing column-major data.
 that unit for integer counts and is `weighted-count` for real matrices.
 Older kira-matrix builds that lack fragment and alignment units reject the
 new integer labels. Upgrade the reader together with the producer. The
-low-level array writer lacks the original run settings and emits only basic
-axis metadata. The native `run` command records settings in `config` and
+low-level `write_bulk_bundle` writer labels coverage as unknown. Use
+`write_count_run_bundle` with a complete `CountRun` for checked export. The native `run` command records settings in `config` and
 per-column QC in `samples` in summary.json.
 
 Provide distinct input paths as sample labels. A bundle destination must be

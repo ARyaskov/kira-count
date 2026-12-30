@@ -290,6 +290,28 @@ impl ReferenceCheckReport {
     }
 }
 
+/// Coverage of the requested feature space by the completed count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CountCoverage {
+    /// All selected contigs are in every input dictionary, with no region restriction.
+    Complete,
+    /// A region restriction or a known missing selected contig limits the result.
+    Partial,
+    /// At least one input has no dictionary to establish coverage.
+    Unknown,
+}
+
+impl CountCoverage {
+    /// Stable name used in count metadata.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Result of a counting run: one counter per input, in input order.
 pub struct CountRun {
     /// Actual annotation selection, including inherited KCI settings.
@@ -309,6 +331,9 @@ pub struct CountRun {
     pub(crate) annotation_provenance: Option<kci::BuildProvenance>,
     reference_report: ReferenceCheckReport,
     coverage_gaps: Vec<(String, Vec<String>)>,
+    coverage: CountCoverage,
+    region: Option<String>,
+    pub(crate) samples: Vec<String>,
 }
 
 impl CountRun {
@@ -335,8 +360,8 @@ impl CountRun {
             "feature_type": self.feature_type, "group_by": self.group_by,
             "group_values": self.annotation_provenance.as_ref().map(|p| &p.group_values),
             "annotation_fingerprint": self.fingerprint, "index": params.index, "annotation": params.annotation,
-            "reference": params.reference, "region": params.region, "missing_selected_contigs": self.coverage_gaps,
-            "coverage": if params.region.is_some() || !self.coverage_gaps.is_empty() {"partial"} else {"complete"},
+            "reference": params.reference, "region": self.region, "missing_selected_contigs": self.coverage_gaps,
+            "coverage": self.coverage.name(),
             "counting_unit": params.unit.name(), "seed": params.seed,
             "mode": match params.mode {
                 OverlapMode::Union => "union",
@@ -354,15 +379,26 @@ impl CountRun {
         }))
     }
 
-    /// Reject a whole-assay export when selected references are not covered.
+    /// Whether this result covers the entire selected feature space.
+    pub fn coverage(&self) -> CountCoverage {
+        self.coverage
+    }
+
+    /// Reject a whole-assay export when coverage is partial or unverified.
     pub fn require_complete_coverage(&self) -> Result<()> {
-        if let Some((sample, missing)) = self.coverage_gaps.first() {
-            return Err(Error::Config(format!(
-                "mtx-bundle requires complete coverage; {sample} lacks selected contigs: {}",
-                missing.join(", ")
-            )));
+        if self.coverage == CountCoverage::Complete {
+            return Ok(());
         }
-        Ok(())
+        let reason = if let Some(region) = &self.region {
+            format!("the count is restricted to region {region}")
+        } else if let Some((sample, missing)) = self.coverage_gaps.first() {
+            format!("{sample} lacks selected contigs: {}", missing.join(", "))
+        } else {
+            "an alignment input has no reference dictionary".to_string()
+        };
+        Err(Error::Config(format!(
+            "mtx-bundle requires complete coverage; {reason}"
+        )))
     }
     /// Reference checks performed during this run and the associated evidence.
     pub fn reference_report(&self) -> &ReferenceCheckReport {
@@ -481,6 +517,7 @@ pub fn for_each_count_column(
         progress(params, format!("resolved counting config: {config:?}"));
     }
     let mut coverage_gaps = Vec::new();
+    let mut unknown_coverage = false;
     let mut reference_inputs = Vec::with_capacity(params.inputs.len());
     let counting = Instant::now();
     for (nth, input) in params.inputs.iter().enumerate() {
@@ -531,7 +568,9 @@ pub fn for_each_count_column(
             .filter(|name| !names.contains(name))
             .cloned()
             .collect();
-        if !missing.is_empty() {
+        if names.is_empty() && !index.chromosomes.is_empty() {
+            unknown_coverage = true;
+        } else if !missing.is_empty() {
             coverage_gaps.push((input.name.clone(), missing));
         }
         if let Some(reason) = check.as_ref().and_then(|check| check.warning.as_ref()) {
@@ -602,6 +641,13 @@ pub fn for_each_count_column(
             format!("alignment counting took {:?}", counting.elapsed()),
         );
     }
+    let count_coverage = if params.region.is_some() || !coverage_gaps.is_empty() {
+        CountCoverage::Partial
+    } else if unknown_coverage {
+        CountCoverage::Unknown
+    } else {
+        CountCoverage::Complete
+    };
     Ok(CountRun {
         feature_type,
         group_by,
@@ -612,6 +658,13 @@ pub fn for_each_count_column(
         fingerprint,
         annotation_provenance: provenance,
         coverage_gaps,
+        coverage: count_coverage,
+        region: params.region.clone(),
+        samples: params
+            .inputs
+            .iter()
+            .map(|input| input.name.clone())
+            .collect(),
         reference_report: ReferenceCheckReport {
             verification: dictionary.is_some().then_some(verify),
             source: if params.index.is_some() {

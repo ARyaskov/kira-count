@@ -640,7 +640,9 @@ fn validate_matrix_axes(
 const SAMPLE_COLUMN: &str = "count";
 
 /// Writes a feature-by-sample bundle with the exact matrix axes and value
-/// units. The bundle is compressed and published as a complete directory.
+/// units. Coverage is marked unknown because raw counters carry no evidence
+/// of how much of the feature space was measured. Use [`write_count_run_bundle`]
+/// to publish a verified whole-assay count.
 pub fn write_bulk_bundle(
     dir: &Path,
     feature_ids: &[String],
@@ -654,6 +656,29 @@ pub fn write_bulk_bundle(
             write_mtx_multi(w, feature_ids, samples, counters, fractional)
         })?;
         write_bulk_axes(stage, feature_ids, samples, fractional, None)
+    })
+}
+
+/// Writes a counted cohort only when the run establishes complete coverage.
+pub fn write_count_run_bundle(
+    dir: &Path,
+    run: &crate::pipeline::CountRun,
+    fractional: bool,
+) -> Result<()> {
+    run.require_complete_coverage()?;
+    let counters: Vec<_> = run.counters.iter().collect();
+    validate_matrix_axes(&run.feature_ids, &run.samples, &counters, fractional)?;
+    publish_matrix_bundle(dir, |stage| {
+        write_compressed(&stage.join("matrix.mtx.gz"), true, |w| {
+            write_mtx_multi(w, &run.feature_ids, &run.samples, &counters, fractional)
+        })?;
+        write_bulk_axes(
+            stage,
+            &run.feature_ids,
+            &run.samples,
+            fractional,
+            Some(serde_json::json!({ "coverage": run.coverage().name() })),
+        )
     })
 }
 
@@ -777,6 +802,7 @@ fn write_bulk_axes(
         "rows": "features",
         "columns": "samples",
         "shape": [feature_ids.len(), samples.len()],
+        "coverage": "unknown",
         "matrix_field": if fractional { "real" } else { "integer" },
         "value_units": if fractional { "weighted_assignments" } else { "integer_assignments" }
     });
