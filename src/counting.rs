@@ -774,7 +774,8 @@ pub(crate) fn assign_with_scratch(
         candidates,
         cfg,
         stats,
-        &fragment.qname,
+        fragment,
+        header,
         Multiplicity {
             nh: nh_effective,
             multimapping,
@@ -1153,7 +1154,8 @@ fn weight_candidates(
     candidates: Vec<(u32, u64)>,
     cfg: &CountingConfig,
     stats: &mut Stats,
-    qname: &str,
+    fragment: &Fragment,
+    header: &Header,
     multiplicity: Multiplicity,
 ) -> Assignment {
     let Multiplicity {
@@ -1191,7 +1193,13 @@ fn weight_candidates(
     let contributions: Vec<_> = match assignment {
         FeatureAssignmentPolicy::None if ambiguous => Vec::new(),
         FeatureAssignmentPolicy::Random => {
-            let picked = random_pick(qname, cfg.seed, candidates.len());
+            let picked = random_pick(
+                fragment,
+                header,
+                cfg.seed,
+                candidates.len(),
+                stats.total_units,
+            );
             vec![(candidates[picked].0, weight)]
         }
         _ => candidates.iter().map(|(fid, _)| (*fid, weight)).collect(),
@@ -1288,10 +1296,27 @@ fn orientation_ok(record: &AlignmentRecord, feature: Strand, protocol: Strandedn
     flags.reverse() == expected_reverse
 }
 
-/// Deterministic index pick from (seed, qname) via SplitMix64; no external
-/// dependency.
-fn random_pick(qname: &str, seed: u64, n: usize) -> usize {
-    let mut state = seed ^ fnv1a(qname.as_bytes());
+/// Hash the logical unit independently of mate order, worker scheduling
+/// and the numeric order of the reference dictionary.
+fn random_pick(fragment: &Fragment, header: &Header, seed: u64, n: usize, ordinal: u64) -> usize {
+    let mut state = seed ^ fnv1a(fragment.qname.as_bytes());
+    if fragment.qname == "*" {
+        // Direct calls to assign() do not pass through the input reader.
+        state ^= ordinal;
+    }
+    for r in &fragment.records {
+        let mut key = r.pos.unwrap_or(u64::MAX);
+        key ^= u64::from(r.flag & 0xc0) << 48;
+        // Hit indices may be synthesized in encounter order.
+        key ^= u64::from(r.flag & 0x910) << 32;
+        if let Some(rg) = &r.rg {
+            key ^= fnv1a(rg.as_bytes()).rotate_left(7);
+        }
+        if let Some(name) = r.ref_id.and_then(|id| header.ref_names.get(id as usize)) {
+            key ^= fnv1a(name.as_bytes()).rotate_left(31);
+        }
+        state = state.wrapping_add(splitmix64(&mut key));
+    }
     let value = splitmix64(&mut state);
     (value % n as u64) as usize
 }

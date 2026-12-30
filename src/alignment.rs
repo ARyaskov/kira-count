@@ -292,6 +292,7 @@ pub struct Reader {
     sam_ref_index: HashMap<String, u32>,
     library_check: LibraryCheck,
     seen_paired: bool,
+    anonymous_ordinal: Option<u64>,
     io_threads: usize,
 }
 
@@ -524,6 +525,7 @@ impl Reader {
                     sam_ref_index: HashMap::new(),
                     library_check: LibraryCheck::Any,
                     seen_paired: false,
+                    anonymous_ordinal: None,
                     io_threads,
                 })
             }
@@ -577,6 +579,7 @@ impl Reader {
                     sam_ref_index,
                     library_check: LibraryCheck::Any,
                     seen_paired: false,
+                    anonymous_ordinal: None,
                     io_threads: 0,
                 })
             }
@@ -662,6 +665,7 @@ impl Reader {
             sam_ref_index: HashMap::new(),
             library_check: LibraryCheck::Any,
             seen_paired: false,
+            anonymous_ordinal: None,
             io_threads: 0,
         })
     }
@@ -683,6 +687,7 @@ impl Reader {
             sam_ref_index: HashMap::new(),
             library_check: LibraryCheck::Any,
             seen_paired: false,
+            anonymous_ordinal: None,
             io_threads: 0,
         })
     }
@@ -738,7 +743,7 @@ impl Reader {
             }
             return Ok(None);
         };
-        let record = match raw {
+        let mut record = match raw {
             RawRecord::Sam(line) => {
                 let (record, unknown) = parse_sam_line(&line, &self.sam_ref_index)?;
                 for name in unknown {
@@ -763,7 +768,20 @@ impl Reader {
             }
             self.seen_paired = true;
         }
+        // Supply the occurrence before grouping or dispatch to workers.
+        // SOH is outside SAM's printable QNAME alphabet.
+        if let Some(ordinal) = self.anonymous_ordinal.as_mut()
+            && record.qname == "*"
+            && !SamFlags(record.flag).paired()
+        {
+            *ordinal += 1;
+            record.qname = format!("\x01{ordinal}");
+        }
         Ok(Some(record))
+    }
+
+    pub(crate) fn distinguish_anonymous_reads(&mut self) {
+        self.anonymous_ordinal = Some(0);
     }
 
     /// Configures library validation before processing records.

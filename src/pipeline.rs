@@ -799,6 +799,11 @@ pub(crate) fn count_reader(
         progress(params, "warning: alignment and annotation have no shared reference names; check the assembly and --alias-map".to_owned());
     }
     reader.set_library_check(params.library_check);
+    if config.resolved_policy().assignment == crate::counting::FeatureAssignmentPolicy::Random
+        || config.nonunique == NonUnique::Random
+    {
+        reader.distinguish_anonymous_reads();
+    }
     let header = reader.header.clone();
     let budget = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
     let (counting_threads, max_buffer, batch_bytes) = work_budget(

@@ -97,7 +97,9 @@ special counter (HTSeq names):
     * multimapping with `--nonunique none` → `__alignment_not_unique`;
     * more than one distinct feature without `-O` → `__ambiguous` (HTSeq semantics);
     * `--nonunique random` picks exactly one candidate deterministically
-      (SplitMix64 seeded from `--seed` and the QNAME);
+      (SplitMix64 with the seed, QNAME, read group, end and locus geometry).
+      Anonymous reads use occurrence numbers assigned before grouping,
+      so a fixed input is reproducible across thread counts.
     * `--nonunique all` counts every hit at full weight;
     * `--nonunique fraction` or `--fraction` splits the weight fractionally (below).
 
