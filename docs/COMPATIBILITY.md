@@ -1,13 +1,14 @@
 # Compatibility
 
-This document maps `kira-count` 0.1.0 behavior, feature by feature, against the
+This document maps `kira-count` 0.1.1 working-tree behavior, feature by feature, against the
 reference tools whose documented defaults its profiles mirror.
 
 ## Reproducible differential checks
 
 Build the default features and run the following commands with the reference
 versions in the differential CI job. Only small, explicitly constructed
-fixtures are covered. A passing run checks 45 table or geometry comparisons.
+fixtures are covered. A passing run checks 132 table or geometry comparisons.
+See [real-data validation](VALIDATION.md) for the independent panels.
 
 ```sh
 cargo build --locked
@@ -66,7 +67,7 @@ python scripts/differential/reference_suite.py --kira-bin target/debug/kira-coun
 | `-t exon`, `-i gene_id` | `--feature-type exon`, `--group-by gene_id` defaults | CLI | |
 | `-r pos` / `name` | Same flags and `name` default as HTSeq 2.0.5 | PARTIAL | `-r name` validates contiguous QNAME groups within the memory budget and retries an improperly grouped file with external collation. Stdin requires `-r pos` if the groups are noncontiguous. Exact validation spills names to disk when necessary. |
 | alignment files first, annotation LAST positional | same positional convention | CLI | |
-| `--nonunique none/all/fraction` | `none` / `all` / `fraction`, same meaning | EXACT semantic | plus an extra deterministic seeded pick mode not in HTSeq |
+| `--nonunique none/all/fraction` | `none` / `all` / `fraction`, same meaning | EXACT semantic | the random policy uses a reproducible Kira seed |
 | HTSeq default: don't count multimappers | `NonUnique::None` is the `htseq` profile default | EXACT semantic | a missing `NH` tag is never treated as a confirmed unique alignment |
 | paired-end fragments count once | paired libraries count fragments (`unit = fragment`), single-end counts reads | EXACT semantic | |
 | five special counters `__no_feature`, `__ambiguous`, `__too_low_aQual`, `__not_aligned`, `__alignment_not_unique` | emitted in this fixed order after sorted feature rows | OUTPUT format | missing counters are printed as 0, as HTSeq does |

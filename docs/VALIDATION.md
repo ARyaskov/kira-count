@@ -54,6 +54,61 @@ reader at `602b271` read six bulk exports from the airway inputs. All eight
 column sums matched independently summed coordinates within 1e-7 for read,
 fragment and alignment units, both integer and weighted.
 
+## Stranded counts, format changes and a second organism
+
+The extended run used 514,028 alignment records in ten original BAM files.
+Re-encoded files and repeated parameter combinations are excluded from that
+total. The airway inputs are listed above. For the second panel, place
+`untreated1_chr4.bam`, `untreated3_chr4.bam` and `dm3_chr4.fa` from
+[pasillaBamSubset](https://github.com/bioc/pasillaBamSubset/tree/devel/inst/extdata)
+and [UCSC dm3 refGene](https://hgdownload.soe.ucsc.edu/goldenPath/dm3/database/refGene.txt.gz)
+in one directory. The pasilla script checks all four SHA-256 digests and
+converts chr4 exon starts to one-based GTF coordinates. It groups exons
+by gene symbol, yielding 106 rows. An updated UCSC dump may differ from the
+pinned file.
+
+```sh
+python3 scripts/differential/expanded.py --data /path/to/airway --kira-bin target/release/kira-count
+python3 scripts/differential/real_pasilla.py --data /path/to/pasilla --kira-bin target/release/kira-count
+python3 scripts/differential/check_matrix_roundtrip.py --matrix-bin /path/to/kira-matrix --source /path/to/bundle
+```
+
+The release build agreed exactly with each reference on the following panels.
+Each row gives the sum across all genes and samples after cell-wise comparison.
+
+| Input and reference | Unstranded | Forward | Reverse |
+| --- | ---: | ---: | ---: |
+| airway, featureCounts 2.1.1 paired fragments | 62,677 | 34,100 | 34,282 |
+| airway, HTSeq 2.0.5 paired, position order | 60,160 | 34,089 | 34,279 |
+| pasilla untreated1, featureCounts 2.1.1 single reads | 144,038 | 74,911 | 74,120 |
+| pasilla untreated3, featureCounts 2.1.1 paired fragments | 61,212 | 32,179 | 30,924 |
+
+For featureCounts we checked exon metadata, merged lengths and all 14
+summary rows. Only four summary rows had nonzero values in the stranded
+airway runs. HTSeq comparisons include the five special counters in sample
+argument order. The pasilla paired input exposed an initial forward-strand
+deficit of 20 assignments across 14 genes. Checking the strand of each mate
+before voting restored agreement. The two assignment paths now have a
+regression case with both ends on the same strand.
+
+The independent pysam 0.24.1 block calculation agreed with native alignment
+counts for all three panels, including 144,038 and 114,486 assignments on
+the two pasilla inputs. Reference-backed CRAM reproduced both pasilla BAM
+tables after verifying that every alignment and mapped mate was on chr4.
+On airway, native alignment and fragment tables survived sample reversal,
+one versus four workers, name-sorted BAM and SAM, and reference-free CRAM.
+
+The local kira-matrix build at `ab10ef5` read integer airway bundles for
+fragments, reads and alignments. Each pseudobulk run used eight single-sample
+groups in reverse order. The comparison checked every value of the 20 by 8
+matrix, row and sample identity, and metadata. A one-cell mutation failed
+the comparison. A separate generated-reference test used kira-ls-aligner
+at `d891e3b` with SAM, BAM and CRAM and rejected a mismatched reference.
+The synthetic reference suite passed 132 comparisons again.
+
+These subsets test agreement under the stated settings. They cannot
+establish biological ground truth or predict full-library resource usage.
+
 ## Earlier local validation
 
 The local host was macOS on ARM64. Both default-enabled and disabled HTS

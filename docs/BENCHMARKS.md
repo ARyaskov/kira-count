@@ -39,3 +39,27 @@ workload. Its reported rate excludes real input decoding and is unsuitable
 for estimating end-to-end RNA-seq throughput. Compare complete pipelines on
 identical inputs and include wall time, CPU time, peak memory, temporary
 storage, thread count and output equivalence.
+
+## Paired airway comparison after collation and output changes
+
+Both builds used the locked release profile with all features on macOS ARM64.
+The baseline was `f7f3991`. The candidate includes the paired union and
+cohort output changes. Each invocation used the eight BAM files and GTF
+from [validation](VALIDATION.md) with `featurecounts -p --countReadPairs`.
+The count tables and summaries matched byte for byte after removing comment
+lines and normalizing line endings. The values below are medians of three
+processes per configuration. The middle trial reversed the execution order.
+Wall time includes process startup. CPU is user plus system time. Peak RSS
+comes from the child process resource usage returned by wait4.
+
+| Threads | Wall s before | Wall s after | CPU s before | CPU s after | Peak MiB before | Peak MiB after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.545 | 0.338 | 0.448 | 0.364 | 28.86 | 30.92 |
+| 4 | 0.342 | 0.314 | 0.514 | 0.376 | 29.81 | 30.80 |
+| 8 | 0.300 | 0.308 | 0.521 | 0.371 | 36.58 | 37.83 |
+
+The host had concurrent activity. The one-thread baseline wall time ranged
+from 0.314 to 0.791 seconds. Median CPU time declined at all three settings.
+Median peak RSS rose slightly, and wall time at eight threads rose slightly.
+This 20-row panel cannot demonstrate the memory effect of staging large
+cohorts. Temporary disk usage was not measured in these runs.
