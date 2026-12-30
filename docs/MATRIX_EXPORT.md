@@ -65,3 +65,11 @@ the original feature_type field. The matching kira-matrix reader preserves
 these distinctions and provides `read_complete` to require explicit coverage.
 Legacy input without a coverage declaration keeps its unknown observation
 counts when regrouped.
+
+## Unverified counters
+
+The raw `write_bulk_bundle` API cannot establish whole-assay coverage.
+Its schema 1 metadata declares `coverage=unknown`. The matching
+kira-matrix `CountBundle::read` accepts this declaration and preserves the
+uncertainty. `read_complete` requires explicit complete coverage. Both
+axes require unique labels with at least one non-whitespace character.

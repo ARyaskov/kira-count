@@ -598,7 +598,7 @@ fn validate_labels(feature_ids: &[String], columns: &[String]) -> Result<()> {
     for (axis, labels) in [("feature", feature_ids), ("column", columns)] {
         let mut seen = BTreeSet::new();
         if labels.iter().any(|label| {
-            label.is_empty() || label.contains(['\t', '\n', '\r']) || !seen.insert(label)
+            label.trim().is_empty() || label.contains(['\t', '\n', '\r']) || !seen.insert(label)
         }) {
             return Err(Error::Config(format!(
                 "invalid or duplicate matrix {axis} label"
