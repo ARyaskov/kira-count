@@ -296,9 +296,20 @@ pub struct CountRun {
     pub fingerprint: String,
     pub(crate) annotation_provenance: Option<kci::BuildProvenance>,
     reference_report: ReferenceCheckReport,
+    coverage_gaps: Vec<(String, Vec<String>)>,
 }
 
 impl CountRun {
+    /// Reject a whole-assay export when selected references are not covered.
+    pub fn require_complete_coverage(&self) -> Result<()> {
+        if let Some((sample, missing)) = self.coverage_gaps.first() {
+            return Err(Error::Config(format!(
+                "mtx-bundle requires complete coverage; {sample} lacks selected contigs: {}",
+                missing.join(", ")
+            )));
+        }
+        Ok(())
+    }
     /// Reference checks performed during this run and the associated evidence.
     pub fn reference_report(&self) -> &ReferenceCheckReport {
         &self.reference_report
@@ -396,6 +407,7 @@ pub fn run_count_with_group_requirement(
         progress(params, format!("resolved counting config: {config:?}"));
     }
     let mut counters = Vec::with_capacity(params.inputs.len());
+    let mut coverage_gaps = Vec::new();
     let mut reference_inputs = Vec::with_capacity(params.inputs.len());
     let counting = Instant::now();
     for (nth, input) in params.inputs.iter().enumerate() {
@@ -439,6 +451,16 @@ pub fn run_count_with_group_requirement(
             Ok((reader, check))
         };
         let (reader, check) = open_input()?;
+        let names: std::collections::HashSet<_> = reader.header.ref_names.iter().collect();
+        let missing: Vec<_> = index
+            .chromosomes
+            .iter()
+            .filter(|name| !names.contains(name))
+            .cloned()
+            .collect();
+        if !missing.is_empty() {
+            coverage_gaps.push((input.name.clone(), missing));
+        }
         if let Some(reason) = check.as_ref().and_then(|check| check.warning.as_ref()) {
             progress(params, format!("warning: {reason}"));
         }
@@ -515,6 +537,7 @@ pub fn run_count_with_group_requirement(
         counters,
         fingerprint,
         annotation_provenance: provenance,
+        coverage_gaps,
         reference_report: ReferenceCheckReport {
             verification: dictionary.is_some().then_some(verify),
             source: if params.index.is_some() {

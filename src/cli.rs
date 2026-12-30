@@ -684,6 +684,11 @@ fn cmd_count(
     if out_format == OutFormatArg::MtxBundle && output.is_none() {
         return Err(Error::Config("mtx-bundle requires --output DIR".into()));
     }
+    if out_format == OutFormatArg::MtxBundle && args.region.is_some() {
+        return Err(Error::Config(
+            "mtx-bundle requires complete coverage; use run or mtx for --region".into(),
+        ));
+    }
     let params = count_params(args, None, globals)?;
     let run = run_count_with_group_requirement(
         &params,
@@ -697,6 +702,7 @@ fn cmd_count(
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let fractional = output_fractional(&params.filters, params.nonunique);
     if out_format == OutFormatArg::MtxBundle {
+        run.require_complete_coverage()?;
         return write_bulk_bundle(
             output.expect("bundle destination checked above"),
             &run.feature_ids,
