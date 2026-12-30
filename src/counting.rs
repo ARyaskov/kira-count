@@ -284,6 +284,14 @@ pub const SCALE: i128 = 1_000_000_000;
 pub struct Stats {
     /// Raw alignment records observed.
     pub total_records: u64,
+    /// Observed (QNAME, RG) templates and distinct read ends. Unavailable
+    /// for record-wise counting, which does not collate input.
+    pub templates: Option<u64>,
+    pub read_ends: Option<u64>,
+    /// Units that reached feature lookup, including those without hits.
+    pub eligible_units: u64,
+    /// Positive contributions before per-feature accumulation.
+    pub feature_assignments: u64,
     /// Counting units processed.
     pub total_units: u64,
     /// Units assigned to at least one feature.
@@ -332,6 +340,16 @@ pub struct Stats {
 impl Stats {
     /// Adds another pass's counters into this one (thread merge).
     pub fn merge(&mut self, other: &Stats) {
+        for (total, add) in [
+            (&mut self.templates, other.templates),
+            (&mut self.read_ends, other.read_ends),
+        ] {
+            if let Some(n) = add {
+                *total.get_or_insert(0) += n;
+            }
+        }
+        self.eligible_units += other.eligible_units;
+        self.feature_assignments += other.feature_assignments;
         self.total_records += other.total_records;
         self.total_units += other.total_units;
         self.assigned += other.assigned;
@@ -370,7 +388,14 @@ pub fn assign(
     stats: &mut Stats,
 ) -> Assignment {
     let mut scratch = AssignmentScratch::new(index, header);
-    assign_with_scratch(fragment, index, header, cfg, stats, &mut scratch)
+    assign_with_scratch(
+        fragment,
+        index,
+        header,
+        CountingPlan::new(cfg),
+        stats,
+        &mut scratch,
+    )
 }
 
 /// Effective, independent decisions used by assignment and output writers.
@@ -473,6 +498,36 @@ impl CountingConfig {
     }
 }
 
+/// Immutable per-run decisions shared by the producer and all counting workers.
+/// Raw options are resolved outside the record loop.
+#[derive(Clone, Copy)]
+pub(crate) struct CountingPlan<'a> {
+    pub config: &'a CountingConfig,
+    pub policy: ResolvedPolicy,
+    pub require_nh: bool,
+    pub strict_loci: bool,
+}
+
+impl<'a> CountingPlan<'a> {
+    pub fn new(config: &'a CountingConfig) -> Self {
+        let policy = config.resolved_policy();
+        let strict_loci = policy.mapping == MultimappingPolicy::Loci;
+        let require_nh = strict_loci
+            || config.filters.missing_nh == MissingNhPolicy::Error
+            || (config.native_fractional() && config.filters.missing_nh == MissingNhPolicy::Detect);
+        Self {
+            config,
+            policy,
+            require_nh,
+            strict_loci,
+        }
+    }
+
+    pub fn rejects_multimapping(self) -> bool {
+        self.policy.mapping == MultimappingPolicy::None
+    }
+}
+
 /// Worker-local reusable query buffers and header-to-index reference mapping.
 pub(crate) struct AssignmentScratch {
     references: Vec<Option<u32>>,
@@ -500,10 +555,11 @@ pub(crate) fn assign_with_scratch(
     fragment: &Fragment,
     index: &FeatureIndex,
     header: &Header,
-    cfg: &CountingConfig,
+    plan: CountingPlan<'_>,
     stats: &mut Stats,
     scratch: &mut AssignmentScratch,
 ) -> Assignment {
+    let cfg = plan.config;
     let filters = &cfg.filters;
     stats.total_records += fragment.records.len() as u64;
     stats.total_units += 1;
@@ -564,7 +620,9 @@ pub(crate) fn assign_with_scratch(
         } else if filters.skip_duplicate && mapped.iter().any(|r| SamFlags(r.flag).duplicate()) {
             stats.duplicate += 1;
             Some(AssignmentStatus::Filtered)
-        } else if mapping_rejected(cfg) && mapped.iter().any(|r| r.nh.is_some_and(|nh| nh > 1)) {
+        } else if plan.rejects_multimapping()
+            && mapped.iter().any(|r| r.nh.is_some_and(|nh| nh > 1))
+        {
             stats.multimapping += 1;
             stats.alignment_not_unique += 1;
             Some(AssignmentStatus::AlignmentNotUnique)
@@ -606,7 +664,10 @@ pub(crate) fn assign_with_scratch(
                 // exclusion (readSummary.c), so under the featureCounts
                 // profile a dropped secondary record with NH>1 is
                 // `Unassigned_MultiMapping`, not `Unassigned_Secondary`.
-                if !cfg.htseq_accounting && mapping_rejected(cfg) && r.nh.is_some_and(|nh| nh > 1) {
+                if !cfg.htseq_accounting
+                    && plan.rejects_multimapping()
+                    && r.nh.is_some_and(|nh| nh > 1)
+                {
                     dropped_multimapping += 1;
                 } else {
                     dropped_secondary += 1;
@@ -666,7 +727,7 @@ pub(crate) fn assign_with_scratch(
         if multimapping {
             stats.multimapping += 1;
             stats.alignment_not_unique += 1;
-            if mapping_rejected(cfg) {
+            if plan.rejects_multimapping() {
                 return Assignment {
                     status: AssignmentStatus::AlignmentNotUnique,
                     contributions: Vec::new(),
@@ -719,7 +780,7 @@ pub(crate) fn assign_with_scratch(
             // `Unassigned_MultiMapping` even when nothing overlaps it, so
             // classify it here instead of falling through to the
             // no-feature early return.
-            if mapping_rejected(cfg) {
+            if plan.rejects_multimapping() {
                 stats.alignment_not_unique += 1;
                 return Assignment {
                     status: AssignmentStatus::AlignmentNotUnique,
@@ -759,6 +820,7 @@ pub(crate) fn assign_with_scratch(
         };
     }
 
+    stats.eligible_units += 1;
     let previous_overlap_length = stats.overlap_length;
     let candidates = overlap_candidates(&kept, index, header, cfg, stats, &fragment.qname, scratch);
     if candidates.is_empty() {
@@ -774,7 +836,7 @@ pub(crate) fn assign_with_scratch(
 
     weight_candidates(
         candidates,
-        cfg,
+        plan,
         stats,
         fragment,
         header,
@@ -1154,7 +1216,7 @@ struct Multiplicity {
 /// Apply the resolved assignment and mapping policies to eligible features.
 fn weight_candidates(
     candidates: Vec<(u32, u64)>,
-    cfg: &CountingConfig,
+    plan: CountingPlan<'_>,
     stats: &mut Stats,
     fragment: &Fragment,
     header: &Header,
@@ -1167,7 +1229,8 @@ fn weight_candidates(
     } = multiplicity;
     // 9. distinct meta-features only (fids already deduplicated).
 
-    let policy = cfg.resolved_policy();
+    let cfg = plan.config;
+    let policy = plan.policy;
     let ambiguous = candidates.len() > 1;
     let report = ambiguous
         && (policy.assignment == FeatureAssignmentPolicy::None || policy.report_ambiguous);
@@ -1209,6 +1272,11 @@ fn weight_candidates(
     if SCALE % divisor != 0 {
         stats.rounding_loss_upper_bound += contributions.len() as u64;
     }
+    stats.feature_assignments += if weight > 0 {
+        contributions.len() as u64
+    } else {
+        0
+    };
     stats.assigned += u64::from(!contributions.is_empty() && weight > 0);
     Assignment {
         status: if contributions.is_empty() || (report && policy.ambiguous_status) {
@@ -1269,10 +1337,6 @@ pub(crate) fn cross_reference_pair(records: &[&AlignmentRecord]) -> bool {
     mapped
         .next()
         .is_some_and(|first| mapped.any(|other| other != first))
-}
-
-pub(crate) fn mapping_rejected(cfg: &CountingConfig) -> bool {
-    cfg.resolved_policy().mapping == MultimappingPolicy::None
 }
 
 /// Whether one record's strand is consistent with a feature under a

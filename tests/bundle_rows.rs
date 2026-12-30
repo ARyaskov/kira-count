@@ -52,6 +52,11 @@ fn direct_and_indexed_bundles_distinguish_annotation_and_matrix_row_types() {
             assert!(counted.status.success(), "{counted:?}");
             let meta: serde_json::Value =
                 serde_json::from_slice(&fs::read(bundle.join("metadata.json")).unwrap()).unwrap();
+            let qc: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(bundle.join("sample_qc.jsonl")).unwrap())
+                    .unwrap();
+            assert_eq!(qc["templates"], serde_json::Value::Null);
+            assert_eq!(qc["feature_assignments"], 1);
             assert_eq!(meta["feature_type"], "exon");
             assert_eq!(meta["annotation_feature_type"], "exon");
             assert_eq!(meta["group_by"], group_by);

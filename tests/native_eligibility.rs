@@ -216,3 +216,25 @@ fn cli_group_quota_does_not_block_record_streaming() {
         "G1\t2\nG2\t0\n",
     );
 }
+
+#[test]
+fn invalid_counting_plans_fail_before_opening_alignments() {
+    for (args, reason) in [
+        (
+            &["--min-fragment-len", "500", "--max-fragment-len", "100"][..],
+            "minimum fragment length",
+        ),
+        (&["--bam", "-"][..], "stdin may only be used once"),
+        (
+            &["--multimapping", "fractional", "--supplementary", "score"][..],
+            "supplementary",
+        ),
+    ] {
+        let out = count("", args);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{out:?}"
+        );
+    }
+}

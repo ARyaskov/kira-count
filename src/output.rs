@@ -1063,6 +1063,8 @@ pub(crate) fn stream_bulk_bundle(
 pub(crate) fn sample_qc(name: &str, counter: &Counter) -> serde_json::Value {
     let s = &counter.stats;
     serde_json::json!({
+        "templates":s.templates, "read_ends":s.read_ends,
+        "eligible_units":s.eligible_units, "feature_assignments":s.feature_assignments,
         "sample": name, "total_records": s.total_records, "total_units": s.total_units,
         "assigned": s.assigned, "assigned_weight": fmt_fixed(counter.total_assigned()),
         "unassigned": s.total_units.saturating_sub(s.assigned), "ambiguous": s.ambiguous,

@@ -1257,6 +1257,13 @@ fn count_params(
             "--frac-overlap must be within 0.0..=1.0, got {fraction}"
         )));
     }
+    if args.multimapping == Some(MultimappingPolicy::Fractional)
+        && args.supplementary == Some(RecordPolicy::Score)
+    {
+        return Err(Error::Config(
+            "fractional mapping cannot score supplementary segments".into(),
+        ));
+    }
     let filters = Filters {
         collation: globals.collation,
         min_mapq: args.min_mapq,

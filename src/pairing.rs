@@ -702,11 +702,12 @@ fn reconcile_hits(records: &mut [AlignmentRecord], config: &CountingConfig) -> R
 
 /// Expand a QNAME bucket into independently countable units. A read group
 /// scopes the template, and paired ends remain distinct in native read mode.
-pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Result<Vec<Fragment>> {
-    if config.filters.missing_nh == MissingNhPolicy::Error
-        || (config.native_fractional() && config.filters.missing_nh == MissingNhPolicy::Detect)
-        || config.filters.multimapping_policy == Some(MultimappingPolicy::Loci)
-    {
+pub(crate) fn assemble_units(
+    fragment: Fragment,
+    plan: crate::counting::CountingPlan<'_>,
+) -> Result<Vec<Fragment>> {
+    let config = plan.config;
+    if plan.require_nh {
         for record in &fragment.records {
             if config.native_fractional()
                 && config.needs_locus(record)
@@ -726,7 +727,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
             }
         }
     }
-    if config.filters.multimapping_policy == Some(MultimappingPolicy::Loci) {
+    if plan.strict_loci {
         for record in &fragment.records {
             if config.needs_locus(record)
                 && !(config.unit == CountingUnit::Fragment && SamFlags(record.flag).paired())
@@ -775,7 +776,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
     for (_, mut records) in buckets {
         if config.unit == CountingUnit::Fragment {
             reconcile_hits(&mut records, config)?;
-            if config.filters.multimapping_policy == Some(MultimappingPolicy::Loci)
+            if plan.strict_loci
                 && records.iter().any(|r| {
                     config.needs_locus(r)
                         && r.nh.is_some_and(|n| n > 1)
@@ -811,7 +812,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
         // even when the producer did not report a numerical multiplicity.
         // Keep the evidence in the template until eligibility is known.
         if config.filters.missing_nh == MissingNhPolicy::Detect
-            && crate::counting::mapping_rejected(config)
+            && plan.rejects_multimapping()
             && records.iter().any(|r| r.nh.is_none())
             && records.iter().any(|r| SamFlags(r.flag).secondary())
         {
@@ -834,7 +835,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
             continue;
         }
         let is_paired = records.iter().any(|record| SamFlags(record.flag).paired());
-        if config.filters.multimapping_policy == Some(MultimappingPolicy::Loci) {
+        if plan.strict_loci {
             let nhs: HashSet<u32> = records
                 .iter()
                 .filter(|r| config.needs_locus(r))
@@ -857,7 +858,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
             }
         }
         if !is_paired
-            && config.filters.multimapping_policy != Some(MultimappingPolicy::Loci)
+            && !plan.strict_loci
             && records
                 .iter()
                 .any(|record| record.nh.is_some_and(|nh| nh > 1))
@@ -870,7 +871,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
             continue;
         }
         let mut loci: BTreeMap<(Option<u32>, bool), Vec<AlignmentRecord>> = BTreeMap::new();
-        let explicit_loci = config.filters.multimapping_policy == Some(MultimappingPolicy::Loci);
+        let explicit_loci = plan.strict_loci;
         for record in records {
             let flags = SamFlags(record.flag);
             if explicit_loci && flags.supplementary() {

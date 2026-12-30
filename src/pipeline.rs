@@ -110,6 +110,29 @@ impl CountParams {
                 "locus weighting requires supplementary segments to be ignored".into(),
             ));
         }
+        if let (Some(min), Some(max)) =
+            (self.filters.min_fragment_len, self.filters.max_fragment_len)
+            && min > max
+        {
+            return Err(Error::Config(
+                "minimum fragment length must not exceed maximum fragment length".into(),
+            ));
+        }
+        if self.inputs.iter().filter(|i| i.path == "-").count() > 1 {
+            return Err(Error::Config("stdin may only be used once".into()));
+        }
+        let mut names = HashSet::new();
+        for input in &self.inputs {
+            if input.name.is_empty()
+                || input.name.contains(['\r', '\n', '\t'])
+                || !names.insert(&input.name)
+            {
+                return Err(Error::Config(format!(
+                    "invalid or duplicate sample name: {:?}",
+                    input.name
+                )));
+            }
+        }
         if self.threads == 0 {
             return Err(Error::Config("--threads must be at least 1".to_string()));
         }
@@ -123,12 +146,19 @@ impl CountParams {
                 "overlap fractions must be within 0.0..=1.0".to_string(),
             ));
         }
+        let mut filters = self.filters.clone();
+        if !self.htseq_accounting
+            && !filters.featurecounts_profile
+            && filters.multimapping_policy == Some(crate::counting::MultimappingPolicy::Fractional)
+        {
+            filters.skip_supplementary = true;
+        }
         Ok(CountingConfig {
             unit: self.unit,
             mode: self.mode,
             strandedness: self.strandedness,
             nonunique: self.nonunique,
-            filters: self.filters.clone(),
+            filters,
             seed: self.seed,
             htseq_accounting: self.htseq_accounting,
         })
@@ -421,8 +451,9 @@ impl CountRun {
         params: &CountParams,
         options: &CountOptions,
     ) -> Result<serde_json::Value> {
-        let policy = params.resolve_counting_config()?.resolved_policy();
-        let f = &params.filters;
+        let resolved = params.resolve_counting_config()?;
+        let policy = resolved.resolved_policy();
+        let f = &resolved.filters;
         let filters = serde_json::json!({
             "min_mapq": f.min_mapq, "skip_secondary": f.skip_secondary,
             "skip_supplementary": f.skip_supplementary, "primary_only": f.primary_only,
@@ -904,6 +935,9 @@ fn count_units(
     threads: usize,
     batch_bytes: usize,
 ) -> Result<Counter> {
+    let plan = crate::counting::CountingPlan::new(config);
+    let mut templates = 0;
+    let mut read_ends = 0;
     let n_features = index.n_features();
     const BATCH_SIZE: usize = 256;
     // Keep the queued unit limit roughly proportional to the old queue
@@ -928,7 +962,7 @@ fn count_units(
                                         &fragment,
                                         index,
                                         header,
-                                        config,
+                                        plan,
                                         &mut stats,
                                         &mut scratch,
                                     );
@@ -968,7 +1002,12 @@ fn count_units(
                     break;
                 }
             };
-            let units = match pairing::assemble_units(fragment, config) {
+            if config.unit != CountingUnit::Alignment {
+                let (groups, ends) = template_counts(&fragment);
+                templates += groups;
+                read_ends += ends;
+            }
+            let units = match pairing::assemble_units(fragment, plan) {
                 Ok(units) => units,
                 Err(error) => {
                     producer_error = Some(error);
@@ -995,7 +1034,40 @@ fn count_units(
     if let Some(error) = producer_error {
         return Err(error);
     }
-    Counter::try_merge_thread_counters(worker_counters)
+    let mut merged = Counter::try_merge_thread_counters(worker_counters)?;
+    if config.unit != CountingUnit::Alignment {
+        merged.stats.templates = Some(templates);
+        merged.stats.read_ends = Some(read_ends);
+    }
+    Ok(merged)
+}
+
+fn template_counts(fragment: &Fragment) -> (u64, u64) {
+    // The common case has one read group. Count observed ends by bit mask
+    // and allocate a map only for names shared by different libraries.
+    let first = fragment.records[0].rg.as_deref();
+    let mask = |r: &crate::alignment::AlignmentRecord| {
+        let flags = crate::alignment::SamFlags(r.flag);
+        if flags.read1() {
+            1u8
+        } else if flags.read2() {
+            2
+        } else {
+            4
+        }
+    };
+    if fragment.records.iter().all(|r| r.rg.as_deref() == first) {
+        let ends = fragment.records.iter().fold(0u8, |m, r| m | mask(r));
+        return (1, u64::from(ends.count_ones()));
+    }
+    let mut groups = std::collections::HashMap::new();
+    for r in &fragment.records {
+        *groups.entry(r.rg.as_deref()).or_insert(0u8) |= mask(r);
+    }
+    (
+        groups.len() as u64,
+        groups.values().map(|m| u64::from(m.count_ones())).sum(),
+    )
 }
 
 #[derive(Default)]

@@ -200,3 +200,11 @@ operates on the **annotated segments** (merged exon blocks per meta-feature) and
 CIGAR-derived blocks. There is no per-base iteration over the genome or over reads; cost is
 proportional to breakpoints, not to base counts. See `docs/ALGORITHMS.md` for the formal
 definitions and complexity.
+
+## Sample diagnostics
+
+The CLI reports templates and observed read ends per QNAME and RG in grouped
+modes. Both fields are null in alignment mode. `total_units` counts processed
+units including exclusions. `eligible_units` counts units that reached overlap
+lookup. `feature_assignments` counts positive contributions and
+`assigned_weight` sums their weights. These quantities may differ.
