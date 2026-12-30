@@ -85,6 +85,37 @@ class CompareCountsTests(unittest.TestCase):
         changed = a.replace("\t300\t2\n", "\t300\t5\n")
         self.assertEqual(self.run_compare(a, changed), 1)
 
+    def test_featurecounts_each_metadata_field_is_compared_by_gene(self):
+        header = "Geneid\tChr\tStart\tEnd\tStrand\tLength\tS1\tS2\n"
+        rows = "A\tchr1;chr1\t101;501\t300;700\t+;+\t400\t2\t4\nB\tchr2\t1\t10\t-\t10\t3\t5\n"
+        table = header + rows
+        self.assertEqual(self.run_compare(table, header + "\n".join(reversed(rows.strip().split("\n"))) + "\n"), 0)
+        for old, new in (("chr1", "chr3"), ("101;501", "102;501"),
+                         ("300;700", "301;700"), ("+;+", "+;-"), ("400", "401")):
+            with self.subTest(field=old):
+                self.assertEqual(self.run_compare(table, table.replace(old, new)), 1)
+        self.assertEqual(self.run_compare(table, table.replace("Start\tEnd", "End\tStart")), 1)
+
+    def test_featurecounts_metadata_tuples_are_order_independent(self):
+        header = "Geneid\tChr\tStart\tEnd\tStrand\tLength\tS1\n"
+        original = header + "A\tchr1;chr2;chr1\t1;5;1\t3;6;3\t+;-;+\t5\t2\n"
+        reordered = header + "A\tchr1;chr1;chr2\t1;1;5\t3;3;6\t+;+;-\t5\t2\n"
+        self.assertEqual(self.run_compare(original, reordered), 0)
+        # Swapping only one axis must not silently reassign an exon coordinate.
+        crossed = header + "A\tchr2;chr1;chr1\t1;5;1\t3;6;3\t+;-;+\t5\t2\n"
+        self.assertEqual(self.run_compare(original, crossed), 1)
+        removed_duplicate = header + "A\tchr1;chr2\t1;5\t3;6\t+;-\t5\t2\n"
+        self.assertEqual(self.run_compare(original, removed_duplicate), 1)
+
+    def test_invalid_featurecounts_metadata_is_rejected_even_on_both_sides(self):
+        header = "Geneid\tChr\tStart\tEnd\tStrand\tLength\tS1\n"
+        for row in ("A\tchr1;chr2\t1\t2;3\t+;-\t3\t1\n",
+                    "A\tchr1\t0\t3\t+\t3\t1\n",
+                    "A\tchr1\t3\t2\t+\t3\t1\n",
+                    "A\tchr1\t1\t2\t\t3\t1\n"):
+            with self.subTest(row=row):
+                self.assertEqual(self.run_compare(header + row, header + row), 1)
+
     def test_malformed_numeric_cell_fails(self):
         # Regression: non-numeric rows used to be skipped into a false pass.
         self.assertEqual(self.run_compare("G1\t3\n", "G1\tnot-a-number\n"), 1)

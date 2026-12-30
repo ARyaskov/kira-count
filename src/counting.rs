@@ -786,7 +786,14 @@ fn overlap_candidates(
 ) -> Vec<(u32, u64)> {
     let filters = &cfg.filters;
     // 7. covered blocks per chromosome across all surviving records.
-    let mut blocks_by_chr: BTreeMap<u32, Vec<Interval>> = BTreeMap::new();
+    // HTSeq assigns stranded blocks independently, including discordant mates.
+    let strand_blocks = cfg.htseq_accounting && cfg.strandedness != Strandedness::Unstranded;
+    let mate_votes = filters.featurecounts_profile
+        && cfg.unit == CountingUnit::Fragment
+        && !filters.assign_to_all
+        && !filters.largest_overlap
+        && kept.len() > 1;
+    let mut blocks_by_chr: BTreeMap<(u32, bool), Vec<Interval>> = BTreeMap::new();
     let mut unknown_ref = false;
     let mut unannotated_blocks = false;
     let mut blocks_by_record = Vec::new();
@@ -826,13 +833,19 @@ fn overlap_candidates(
                 // aligns zero reference bases; an empty entry would later
                 // index an empty merged block list.
                 Ok(mut blocks) if !blocks.is_empty() => {
-                    if filters.min_read_overlap_fraction > 0.0
+                    if mate_votes
+                        || filters.min_read_overlap_fraction > 0.0
                         || (filters.featurecounts_profile && filters.largest_overlap)
                     {
                         merge_segments(&mut blocks);
                         blocks_by_record.push((chr_id, blocks.clone()));
                     }
-                    blocks_by_chr.entry(chr_id).or_default().extend(blocks)
+                    let forward =
+                        strand_blocks && orientation_ok(record, Strand::Forward, cfg.strandedness);
+                    blocks_by_chr
+                        .entry((chr_id, forward))
+                        .or_default()
+                        .extend(blocks)
                 }
                 Ok(_) => {}
                 Err(message) => stats.warnings.push(format!("read `{}`: {message}", qname)),
@@ -864,7 +877,7 @@ fn overlap_candidates(
     // gene. A junction read can pass for one exon and fail for the next.
     let filter_exons = filters.featurecounts_profile && filters.min_feature_overlap_fraction > 0.0;
     let mut qualifying = BTreeMap::<(u32, u32), Vec<Interval>>::new();
-    for (chr_id, mut merged) in blocks_by_chr {
+    for ((chr_id, forward), mut merged) in blocks_by_chr {
         merge_segments(&mut merged);
         if filter_exons {
             scratch.candidates.clear();
@@ -910,9 +923,12 @@ fn overlap_candidates(
                     .unwrap_or(Strand::Unknown);
                 feature_strand == Strand::Unknown
                     || cfg.strandedness == Strandedness::Unstranded
-                    || kept
-                        .iter()
-                        .all(|r| orientation_ok(r, feature_strand, cfg.strandedness))
+                    || if strand_blocks {
+                        forward == (feature_strand == Strand::Forward)
+                    } else {
+                        kept.iter()
+                            .all(|r| orientation_ok(r, feature_strand, cfg.strandedness))
+                    }
             })
             .map(|fid| (fid, segments(fid)))
             .collect();
@@ -1009,7 +1025,17 @@ fn overlap_candidates(
                 .sum();
         }
     }
-    if filters.largest_overlap && candidates.len() > 1 {
+    // A feature supported by both mates wins over a feature seen by
+    // one mate in default featureCounts fragment assignment.
+    if mate_votes && candidates.len() > 1 {
+        for (fid, score) in &mut candidates {
+            *score = blocks_by_record
+                .iter()
+                .filter(|(chr, blocks)| contribution(*chr, blocks, *fid) > 0)
+                .count() as u64;
+        }
+    }
+    if (filters.largest_overlap || mate_votes) && candidates.len() > 1 {
         let best = candidates.iter().map(|(_, o)| *o).max().unwrap_or(0);
         candidates.retain(|(_, o)| *o == best);
     }

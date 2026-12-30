@@ -16,7 +16,8 @@ Supported table shapes:
 Only ``#`` comment lines and ONE header line (first cell ``Geneid`` or
 ``feature`` or ``Status``) are skipped; every other non-empty line must carry a full
 numeric count vector, so malformed rows and duplicate feature ids fail
-the comparison instead of silently passing.
+the comparison instead of silently passing. For featureCounts output the
+per-gene exon tuples are compared as a multiset, with exact merged lengths.
 
 Exit codes: 0 equal within tolerance, 1 mismatch or data error, 2 usage
 error.
@@ -52,10 +53,27 @@ def number(value: str) -> Decimal:
     return n
 
 
-def read_table(path: Path) -> tuple[tuple[str, ...] | None, dict[str, tuple[Decimal, ...]]]:
+def feature_metadata(fields: list[str], location: str) -> tuple[str, tuple[tuple[str, ...], ...]]:
+    """Canonicalize linked exon columns while preserving duplicate entries."""
+    axes = [field.split(";") for field in fields[1:5]]
+    if not axes[0] or any(len(axis) != len(axes[0]) for axis in axes):
+        raise TableError(f"{location}: featureCounts metadata axis lengths differ")
+    if any(not value for axis in axes for value in axis) or not fields[5]:
+        raise TableError(f"{location}: empty featureCounts metadata value")
+    for start, end in zip(axes[1], axes[2]):
+        if not start.isascii() or not end.isascii() or not start.isdecimal() or not end.isdecimal():
+            raise TableError(f"{location}: invalid featureCounts exon coordinates")
+        if int(start) < 1 or int(end) < int(start):
+            raise TableError(f"{location}: invalid featureCounts exon interval")
+    return fields[5], tuple(sorted(zip(*axes)))
+
+
+def read_table(path: Path) -> tuple[tuple[str, ...] | None, dict[str, tuple[Decimal, ...]],
+                                    dict[str, tuple[str, tuple[tuple[str, ...], ...]]] | None]:
     """Keep sample identity, rejecting malformed tables even when both match."""
     counts = {}
     labels = None
+    metadata = None
     start = 1
     width = None
     with path.open(encoding="utf-8") as fh:
@@ -67,6 +85,10 @@ def read_table(path: Path) -> tuple[tuple[str, ...] | None, dict[str, tuple[Deci
             feature = fields[0]
             if width is None and feature in METADATA_WIDTHS:
                 start = METADATA_WIDTHS[feature]
+                if feature == "Geneid":
+                    if fields[:6] != ["Geneid", "Chr", "Start", "End", "Strand", "Length"]:
+                        raise TableError(f"{path}: invalid featureCounts metadata header")
+                    metadata = {}
                 names = fields[start:]
                 if not names or not all(names) or len(set(names)) != len(names):
                     raise TableError(f"{path}: invalid or duplicate sample names")
@@ -80,22 +102,30 @@ def read_table(path: Path) -> tuple[tuple[str, ...] | None, dict[str, tuple[Deci
             if not feature or width <= start or len(fields) != width or feature in counts:
                 raise TableError(f"{path}:{line_no}: invalid row or duplicate feature {feature!r}")
             counts[feature] = tuple(number(fields[start + i]) for i in order)
+            if metadata is not None:
+                metadata[feature] = feature_metadata(fields, f"{path}:{line_no}")
     if not counts:
         raise TableError(f"{path}: no data rows")
-    return labels, counts
+    return labels, counts, metadata
 
 
 def compare(a: Path, b: Path, tol: str = "0") -> int:
-    labels_a, table_a = read_table(a)
-    labels_b, table_b = read_table(b)
+    labels_a, table_a, metadata_a = read_table(a)
+    labels_b, table_b, metadata_b = read_table(b)
     if labels_a != labels_b:
         raise TableError(f"sample names differ: {labels_a} vs {labels_b}")
+    if (metadata_a is None) != (metadata_b is None):
+        raise TableError("featureCounts metadata is present in only one table")
     tolerance = number(tol)
     mismatches = 0
     with localcontext() as context:
         context.prec = 2010
         for feature in sorted(set(table_a) | set(table_b)):
             va, vb = table_a.get(feature), table_b.get(feature)
+            if metadata_a is not None and metadata_a.get(feature) != metadata_b.get(feature):
+                print(f"MISMATCH metadata {feature}: {a.name}={metadata_a.get(feature)} "
+                      f"{b.name}={metadata_b.get(feature)}")
+                mismatches += 1
             if (va is None or vb is None or len(va) != len(vb)
                     or any(abs(x - y) > tolerance for x, y in zip(va, vb))):
                 print(f"MISMATCH {feature}: {a.name}={va} {b.name}={vb}")

@@ -48,16 +48,22 @@ def suite(binary, root):
         if compare(Path(str(actual) + suffix), Path(str(expected) + suffix), tolerance):
             failures.append(name)
 
-    def fc(reads, *options, annotation=genes):
+    def fc(reads, *options, annotation=genes, expected_status=None):
         args = ("-a", annotation, *options)
         run("featureCounts", "-T", "1", *args, "-o", expected, reads)
+        if expected_status is not None:
+            statuses = read_table(Path(str(expected) + ".summary"))[1]
+            observed = {name: int(values[0]) for name, values in statuses.items() if values[0]}
+            if observed != expected_status:
+                raise RuntimeError(f"unexpected featureCounts oracle on {reads.name}: "
+                                   f"{observed} != {expected_status}")
         run(binary, "featurecounts", *args, "-o", actual, reads)
         label = f"featureCounts {reads.name} {' '.join(options)}"
         check(label, tolerance="0.005" if "--fraction" in options else "0")
         check(label + " summary", ".summary")
 
-    def ht(reads, *options):
-        args = ("-r", "pos", "-s", "no", *options)
+    def ht(reads, *options, strand="no"):
+        args = ("-r", "pos", "-s", strand, *options)
         with expected.open("w") as out:
             run(sys.executable, "-m", "HTSeq.scripts.count", "-f", reads.suffix[1:],
                 *args, reads, genes, stdout=out)
@@ -98,8 +104,105 @@ def suite(binary, root):
                  record("x", 201, 147, mate=101, tlen=-110),
                  record("y", 241, 147, mate=131, tlen=-120))
     ht(paired)
+    discordant = sam("discordant", record("r", 110, 65, mate=1500),
+                     record("r", 1500, 129, mate=110))
+    for mode in ("union", "intersection-strict", "intersection-nonempty"):
+        ht(discordant, "-m", mode, strand="yes")
+    votes = root / "votes.gtf"
+    votes.write_text('chr1\ttest\texon\t1\t400\t.\t+\t.\tgene_id "A";\n'
+                     'chr1\ttest\texon\t190\t400\t.\t+\t.\tgene_id "B";\n')
+    for flags in ((), ("-O",)):
+        fc(paired, "-p", "--countReadPairs", *flags, annotation=votes)
     fc(paired, "-p")
     fc(paired, "-p", "--countReadPairs", "-B", "-C", "-P", "-d", "100", "-D", "115")
+    # Cross-check rejection precedence against the actual reference. A -P
+    # run needs -B in featureCounts 2.1.1. Both mates are mapped here.
+    order_gtf = root / "order.gtf"
+    order_gtf.write_text('chr1\ttest\texon\t1\t200\t.\t+\t.\tgene_id "A";\n')
+    header2 = HEADER + "@SQ\tSN:chr2\tLN:4000\n"
+
+    def order_case(name, lines):
+        path = root / (name + ".sam")
+        path.write_text(header2 + lines)
+        return path
+
+    def order_pair(f1, f2, mapq):
+        return (record("r", 10, f1, mapq, "4M", 30, 24, "\tNH:i:1") +
+                record("r", 30, f2, mapq, "4M", 10, -24, "\tNH:i:1"))
+
+    low = order_case("order_low", order_pair(99, 147, 0))
+    low_dup = order_case("order_low_duplicate", order_pair(1123, 1171, 0))
+    low_secondary = order_case("order_low_secondary", order_pair(355, 403, 0))
+    short_dup = order_case("order_short_duplicate", order_pair(1123, 1171, 30))
+    chimeric = order_case("order_chimeric",
+        "r\t99\tchr1\t10\t30\t4M\tchr2\t30\t24\tAAAA\tIIII\tNH:i:1\n"
+        "r\t147\tchr2\t30\t30\t4M\tchr1\t10\t-24\tAAAA\tIIII\tNH:i:1\n")
+    for reads, options, status in (
+        (low, ("-Q", "10"), "Unassigned_MappingQuality"),
+        (low_dup, ("-Q", "10", "--ignoreDup"), "Unassigned_Duplicate"),
+        (low_secondary, ("--primary", "-Q", "10"), "Unassigned_Secondary"),
+        (short_dup, ("-B", "-P", "-d", "30", "-D", "100", "--ignoreDup"),
+         "Unassigned_FragmentLength"),
+        (chimeric, ("-B", "-P", "-d", "30", "-D", "100", "-C"), "Unassigned_Chimera"),
+    ):
+        fc(reads, "-p", "--countReadPairs", *options, annotation=order_gtf,
+           expected_status={status: 1})
+    for name, flag, options in (
+        ("single_low", 0, ("-Q", "10")),
+        ("single_low_duplicate", 1024, ("-Q", "10", "--ignoreDup")),
+        ("single_low_secondary", 256, ("-Q", "10", "--primary")),
+    ):
+        reads = order_case(name, record("r", 10, flag, 0, "4M", tags="\tNH:i:1"))
+        fc(reads, *options, annotation=order_gtf,
+           expected_status={"Unassigned_MappingQuality": 1})
+    mixed_library = order_case("mixed_library", order_pair(99, 147, 30) +
+        record("single", 50, 0, 30, "4M", tags="\tNH:i:1"))
+    mixed_bam = root / "mixed_library.bam"
+    with pysam.AlignmentFile(str(mixed_library), "r") as src, pysam.AlignmentFile(
+            str(mixed_bam), "wb", template=src) as dest:
+        for read in src:
+            dest.write(read)
+    for reads in (mixed_library, mixed_bam):
+        for pairs in (False, True):
+            for require_both in (False, True):
+                for strand in ("0", "1", "2"):
+                    total = 2 if pairs else 3
+                    status = "Unassigned_NoFeatures" if strand == "2" else "Assigned"
+                    expected_status = {status: total - int(require_both)}
+                    if require_both:
+                        expected_status["Unassigned_Singleton"] = 1
+                    options = ("-p", "--countReadPairs") if pairs else ("-p",)
+                    fc(reads, *options, *(("-B",) if require_both else ()),
+                       "-s", strand, annotation=order_gtf, expected_status=expected_status)
+
+    # The reference rejects a declared paired library with only unpaired
+    # records. Check both formats and the public CLI failure path.
+    only_single = order_case("only_single", record("single", 50, 0, 30, "4M", tags="\tNH:i:1"))
+    single_bam = root / "only_single.bam"
+    with pysam.AlignmentFile(str(only_single), "r") as src, pysam.AlignmentFile(
+            str(single_bam), "wb", template=src) as dest:
+        for read in src:
+            dest.write(read)
+    for reads in (only_single, single_bam):
+        for pairs in (False, True):
+            options = ("-p", "--countReadPairs") if pairs else ("-p",)
+            for require_both in (False, True):
+                for strand in ("1", "2"):
+                    args = (*options, *(("-B",) if require_both else ()), "-s", strand,
+                            "-a", order_gtf, "-o", expected, reads)
+                    oracle = subprocess.run(("featureCounts", "-T", "1", *args),
+                                            text=True, capture_output=True)
+                    if oracle.returncode == 0 or "No paired-end reads were detected" not in oracle.stderr:
+                        raise RuntimeError(f"unexpected featureCounts paired-library outcome: {oracle.stderr}")
+                    candidate_args = (*options, *(("-B",) if require_both else ()), "-s", strand,
+                                      "-a", order_gtf, "-o", actual, reads)
+                    candidate = subprocess.run((binary, "featurecounts", *candidate_args),
+                                               text=True, capture_output=True)
+                    checks += 1
+                    label = f"featureCounts rejected paired-only declaration {reads.name} {candidate_args}"
+                    print(label, flush=True)
+                    if candidate.returncode == 0:
+                        failures.append(label)
     multi = sam("multi", record("m", 101, tags="\tNH:i:2\tHI:i:1"),
                 record("m", 901, 256, tags="\tNH:i:2\tHI:i:2"))
     fc(multi)
