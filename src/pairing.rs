@@ -918,6 +918,14 @@ fn require_hit_indices(
     Ok(())
 }
 
+#[derive(Default)]
+struct LocusRecords {
+    records: Vec<AlignmentRecord>,
+    eligible_ends: u8,
+    // Present only while every record is an orphan at the same position.
+    orphan_position: Option<(Option<u32>, Option<u64>)>,
+}
+
 fn append_native_loci(
     records: Vec<AlignmentRecord>,
     qname: &str,
@@ -990,7 +998,7 @@ fn append_native_loci(
         }));
         return Ok(());
     }
-    let mut loci: BTreeMap<(Option<u32>, bool), Vec<AlignmentRecord>> = BTreeMap::new();
+    let mut loci: BTreeMap<(Option<u32>, bool), LocusRecords> = BTreeMap::new();
     let explicit_loci = plan.strict_loci;
     for record in records {
         let flags = SamFlags(record.flag);
@@ -1005,34 +1013,33 @@ fn append_native_loci(
         }
         let key = (record.hi, record.hi.is_none() && flags.secondary());
         let group = loci.entry(key).or_default();
-        // featureCounts collapses repeated orphan positions for NH>1.
-        let repeated_orphan = config.filters.featurecounts_profile
-            && flags.mate_unmapped()
-            && record.nh.is_some_and(|n| n > 1)
-            && group.iter().all(|r| {
-                SamFlags(r.flag).mate_unmapped() && r.pos == record.pos && r.ref_id == record.ref_id
-            });
-        if (is_paired || explicit_loci)
-            && !repeated_orphan
-            && plan.needs_locus(&record)
-            && group.iter().any(|other| {
-                let eligible = plan.needs_locus(other);
-                let other = SamFlags(other.flag);
-                eligible && other.read1() == flags.read1() && other.read2() == flags.read2()
-            })
-        {
-            return Err(Error::Format(format!(
-                "read `{qname}`: multiple alignments share one end without an unambiguous locus"
-            )));
+        let orphan = (record.ref_id, record.pos);
+        let same_orphan = flags.mate_unmapped()
+            && (group.records.is_empty() || group.orphan_position == Some(orphan));
+        let repeated_orphan =
+            config.filters.featurecounts_profile && same_orphan && record.nh.is_some_and(|n| n > 1);
+        if plan.needs_locus(&record) {
+            let end = 1 << ((u8::from(flags.read1()) << 1) | u8::from(flags.read2()));
+            if (is_paired || explicit_loci) && !repeated_orphan && group.eligible_ends & end != 0 {
+                return Err(Error::Format(format!(
+                    "read `{qname}`: multiple alignments share one end without an unambiguous locus"
+                )));
+            }
+            group.eligible_ends |= end;
         }
-        group.push(record);
+        group.orphan_position = same_orphan.then_some(orphan);
+        group.records.push(record);
     }
     if plan.validate_mapping_denominator {
         let mut denominator = None;
         let mut known_loci = 0usize;
         let mut fallback_loci = 0usize;
         for group in loci.values() {
-            let mut eligible = group.iter().filter(|r| plan.needs_locus(r)).peekable();
+            let mut eligible = group
+                .records
+                .iter()
+                .filter(|r| plan.needs_locus(r))
+                .peekable();
             if eligible.peek().is_none() {
                 continue;
             }
@@ -1062,10 +1069,10 @@ fn append_native_loci(
             )));
         }
     }
-    for (_, records) in loci {
+    for group in loci.into_values() {
         units.push(Fragment {
             qname: qname.to_owned(),
-            records,
+            records: group.records,
         });
     }
     Ok(())

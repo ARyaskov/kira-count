@@ -283,3 +283,47 @@ fn filtered_hit_indices_do_not_block_coordinate_based_inference() {
         "G1\t0.5\nG2\t0.5\n",
     );
 }
+
+#[test]
+fn featurecounts_collapses_only_repeated_orphans_at_the_same_position() {
+    let dir = std::env::temp_dir().join(format!("kira-orphan-loci-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let input = dir.join("input.sam");
+    let output = dir.join("counts.tsv");
+    let args = [
+        "featurecounts",
+        "-p",
+        "--countReadPairs",
+        "-M",
+        "--fraction",
+        "-a",
+        GTF,
+        "-o",
+        output.to_str().unwrap(),
+        input.to_str().unwrap(),
+    ];
+    let orphan = "r\t73\tchr1\t110\t30\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:2\tHI:i:1\n";
+    let repeated = format!("{HEADER}{}", orphan.repeat(4096));
+    std::fs::write(&input, &repeated).unwrap();
+    let result = invoke(&args, "");
+    assert!(result.status.success(), "{result:?}");
+    let table = std::fs::read_to_string(&output).unwrap();
+    assert!(
+        table
+            .lines()
+            .any(|line| line.starts_with("G1\t") && line.ends_with("\t0.5"))
+    );
+    assert!(
+        table
+            .lines()
+            .any(|line| line.starts_with("G2\t") && line.ends_with("\t0"))
+    );
+    let summary = std::fs::read_to_string(dir.join("counts.tsv.summary")).unwrap();
+    assert!(summary.lines().any(|line| line == "Assigned\t1"));
+
+    let changed = repeated.replacen("\t110\t", "\t111\t", 1);
+    std::fs::write(&input, changed).unwrap();
+    rejects(invoke(&args, ""), "multiple alignments share one end");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), table);
+    std::fs::remove_dir_all(dir).unwrap();
+}
