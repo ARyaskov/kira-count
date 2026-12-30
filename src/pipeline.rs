@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::aggregate::Counter;
@@ -837,7 +837,7 @@ pub(crate) fn count_reader(
     }
     let header = reader.header.clone();
     let budget = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
-    let (counting_threads, max_buffer, batch_bytes) = work_budget(
+    let (counting_threads, max_buffer, in_flight_bytes) = work_budget(
         params.threads.saturating_sub(reader.io_threads()).max(1),
         index.n_features(),
         budget,
@@ -846,7 +846,7 @@ pub(crate) fn count_reader(
         progress(
             params,
             format!(
-                "workers={counting_threads}, collation_bytes={max_buffer}, batch_bytes={batch_bytes}"
+                "workers={counting_threads}, collation_bytes={max_buffer}, in_flight_bytes={in_flight_bytes}"
             ),
         );
     }
@@ -866,7 +866,7 @@ pub(crate) fn count_reader(
             index,
             config,
             counting_threads,
-            batch_bytes,
+            in_flight_bytes,
             params.order,
         );
     }
@@ -889,7 +889,7 @@ pub(crate) fn count_reader(
         index,
         config,
         counting_threads,
-        batch_bytes,
+        in_flight_bytes,
         params.order,
     )?;
     for note in &source.notes()[initial_notes..] {
@@ -905,32 +905,84 @@ pub(crate) fn count_reader(
 }
 
 // Reserve up to a quarter for worker counters (including possible weights),
-// a quarter for live batches and half for encoded grouping data. One counter
-// and one complete unit are the minimum progress guarantees. The index,
-// decoded groups, completed samples and allocator overhead are additional.
+// a quarter for dispatched batches and half for grouping. One counter and
+// one complete unit are the minimum progress guarantees. The index, decoding,
+// the producer's pending group and batch, and allocator overhead are additional.
 fn work_budget(requested: usize, features: usize, bytes: usize) -> (usize, usize, usize) {
     let counter_size = features.saturating_mul(24).max(1);
     let workers = requested.min((bytes / 4 / counter_size).max(1));
-    let batch = (bytes / 4 / workers.saturating_add(5)).clamp(1, 1 << 20);
-    (workers, bytes / 2, batch)
+    (workers, bytes / 2, (bytes / 4).max(1))
 }
 
-fn unit_bytes(unit: &Fragment) -> usize {
-    unit.records
-        .iter()
-        .fold(size_of::<Fragment>() + unit.qname.len(), |total, r| {
-            let tags: usize = [&r.rg, &r.cb, &r.ub]
-                .into_iter()
-                .flatten()
-                .map(String::len)
-                .sum();
-            total.saturating_add(
-                size_of_val(r)
-                    + tags
-                    + r.qname.len()
-                    + r.cigar.as_ref().map_or(0, |c| size_of_val(c.0.as_slice())),
-            )
-        })
+fn unit_heap_bytes(unit: &Fragment) -> usize {
+    let allocated = unit.qname.capacity()
+        + unit.records.capacity() * size_of::<crate::alignment::AlignmentRecord>();
+    unit.records.iter().fold(allocated, |total, r| {
+        let strings = [&r.rg, &r.cb, &r.ub]
+            .into_iter()
+            .flatten()
+            .map(String::capacity)
+            .sum::<usize>();
+        total.saturating_add(
+            strings
+                + r.qname.capacity()
+                + r.cigar.as_ref().map_or(0, |c| {
+                    c.0.capacity() * size_of::<(crate::cigar::CigarOp, u32)>()
+                }),
+        )
+    })
+}
+
+struct BatchBudget {
+    limit: usize,
+    used: Mutex<usize>,
+    available: Condvar,
+}
+
+impl BatchBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: Mutex::new(0),
+            available: Condvar::new(),
+        }
+    }
+
+    fn fits(&self, used: usize, bytes: usize) -> bool {
+        // A single large unit can proceed when there is no other live batch.
+        used == 0 || bytes <= self.limit.saturating_sub(used)
+    }
+
+    fn reserve(&self, bytes: usize) -> BatchReservation<'_> {
+        let mut used = self
+            .available
+            .wait_while(self.used.lock().expect("batch budget"), |used| {
+                !self.fits(*used, bytes)
+            })
+            .expect("batch budget");
+        *used += bytes;
+        BatchReservation {
+            budget: self,
+            bytes,
+        }
+    }
+}
+
+struct BatchReservation<'a> {
+    budget: &'a BatchBudget,
+    bytes: usize,
+}
+
+impl Drop for BatchReservation<'_> {
+    fn drop(&mut self) {
+        *self.budget.used.lock().expect("batch budget") -= self.bytes;
+        self.budget.available.notify_one();
+    }
+}
+
+struct QueuedBatch<'a> {
+    units: Vec<Fragment>,
+    _reservation: BatchReservation<'a>,
 }
 
 fn count_units(
@@ -939,17 +991,18 @@ fn count_units(
     index: &FeatureIndex,
     config: &CountingConfig,
     threads: usize,
-    batch_bytes: usize,
+    in_flight_bytes: usize,
     order: InputOrder,
 ) -> Result<Counter> {
     let plan = crate::counting::CountingPlan::new(config);
     let mut templates = 0;
     let mut read_ends = 0;
     let n_features = index.n_features();
-    const BATCH_SIZE: usize = 256;
-    // Keep the queued unit limit roughly proportional to the old queue
-    // capacity while amortizing mutex acquisition across a batch.
-    let (tx, rx) = sync_channel::<Vec<Fragment>>(4);
+    const QUEUE_SIZE: usize = 4;
+    let budget = BatchBudget::new(in_flight_bytes);
+    let batch_bytes = (in_flight_bytes / threads.saturating_add(QUEUE_SIZE + 1)).clamp(1, 1 << 20);
+    let batch_capacity = (batch_bytes / size_of::<Fragment>()).clamp(1, 256);
+    let (tx, rx) = sync_channel::<QueuedBatch<'_>>(QUEUE_SIZE);
     let mut producer_error: Option<Error> = None;
     let worker_counters = std::thread::scope(|scope| {
         let rx = Arc::new(Mutex::new(rx));
@@ -963,8 +1016,11 @@ fn count_units(
                     loop {
                         let received = rx.lock().expect("receiver mutex").recv();
                         match received {
-                            Ok(batch) => {
-                                for fragment in batch {
+                            Ok(QueuedBatch {
+                                units,
+                                _reservation,
+                            }) => {
+                                for fragment in units {
                                     let assignment = assign_with_scratch(
                                         &fragment,
                                         index,
@@ -985,18 +1041,32 @@ fn count_units(
             })
             .collect();
         drop(rx);
-        let mut batch = Vec::with_capacity(BATCH_SIZE);
-        let mut used = 0usize;
+        let mut batch = Vec::with_capacity(batch_capacity);
+        let mut heap = 0usize;
+        let dispatch = |batch: &mut Vec<Fragment>, heap: &mut usize| {
+            let units = std::mem::replace(batch, Vec::with_capacity(batch_capacity));
+            let bytes = std::mem::take(heap) + units.capacity() * size_of::<Fragment>();
+            let reservation = budget.reserve(bytes);
+            tx.send(QueuedBatch {
+                units,
+                _reservation: reservation,
+            })
+            .is_ok()
+        };
         let mut enqueue = |unit: Fragment| {
-            used = used.saturating_add(unit_bytes(&unit));
+            let bytes = unit_heap_bytes(&unit);
+            let next = heap
+                .saturating_add(bytes)
+                .saturating_add((batch.len() + 1) * size_of::<Fragment>());
+            if !batch.is_empty() && next > batch_bytes && !dispatch(&mut batch, &mut heap) {
+                return false;
+            }
+            heap = heap.saturating_add(bytes);
             batch.push(unit);
-            if batch.len() == BATCH_SIZE || used >= batch_bytes {
-                used = 0;
-                tx.send(std::mem::replace(
-                    &mut batch,
-                    Vec::with_capacity(BATCH_SIZE),
-                ))
-                .is_ok()
+            if batch.len() == batch_capacity
+                || heap.saturating_add(batch.capacity() * size_of::<Fragment>()) >= batch_bytes
+            {
+                dispatch(&mut batch, &mut heap)
             } else {
                 true
             }
@@ -1028,7 +1098,7 @@ fn count_units(
             }
         }
         if producer_error.is_none() && !batch.is_empty() {
-            let _ = tx.send(batch);
+            let _ = dispatch(&mut batch, &mut heap);
         }
         drop(tx);
         // Collect in spawn order: the merge order is fixed regardless of
@@ -1443,7 +1513,24 @@ fn progress(params: &CountParams, message: String) {
 #[test]
 fn work_budget_limits_counter_replication_and_queue_size() {
     assert_eq!(work_budget(64, 10_000, 0), (1, 0, 1));
-    let (workers, partition, batch) = work_budget(64, 10_000, 4_000_000);
-    assert_eq!((workers, partition), (4, 2_000_000));
-    assert!(batch * (workers + 5) <= 1_000_000);
+    assert_eq!(
+        work_budget(64, 10_000, 4_000_000),
+        (4, 2_000_000, 1_000_000)
+    );
+}
+
+#[test]
+fn batch_budget_keeps_exclusive_large_reservations_until_drop() {
+    let budget = BatchBudget::new(100);
+    let first = budget.reserve(30);
+    let second = budget.reserve(70);
+    assert!(!budget.fits(*budget.used.lock().unwrap(), 1));
+    drop(first);
+    assert!(budget.fits(*budget.used.lock().unwrap(), 30));
+    assert!(!budget.fits(*budget.used.lock().unwrap(), 31));
+    drop(second);
+    let large = budget.reserve(101);
+    assert!(!budget.fits(*budget.used.lock().unwrap(), 1));
+    drop(large);
+    assert_eq!(*budget.used.lock().unwrap(), 0);
 }

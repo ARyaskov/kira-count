@@ -227,8 +227,10 @@ integer values. `--max-temporary-bytes` sets a per-sample limit on live
 collation file bytes, including recursive partitions and name validation.
 This optional disk quota excludes output staging and final files.
 Spill diagnostics report bytes written, peak live bytes and partition depth.
+Dispatched batches share a byte budget between the queue and the workers.
+One counting unit larger than that budget can run on its own to ensure progress.
 These are working limits. Process RSS also includes input buffers, the index,
-allocator overhead and the current record.
+allocator overhead and the producer's current group and pending batch.
 
 ## Validation
 

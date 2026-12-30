@@ -91,3 +91,46 @@ fn recursive_collation_keeps_sibling_writers_closed() {
     assert_eq!(result.stdout, b"G\t96\n");
     assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 2);
 }
+
+#[test]
+fn byte_budget_allows_large_groups_to_make_progress() {
+    let scratch = Scratch::new("batch-budget");
+    fs::write(
+        scratch.0.join("genes.gtf"),
+        concat!(
+            "chr1\ts\texon\t1\t10\t.\t+\t.\tgene_id \"G1\";\n",
+            "chr1\ts\texon\t21\t30\t.\t+\t.\tgene_id \"G2\";\n",
+        ),
+    )
+    .unwrap();
+    let mut sam = String::from("@SQ\tSN:chr1\tLN:100\n");
+    for (name, position, records) in [("a", 1, 64), ("b", 1, 64), ("c", 21, 1), ("d", 21, 64)] {
+        for _ in 0..records {
+            sam.push_str(&format!(
+                "{name}\t0\tchr1\t{position}\t60\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n"
+            ));
+        }
+    }
+    fs::write(scratch.0.join("reads.sam"), sam).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_kira-count"))
+        .current_dir(&scratch.0)
+        .args([
+            "count",
+            "--bam",
+            "reads.sam",
+            "--annotation",
+            "genes.gtf",
+            "--tmp-dir",
+            ".",
+            "--order",
+            "name",
+            "--memory-limit",
+            "16384",
+            "--threads",
+            "4",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"G1\t2\nG2\t2\n");
+}
