@@ -60,3 +60,35 @@ fn headerless_mate_on_unannotated_reference_preserves_strict_coverage() {
         }
     }
 }
+
+#[test]
+fn strict_evidence_is_only_required_for_eligible_mappings() {
+    let records = "r\t99\tchr1\t110\t30\t4M\t=\t130\t24\tAAAA\tIIII\tNH:i:1\nr\t147\tchr1\t130\t30\t4M\t=\t110\t-24\tAAAA\tIIII\tNH:i:1\nr\t355\tchr1\t910\t2\t4M\t=\t130\t0\tAAAA\tIIII\nr\t355\tchr1\t930\t2\t4M\t=\t130\t0\tAAAA\tIIII\tNH:i:2\n";
+    for opt in ["--skip-secondary", "--primary-only"] {
+        check(records, &[opt, "--missing-nh", "error"], "G1\t1\nG2\t0\n");
+        check(records, &[opt, "--multimapping", "loci"], "G1\t1\nG2\t0\n");
+    }
+    check(
+        records,
+        &[
+            "--unit",
+            "alignment",
+            "--min-mapq",
+            "10",
+            "--missing-nh",
+            "error",
+        ],
+        "G1\t2\nG2\t0\n",
+    );
+    let excluded = "r\t65\tchr1\t110\t30\t4M\t=\t140\t34\tAAAA\tIIII\n";
+    for flags in [
+        &["--require-proper-pair"][..],
+        &["--min-fragment-len", "50"][..],
+    ] {
+        let mut options = vec!["--missing-nh", "error"];
+        options.extend_from_slice(flags);
+        check(excluded, &options, "G1\t0\nG2\t0\n");
+    }
+    assert!(!count(records, &["--missing-nh", "error"]).status.success());
+    assert!(!count(records, &["--multimapping", "loci"]).status.success());
+}

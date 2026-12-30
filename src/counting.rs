@@ -360,6 +360,38 @@ pub fn assign(
     assign_with_scratch(fragment, index, header, cfg, stats, &mut scratch)
 }
 
+impl CountingConfig {
+    /// Only eligible mappings need enough evidence to distinguish loci.
+    pub(crate) fn needs_locus(&self, record: &AlignmentRecord) -> bool {
+        let f = SamFlags(record.flag);
+        let p = &self.filters;
+        if f.unmapped()
+            || f.supplementary()
+            || record.pos.is_none()
+            || (f.secondary() && (p.skip_secondary || p.primary_only))
+            || (f.qc_fail() && p.skip_qc_fail)
+        {
+            return false;
+        }
+        p.featurecounts_profile
+            || self.htseq_accounting
+            || (self.passes_native_pair_filters(record)
+                && !(p.skip_duplicate && f.duplicate())
+                && record.mapq.is_none_or(|q| q >= p.min_mapq))
+    }
+
+    fn passes_native_pair_filters(&self, record: &AlignmentRecord) -> bool {
+        let p = &self.filters;
+        let flag = SamFlags(record.flag);
+        let len = u64::from(record.tlen.unsigned_abs());
+        (!p.require_proper_pair || flag.proper_pair())
+            && (!p.skip_unmapped_mate || !flag.mate_unmapped())
+            && (len == 0
+                || (p.min_fragment_len.is_none_or(|min| len >= min)
+                    && p.max_fragment_len.is_none_or(|max| len <= max)))
+    }
+}
+
 /// Worker-local reusable query buffers and header-to-index reference mapping.
 pub(crate) struct AssignmentScratch {
     references: Vec<Option<u32>>,
@@ -500,6 +532,12 @@ pub(crate) fn assign_with_scratch(
                 return false;
             }
             if filters.skip_duplicate && f.duplicate() && !filters.featurecounts_profile {
+                return false;
+            }
+            if !filters.featurecounts_profile
+                && !cfg.htseq_accounting
+                && !cfg.passes_native_pair_filters(r)
+            {
                 return false;
             }
             !(filters.skip_qc_fail && f.qc_fail())

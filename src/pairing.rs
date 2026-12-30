@@ -494,8 +494,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
         || config.filters.multimapping_policy == Some(MultimappingPolicy::Loci)
     {
         for record in &fragment.records {
-            let flags = SamFlags(record.flag);
-            if !flags.unmapped() && !flags.supplementary() && record.nh.is_none_or(|nh| nh == 0) {
+            if config.needs_locus(record) && record.nh.is_none_or(|nh| nh == 0) {
                 return Err(Error::Format(format!(
                     "read `{}`: a positive NH tag is required",
                     record.qname
@@ -505,7 +504,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
     }
     if config.filters.multimapping_policy == Some(MultimappingPolicy::Loci) {
         for record in &fragment.records {
-            if !SamFlags(record.flag).supplementary()
+            if config.needs_locus(record)
                 && record.nh.is_some_and(|nh| nh > 1)
                 && record.hi.is_none_or(|hi| hi == 0)
             {
@@ -578,12 +577,12 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
         if config.filters.multimapping_policy == Some(MultimappingPolicy::Loci) {
             let nhs: HashSet<u32> = records
                 .iter()
-                .filter(|r| !SamFlags(r.flag).supplementary())
+                .filter(|r| config.needs_locus(r))
                 .filter_map(|r| r.nh)
                 .collect();
             let hits: HashSet<u32> = records
                 .iter()
-                .filter(|r| !SamFlags(r.flag).supplementary())
+                .filter(|r| config.needs_locus(r))
                 .filter_map(|r| r.hi)
                 .collect();
             if nhs.len() > 1
@@ -626,12 +625,11 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
             let key = (record.hi, record.hi.is_none() && flags.secondary());
             let group = loci.entry(key).or_default();
             if (is_paired || explicit_loci)
-                && !flags.supplementary()
+                && config.needs_locus(&record)
                 && group.iter().any(|other| {
+                    let eligible = config.needs_locus(other);
                     let other = SamFlags(other.flag);
-                    !other.supplementary()
-                        && other.read1() == flags.read1()
-                        && other.read2() == flags.read2()
+                    eligible && other.read1() == flags.read1() && other.read2() == flags.read2()
                 })
             {
                 return Err(Error::Format(format!(
