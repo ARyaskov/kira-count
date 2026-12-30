@@ -892,6 +892,33 @@ fn chromosome_length(content: &Content, chr: &str) -> std::result::Result<Option
     })
 }
 
+fn checked_entry_range(
+    chr: &str,
+    first: u64,
+    count: u64,
+    next: u64,
+    total: u64,
+) -> std::result::Result<u64, String> {
+    if first != next {
+        return Err(format!(
+            "chromosome {chr}: entry range starts at {first}, expected {next}"
+        ));
+    }
+    first
+        .checked_add(count)
+        .filter(|&end| end <= total)
+        .ok_or_else(|| format!("chromosome {chr}: entry range exceeds {total} entries"))
+}
+
+fn check_partition_end(next: u64, total: u64) -> std::result::Result<(), String> {
+    if next != total {
+        return Err(format!(
+            "chromosome entry ranges cover {next} of {total} intervals"
+        ));
+    }
+    Ok(())
+}
+
 /// Structural cross-checks over the fully decoded content.
 fn validate_content(content: &Content) -> std::result::Result<(), String> {
     validate_metadata(content)?;
@@ -906,19 +933,13 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
     {
         return Err("chromosome-indexed sections disagree on chromosome count".to_string());
     }
+    let total = entries.starts.len() as u64;
+    let mut next = 0;
     for (ci, chr) in index.chromosomes.iter().enumerate() {
         let length = chromosome_length(content, chr)?;
         let (first, count) = entries.chr_index[ci];
-        let end = first
-            .checked_add(count)
-            .ok_or_else(|| format!("chromosome {}: entry range overflows", chr))?;
-        if end > entries.starts.len() as u64 {
-            return Err(format!(
-                "chromosome {}: entry range [{first}, {end}) exceeds {} entries",
-                chr,
-                entries.starts.len()
-            ));
-        }
+        let end = checked_entry_range(chr, first, count, next, total)?;
+        next = end;
         let (first, end) = (first as usize, end as usize);
         let max_ends = &entries.prefix_max_end[ci];
         if max_ends.len() != end - first {
@@ -952,7 +973,7 @@ fn validate_content(content: &Content) -> std::result::Result<(), String> {
             previous_bin = entry;
         }
     }
-    Ok(())
+    check_partition_end(next, total)
 }
 
 struct ChromosomeCheck<'a> {
@@ -1968,18 +1989,7 @@ fn scan_query_tables<S: Read + Seek>(
         );
         let first = prefixes.u64()?;
         let count = prefixes.bounded_count64(8)?;
-        let end = first
-            .checked_add(count)
-            .filter(|&end| end <= total)
-            .ok_or_else(|| format!("chromosome {chr}: entry range exceeds {total} entries"))?;
-        if first != next_interval {
-            intervals = section_reader(
-                &source,
-                interval_section,
-                8 + first * INTERVAL_STRIDE,
-                capacity,
-            );
-        }
+        let end = checked_entry_range(chr, first, count, next_interval, total)?;
         let bin_count = bins.bounded_count64(8)?;
         check.bin_count(bin_count, count)?;
         let mut bin = 0;
@@ -2018,6 +2028,7 @@ fn scan_query_tables<S: Read + Seek>(
         }
         next_interval = end;
     }
+    check_partition_end(next_interval, total)?;
     if prefixes.remaining() != 0 || bins.remaining() != 0 {
         return Err("trailing chromosome index or bin section data".into());
     }
@@ -2869,6 +2880,37 @@ mod tests {
                 .to_string()
                 .contains("interval entries must be sorted")
         );
+    }
+
+    #[test]
+    fn rejects_overlapping_and_gapped_chromosome_ranges_with_valid_checksums() {
+        let records =
+            ["chr1", "chr2", "chr3"].map(|chr| record("G", chr, vec![iv(10, 20)], Strand::Forward));
+        let valid = build(&records, &params()).unwrap();
+        assert!(validate(&valid).unwrap().issues.is_empty());
+
+        for first in [0u64, 2] {
+            let mut bytes = valid.clone();
+            let header = read_header(&bytes).unwrap();
+            let sections = read_directory(&bytes, &header).unwrap();
+            let section = &sections[&SEC_CHR_INDEX];
+            // Skip the chromosome count and the first chromosome's range
+            // header and single max-end. All three entries have the same
+            // geometry, so this change preserves the prefix and bin tables.
+            let offset = section.offset as usize + 4 + 16 + 8;
+            bytes[offset..offset + 8].copy_from_slice(&first.to_le_bytes());
+            let crc = crc32fast::hash(section_payload(&bytes, section).unwrap());
+            let crc_offset = HEADER_SIZE as usize + 5 * DIRECTORY_ENTRY_SIZE as usize + 24;
+            bytes[crc_offset..crc_offset + 4].copy_from_slice(&crc.to_le_bytes());
+            let fingerprint = content_fingerprint_from(&bytes, &sections);
+            bytes[20..28].copy_from_slice(&fingerprint.to_le_bytes());
+
+            let expected = format!("chromosome chr2: entry range starts at {first}, expected 1");
+            let report = validate(&bytes).unwrap();
+            assert!(report.all_crc_ok);
+            assert_eq!(report.issues, [expected.as_str()]);
+            assert!(load(&bytes).unwrap_err().to_string().contains(&expected));
+        }
     }
 
     #[test]

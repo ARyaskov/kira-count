@@ -90,8 +90,8 @@ sorted. A feature's id is its 0-based index here.
 - three length-prefixed strings in order: the `BuildParams`
   `feature_type`, `group_by`, `format` (`gtf` / `gff3` / `bed` / `saf`),
 - then exactly `count` × `u8` strand codes, one per feature id:
-  `0` = `+`, `1` = `-`, `2` = unknown. A feature whose records disagree
-  on strand gets code 2.
+  `0` = `+`, `1` = `-`, `2` = unknown. A known strand supersedes an unknown
+  strand. Conflicting known strands fail index construction.
 
 ### Tag 4 — `intervals`
 
@@ -184,9 +184,11 @@ Both are FNV-1a 64: `hash = 0xcbf29ce484222325`, per byte
 2. Intern chromosomes and group ids via `BTreeSet` → both sorted lists.
 3. Emit one `(start, end, fid)` entry per feature block, bucketed by
    chromosome; sort each bucket and dedup.
-4. Per-feature strands: first record wins; any conflict → Unknown.
+4. Resolve the known strand per feature and reject conflicting known strands.
 5. Flatten buckets into the parallel `starts/ends/fids` arrays with
-   per-chromosome `(first, count)` ranges; compute running prefix max-end.
+   per-chromosome `(first, count)` ranges and compute running prefix max-end.
+   Ranges in chromosome ID order must partition all entries with no gaps
+   or overlaps. An empty range starts at the preceding range end.
 6. Merge each feature's intervals across chromosomes into segments.
 7. Compute bins per chromosome via binary search (`partition_point`).
 8. Encode sections in ascending tag order, hash, write header +
