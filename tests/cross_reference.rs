@@ -26,9 +26,9 @@ fn paired_intersection_reduces_across_references() {
     )
     .unwrap();
     for (mode, feature, empty, ambiguous) in [
-        ("union", 1, 0, 1),
+        ("union", 0, 1, 1),
         ("intersection-strict", 0, 2, 0),
-        ("intersection-nonempty", 1, 1, 0),
+        ("intersection-nonempty", 0, 2, 0),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_kira-count"))
             .args(["htseq", "-s", "no", "-m", mode])

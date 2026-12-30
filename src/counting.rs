@@ -1008,6 +1008,11 @@ fn overlap_candidates(
                 .push("reference name missing from SAM dictionary or annotation".into());
         }
     }
+    // HTSeq aborts feature lookup for the entire paired unit when any
+    // covered block lies on a chromosome absent from the annotation.
+    if cfg.htseq_accounting && unannotated_blocks {
+        return Vec::new();
+    }
     if simple_union {
         scratch.candidates.sort_unstable();
         if mate_votes {

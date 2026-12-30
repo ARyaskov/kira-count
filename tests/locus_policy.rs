@@ -213,3 +213,29 @@ fn native_reads_take_mate_hit_indices_before_splitting_ends() {
         );
     }
 }
+
+#[test]
+fn htseq_classifies_a_pair_touching_an_unannotated_contig_as_no_feature() {
+    let records = concat!(
+        "@SQ\tSN:chr1\tLN:2000\n@SQ\tSN:chrUn\tLN:100\n",
+        "r\t65\tchr1\t110\t30\t4M\tchrUn\t20\t0\tAAAA\tIIII\tNH:i:1\n",
+        "r\t145\tchrUn\t20\t30\t4M\tchr1\t110\t0\tAAAA\tIIII\tNH:i:1\n",
+    );
+    let expected = format!(
+        "G1\t0\nG2\t0\n{}",
+        HTSEQ_COUNTERS.replace("__no_feature\t0", "__no_feature\t1")
+    );
+    for mode in ["union", "intersection-nonempty", "intersection-strict"] {
+        counts(htseq(records, "pos", &["-m", mode]), &expected);
+    }
+    counts(count(records, &[]), "G1\t1\nG2\t0\n");
+
+    let both_annotated = format!(
+        "{HEADER}r\t99\tchr1\t110\t30\t4M\t=\t130\t24\tAAAA\tIIII\tNH:i:1\n\
+         r\t147\tchr1\t130\t30\t4M\t=\t110\t-24\tAAAA\tIIII\tNH:i:1\n"
+    );
+    counts(
+        htseq(&both_annotated, "pos", &[]),
+        &format!("G1\t1\nG2\t0\n{HTSEQ_COUNTERS}"),
+    );
+}
