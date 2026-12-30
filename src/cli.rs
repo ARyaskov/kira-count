@@ -25,7 +25,7 @@ use crate::interval::{Interval, OverlapMode};
 use crate::kci::{self, BuildParams};
 use crate::output::{
     RUN_OUTPUTS, SummaryMeta, TableFormat, atomic_write, build_featurecounts_rows,
-    publish_featurecounts, publish_run, write_bulk_bundle, write_featurecounts,
+    publish_featurecounts, publish_run, stream_bulk_bundle, write_featurecounts,
     write_featurecounts_summary, write_htseq, write_htseq_multi, write_mtx_multi, write_native,
     write_native_multi,
 };
@@ -690,30 +690,26 @@ fn cmd_count(
         ));
     }
     let params = count_params(args, None, globals)?;
-    let run = run_count_with_group_requirement(
-        &params,
-        &args.count_options(),
-        args.group_values.map_or(
-            GroupValueRequirement::Inherit,
-            GroupValueRequirement::Require,
-        ),
-    )?;
-    let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
-    let counters: Vec<&Counter> = run.counters.iter().collect();
+    let group = args.group_values.map_or(
+        GroupValueRequirement::Inherit,
+        GroupValueRequirement::Require,
+    );
     let fractional = params
         .resolve_counting_config()?
         .resolved_policy()
         .fractional();
     if out_format == OutFormatArg::MtxBundle {
-        run.require_complete_coverage()?;
-        return write_bulk_bundle(
+        return stream_bulk_bundle(
             output.expect("bundle destination checked above"),
-            &run.feature_ids,
-            &samples,
-            &counters,
+            &params,
+            &args.count_options(),
+            group,
             fractional,
         );
     }
+    let run = run_count_with_group_requirement(&params, &args.count_options(), group)?;
+    let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
+    let counters: Vec<&Counter> = run.counters.iter().collect();
     match output {
         Some(path) => atomic_write(path, |buffer| {
             emit_native(

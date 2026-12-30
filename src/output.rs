@@ -541,12 +541,7 @@ pub fn write_mtx_multi(
     Ok(())
 }
 
-fn validate_matrix_axes(
-    feature_ids: &[String],
-    columns: &[String],
-    counters: &[&Counter],
-    fractional: bool,
-) -> Result<()> {
+fn validate_labels(feature_ids: &[String], columns: &[String]) -> Result<()> {
     for (axis, labels) in [("feature", feature_ids), ("column", columns)] {
         let mut seen = BTreeSet::new();
         if labels.iter().any(|label| {
@@ -557,6 +552,16 @@ fn validate_matrix_axes(
             )));
         }
     }
+    Ok(())
+}
+
+fn validate_matrix_axes(
+    feature_ids: &[String],
+    columns: &[String],
+    counters: &[&Counter],
+    fractional: bool,
+) -> Result<()> {
+    validate_labels(feature_ids, columns)?;
     if counters.is_empty() || counters.len() != columns.len() {
         return Err(Error::Config(
             "matrix requires one counter per column".into(),
@@ -602,34 +607,105 @@ pub fn write_bulk_bundle(
         write_compressed(&stage.join("matrix.mtx.gz"), true, |w| {
             write_mtx_multi(w, feature_ids, samples, counters, fractional)
         })?;
-        write_compressed(&stage.join("features.tsv.gz"), true, |w| {
-            for id in feature_ids {
-                writeln!(w, "{id}")?;
-            }
-            Ok(())
-        })?;
-        write_compressed(&stage.join("samples.tsv.gz"), true, |w| {
-            for sample in samples {
-                writeln!(w, "{sample}")?;
-            }
-            Ok(())
-        })?;
-        let metadata = serde_json::json!({
-            "schema_version": 1,
-            "tool_version": crate::VERSION,
-            "rows": "features",
-            "columns": "samples",
-            "shape": [feature_ids.len(), samples.len()],
-            "matrix_field": if fractional { "real" } else { "integer" },
-            "value_units": if fractional { "weighted_assignments" } else { "integer_assignments" }
-        });
-        fs::write(
-            stage.join("metadata.json"),
-            serde_json::to_vec_pretty(&metadata)
-                .map_err(|error| Error::Format(error.to_string()))?,
-        )?;
-        Ok(())
+        write_bulk_axes(stage, feature_ids, samples, fractional)
     })
+}
+
+/// Spool only nonzero coordinates. Matrix Market requires nnz before data.
+pub(crate) fn stream_bulk_bundle(
+    dir: &Path,
+    params: &crate::pipeline::CountParams,
+    options: &crate::pipeline::CountOptions,
+    group: crate::pipeline::GroupValueRequirement,
+    fractional: bool,
+) -> Result<()> {
+    publish_matrix_bundle(dir, |stage| {
+        let coords = stage.join("coordinates.tmp");
+        let mut out = BufWriter::new(fs::File::create_new(&coords)?);
+        let mut samples = Vec::with_capacity(params.inputs.len());
+        let mut nnz = 0u64;
+        let run = crate::pipeline::for_each_count_column(
+            params,
+            options,
+            group,
+            |input, index, counter| {
+                if samples.is_empty() {
+                    validate_labels(
+                        &index.feature_ids,
+                        &params
+                            .inputs
+                            .iter()
+                            .map(|i| i.name.clone())
+                            .collect::<Vec<_>>(),
+                    )?;
+                }
+                samples.push(input.name.clone());
+                for (row, &integer) in counter.integer.iter().enumerate() {
+                    let part = counter.fractional.get(row).copied().unwrap_or_default();
+                    if !fractional && part != 0 {
+                        return Err(Error::Config("non-integral value in integer matrix".into()));
+                    }
+                    if integer != 0 || part != 0 {
+                        writeln!(
+                            out,
+                            "{} {} {}",
+                            row + 1,
+                            samples.len(),
+                            count_cell(&counter, row, fractional)
+                        )?;
+                        nnz += 1;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        run.require_complete_coverage()?;
+        out.flush()?;
+        drop(out);
+        write_compressed(&stage.join("matrix.mtx.gz"), true, |w| {
+            let field = if fractional { "real" } else { "integer" };
+            writeln!(w, "%%MatrixMarket matrix coordinate {field} general")?;
+            writeln!(w, "{} {} {nnz}", run.feature_ids.len(), samples.len())?;
+            io::copy(&mut fs::File::open(&coords)?, w)?;
+            Ok(())
+        })?;
+        fs::remove_file(coords)?;
+        write_bulk_axes(stage, &run.feature_ids, &samples, fractional)
+    })
+}
+
+fn write_bulk_axes(
+    stage: &Path,
+    feature_ids: &[String],
+    samples: &[String],
+    fractional: bool,
+) -> Result<()> {
+    write_compressed(&stage.join("features.tsv.gz"), true, |w| {
+        for id in feature_ids {
+            writeln!(w, "{id}")?;
+        }
+        Ok(())
+    })?;
+    write_compressed(&stage.join("samples.tsv.gz"), true, |w| {
+        for sample in samples {
+            writeln!(w, "{sample}")?;
+        }
+        Ok(())
+    })?;
+    let metadata = serde_json::json!({
+        "schema_version": 1,
+        "tool_version": crate::VERSION,
+        "rows": "features",
+        "columns": "samples",
+        "shape": [feature_ids.len(), samples.len()],
+        "matrix_field": if fractional { "real" } else { "integer" },
+        "value_units": if fractional { "weighted_assignments" } else { "integer_assignments" }
+    });
+    fs::write(
+        stage.join("metadata.json"),
+        serde_json::to_vec_pretty(&metadata).map_err(|error| Error::Format(error.to_string()))?,
+    )?;
+    Ok(())
 }
 
 /// Writes a 10x-style integer MEX dataset for one column.

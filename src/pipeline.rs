@@ -370,6 +370,24 @@ pub fn run_count_with_group_requirement(
     options: &CountOptions,
     group_requirement: GroupValueRequirement,
 ) -> Result<CountRun> {
+    let mut counters = Vec::with_capacity(params.inputs.len());
+    let mut run = for_each_count_column(params, options, group_requirement, |_, _, counter| {
+        counters.push(counter);
+        Ok(())
+    })?;
+    run.counters = counters;
+    Ok(run)
+}
+
+/// Deliver each sample in input order without retaining previous counters.
+/// The returned run contains metadata and an empty counter vector. Callers
+/// publishing output should stage columns until the entire run succeeds.
+pub fn for_each_count_column(
+    params: &CountParams,
+    options: &CountOptions,
+    group_requirement: GroupValueRequirement,
+    mut consume: impl FnMut(&CountInput, &FeatureIndex, Counter) -> Result<()>,
+) -> Result<CountRun> {
     let CountOptions {
         reference:
             ReferenceCheckOptions {
@@ -414,7 +432,6 @@ pub fn run_count_with_group_requirement(
     if params.verbose {
         progress(params, format!("resolved counting config: {config:?}"));
     }
-    let mut counters = Vec::with_capacity(params.inputs.len());
     let mut coverage_gaps = Vec::new();
     let mut reference_inputs = Vec::with_capacity(params.inputs.len());
     let counting = Instant::now();
@@ -474,8 +491,7 @@ pub fn run_count_with_group_requirement(
         }
         let mut counter = match count_reader(reader, params, &index, &config, params.order) {
             Ok(counter) => counter,
-            // Reopen when the name validator finds a repeat or exhausts
-            // its budget. Stdin cannot be replayed for external grouping.
+            // Reopen only when the name validator finds a repeat. Stdin cannot be replayed for external grouping.
             Err(Error::InputOrder(reason)) if input.path != "-" => {
                 progress(
                     params,
@@ -530,7 +546,7 @@ pub fn run_count_with_group_requirement(
                 counter.stats.warnings.push(reason);
             }
         }
-        counters.push(counter);
+        consume(input, &index, counter)?;
     }
     if params.verbose {
         progress(
@@ -542,7 +558,7 @@ pub fn run_count_with_group_requirement(
         feature_ids: index.feature_ids.clone(),
         records,
         index,
-        counters,
+        counters: Vec::new(),
         fingerprint,
         annotation_provenance: provenance,
         coverage_gaps,

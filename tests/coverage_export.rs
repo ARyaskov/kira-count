@@ -44,3 +44,27 @@ fn bulk_export_requires_a_whole_input_and_the_selected_dictionary() {
     assert!(run(&[]).status.success());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn failed_late_column_never_publishes_the_cohort() {
+    let dir = std::env::temp_dir().join(format!("kira-cohort-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("output");
+    let result = Command::new(env!("CARGO_BIN_EXE_kira-count"))
+        .args([
+            "count",
+            "--annotation",
+            "tests/fixtures/genes.gtf",
+            "--bam",
+            "tests/fixtures/reads.sam",
+            "--bam",
+        ])
+        .arg(dir.join("missing.bam"))
+        .args(["--out-format", "mtx-bundle", "--output"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(dir.read_dir().unwrap().next().is_none());
+    fs::remove_dir(dir).unwrap();
+}
