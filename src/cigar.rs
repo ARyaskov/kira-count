@@ -6,7 +6,7 @@
 //! aligned blocks, and `N` yields a splice junction.
 
 use crate::error::{Error, Result};
-use crate::interval::Interval;
+use crate::interval::{Interval, merge_segments};
 
 /// A single CIGAR operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +198,62 @@ impl Cigar {
         let mut blocks = Vec::new();
         self.aligned_blocks_into(ref_start, &mut blocks)?;
         Ok(blocks)
+    }
+
+    /// Covered blocks on a linear or circular reference. A circular length
+    /// projects covered coordinates modulo that length and coalesces duplicate
+    /// reference bases covered in multiple revolutions.
+    pub fn aligned_blocks_on_reference(
+        &self,
+        ref_start: u64,
+        circular_length: Option<u64>,
+    ) -> Result<Vec<Interval>> {
+        let mut blocks = Vec::new();
+        self.aligned_blocks_on_reference_into(ref_start, circular_length, &mut blocks)?;
+        Ok(blocks)
+    }
+
+    pub(crate) fn aligned_blocks_on_reference_into(
+        &self,
+        ref_start: u64,
+        circular_length: Option<u64>,
+        blocks: &mut Vec<Interval>,
+    ) -> Result<()> {
+        if let Some(length) = circular_length
+            && ref_start >= length
+        {
+            return Err(Error::InvalidCoordinate(format!(
+                "alignment start {ref_start} is outside circular reference length {length}"
+            )));
+        }
+        self.aligned_blocks_into(ref_start, blocks)?;
+        let Some(length) = circular_length else {
+            return Ok(());
+        };
+        let mut projected = false;
+        let original_len = blocks.len();
+        for i in 0..original_len {
+            let block = blocks[i];
+            if block.end <= length {
+                continue;
+            }
+            projected = true;
+            if block.len() >= length {
+                blocks.clear();
+                blocks.push(Interval::new(0, length)?);
+                return Ok(());
+            }
+            let start = block.start % length;
+            let first_len = block.len().min(length - start);
+            blocks[i] = Interval::new(start, start + first_len)?;
+            if first_len < block.len() {
+                blocks.push(Interval::new(0, block.len() - first_len)?);
+            }
+        }
+        if projected {
+            merge_segments(blocks);
+        }
+        Ok(())
     }
 
     pub(crate) fn aligned_blocks_into(

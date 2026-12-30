@@ -187,3 +187,96 @@ fn unknown_strand_and_fasta_are_accepted_by_direct_and_index_paths() {
     assert!(ok, "{err}");
     assert_eq!(indexed, direct);
 }
+
+#[test]
+fn circular_alignment_wraps_in_sam_and_bam_with_direct_and_indexed_annotation() {
+    use noodles_sam::alignment::io::Write as _;
+
+    let tmp = TempDir::new();
+    let gff = tmp.0.join("origin.gff3");
+    let kci = tmp.0.join("origin.kci");
+    let sam = tmp.0.join("reads.sam");
+    let bam = tmp.0.join("reads.bam");
+    let records = concat!(
+        "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:c\tLN:100\tTP:circular\n",
+        "a\t0\tc\t98\t60\t6M\t*\t0\t0\tAAAAAA\t*\tNH:i:1\n",
+        "b\t0\tc\t99\t60\t2M1N2M\t*\t0\t0\tAAAA\t*\tNH:i:1\n",
+    );
+    fs::write(
+        &gff,
+        concat!(
+            "##sequence-region c 1 100\n",
+            "c\ts\tregion\t1\t100\t.\t+\t.\tIs_circular=true\n",
+            "c\ts\texon\t1\t3\t.\t+\t.\tgene_id=g\n",
+        ),
+    )
+    .unwrap();
+    fs::write(&sam, records).unwrap();
+    let mut reader = noodles_sam::io::Reader::new(records.as_bytes());
+    let header = reader.read_header().unwrap();
+    let mut writer = noodles_bam::io::Writer::new(fs::File::create(&bam).unwrap());
+    writer.write_header(&header).unwrap();
+    let mut record = noodles_sam::alignment::RecordBuf::default();
+    while reader.read_record_buf(&header, &mut record).unwrap() > 0 {
+        writer.write_alignment_record(&header, &record).unwrap();
+    }
+    writer.try_finish().unwrap();
+
+    let (ok, _, err) = run(&["index", "--annotation", path(&gff), "--output", path(&kci)]);
+    assert!(ok, "{err}");
+    for input in [&sam, &bam] {
+        for (option, annotation) in [("--annotation", &gff), ("--index", &kci)] {
+            let (ok, output, err) = run(&[
+                "count",
+                "--unit",
+                "alignment",
+                "--bam",
+                path(input),
+                option,
+                path(annotation),
+            ]);
+            assert!(ok, "{err}");
+            assert_eq!(output, "g\t2\n");
+
+            let (ok, output, err) = run(&[
+                "count",
+                "--unit",
+                "alignment",
+                "--bam",
+                path(input),
+                option,
+                path(annotation),
+                "--min-overlap",
+                "3",
+            ]);
+            assert!(ok, "{err}");
+            assert_eq!(output, "g\t1\n");
+        }
+    }
+
+    let (ok, _, err) = run(&[
+        "count",
+        "--unit",
+        "alignment",
+        "--bam",
+        path(&bam),
+        "--annotation",
+        path(&gff),
+        "--region",
+        "c:1-3",
+    ]);
+    assert!(!ok && err.contains("circular reference"), "{err}");
+
+    fs::write(&sam, records.replace("TP:circular", "TP:linear")).unwrap();
+    let (ok, output, err) = run(&[
+        "count",
+        "--unit",
+        "alignment",
+        "--bam",
+        path(&sam),
+        "--annotation",
+        path(&gff),
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(output, "g\t0\n");
+}

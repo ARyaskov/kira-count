@@ -26,7 +26,9 @@ use noodles_bgzf as bgzf;
 use noodles_bgzf::io::Seek as _;
 use noodles_core::Region;
 use noodles_csi::{BinningIndex, binning_index::index::reference_sequence::bin::Chunk};
-use noodles_sam::header::record::value::map::reference_sequence::tag::MD5_CHECKSUM;
+use noodles_sam::header::record::value::map::reference_sequence::tag::{
+    MD5_CHECKSUM, MOLECULE_TOPOLOGY,
+};
 
 use crate::annotation::sam_pos_to_zero_based;
 use crate::cigar::Cigar;
@@ -37,9 +39,16 @@ use crate::error::{Error, Result};
 pub struct Header {
     /// `@SQ SN` values, or BAM binary reference names, in order.
     pub ref_names: Vec<String>,
+    /// Lengths of explicitly circular references, keyed by reference id.
+    pub circular_lengths: HashMap<u32, u64>,
 }
 
 impl Header {
+    /// Length of an explicitly circular reference.
+    pub fn circular_length(&self, ref_id: u32) -> Option<u64> {
+        self.circular_lengths.get(&ref_id).copied()
+    }
+
     /// The reference id for `name`, or `None` when absent.
     pub fn ref_id(&self, name: &str) -> Option<u32> {
         self.ref_names
@@ -57,23 +66,33 @@ pub(crate) struct SequenceIdentity {
 }
 
 fn alignment_dictionary(header: &noodles_sam::Header) -> (Header, Vec<SequenceIdentity>) {
-    let (ref_names, sequences) = header
-        .reference_sequences()
-        .iter()
-        .map(|(name, entry)| {
-            (
-                String::from_utf8_lossy(name).into_owned(),
-                SequenceIdentity {
-                    length: Some(entry.length().get() as u64),
-                    md5: entry
-                        .other_fields()
-                        .get(&MD5_CHECKSUM)
-                        .map(|digest| String::from_utf8_lossy(digest).into_owned()),
-                },
-            )
-        })
-        .unzip();
-    (Header { ref_names }, sequences)
+    let references = header.reference_sequences();
+    let mut header = Header {
+        ref_names: Vec::with_capacity(references.len()),
+        ..Header::default()
+    };
+    let mut sequences = Vec::with_capacity(references.len());
+    for (id, (name, entry)) in references.iter().enumerate() {
+        let length = entry.length().get() as u64;
+        if entry
+            .other_fields()
+            .get(&MOLECULE_TOPOLOGY)
+            .is_some_and(|value| value.as_slice() == b"circular")
+        {
+            header.circular_lengths.insert(id as u32, length);
+        }
+        header
+            .ref_names
+            .push(String::from_utf8_lossy(name).into_owned());
+        sequences.push(SequenceIdentity {
+            length: Some(length),
+            md5: entry
+                .other_fields()
+                .get(&MD5_CHECKSUM)
+                .map(|digest| String::from_utf8_lossy(digest).into_owned()),
+        });
+    }
+    (header, sequences)
 }
 
 /// One normalized alignment record.
@@ -441,7 +460,7 @@ impl Reader {
                 "CRAM requires a named input file".to_string(),
             )),
             ReaderKind::Sam => {
-                let mut ref_names = Vec::new();
+                let mut header = Header::default();
                 let mut sequences = Vec::new();
                 let mut pending = None;
                 let mut line = String::new();
@@ -453,8 +472,18 @@ impl Reader {
                     }
                     let trimmed = line.trim_end_matches(['\r', '\n']);
                     if trimmed.starts_with('@') {
-                        if let Some((name, identity)) = sam_sq(trimmed)? {
-                            ref_names.push(name);
+                        if let Some(SamReference {
+                            name,
+                            identity,
+                            circular_length,
+                        }) = sam_sq(trimmed)?
+                        {
+                            if let Some(length) = circular_length {
+                                header
+                                    .circular_lengths
+                                    .insert(header.ref_names.len() as u32, length);
+                            }
+                            header.ref_names.push(name);
                             sequences.push(identity);
                         }
                     } else {
@@ -462,14 +491,14 @@ impl Reader {
                         break;
                     }
                 }
-                let mut sam_ref_index = HashMap::with_capacity(ref_names.len());
-                for (i, name) in ref_names.iter().enumerate() {
+                let mut sam_ref_index = HashMap::with_capacity(header.ref_names.len());
+                for (i, name) in header.ref_names.iter().enumerate() {
                     if sam_ref_index.insert(name.clone(), i as u32).is_some() {
                         return Err(Error::Format(format!("duplicate @SQ SN {name}")));
                     }
                 }
                 Ok(Self {
-                    header: Header { ref_names },
+                    header,
                     sequences,
                     kind,
                     inner: Inner::Sam { input, pending },
@@ -511,7 +540,6 @@ impl Reader {
             .map_err(|err| Error::Config(format!("invalid region: {err}")))?;
         let mut reader = bam::io::Reader::new(File::open(path)?);
         let header = reader.read_header()?;
-        let index = bam::fs::read_associated_index(path)?;
         let ref_id = header
             .reference_sequences()
             .get_index_of(region.name())
@@ -521,6 +549,16 @@ impl Reader {
                     region.name()
                 ))
             })?;
+        let (header, sequences) = alignment_dictionary(&header);
+        let ref_id = u32::try_from(ref_id)
+            .map_err(|_| Error::Format("BAM reference id exceeds u32".to_string()))?;
+        if header.circular_length(ref_id).is_some() {
+            return Err(Error::Unsupported(format!(
+                "indexed region queries do not support circular reference `{}`; use a whole-file scan",
+                region.name()
+            )));
+        }
+        let index = bam::fs::read_associated_index(path)?;
         let interval = region.interval();
         if interval
             .start()
@@ -529,13 +567,12 @@ impl Reader {
         {
             return Err(Error::Config("region start exceeds end".to_string()));
         }
-        let chunks = index.query(ref_id, interval)?;
+        let chunks = index.query(ref_id as usize, interval)?;
         let source = IndexedBamSource {
             reader: reader.into_inner(),
             chunks: chunks.into(),
             active_end: None,
-            ref_id: u32::try_from(ref_id)
-                .map_err(|_| Error::Format("BAM reference id exceeds u32".to_string()))?,
+            ref_id,
             start: interval
                 .start()
                 .map(|start| usize::from(start) as u64 - 1)
@@ -545,7 +582,6 @@ impl Reader {
                 .map(|end| usize::from(end) as u64)
                 .unwrap_or(u64::MAX),
         };
-        let (header, sequences) = alignment_dictionary(&header);
         Ok(Self {
             header,
             sequences,
@@ -922,14 +958,21 @@ fn convert_cram_record(
     })
 }
 
-/// Extracts the sequence identity fields from an @SQ line.
-fn sam_sq(line: &str) -> Result<Option<(String, SequenceIdentity)>> {
+struct SamReference {
+    name: String,
+    identity: SequenceIdentity,
+    circular_length: Option<u64>,
+}
+
+/// Extracts the sequence identity and topology fields from an @SQ line.
+fn sam_sq(line: &str) -> Result<Option<SamReference>> {
     let Some(fields) = line.strip_prefix("@SQ\t") else {
         return Ok(None);
     };
     let mut name = None;
     let mut length = None;
     let mut md5 = None;
+    let mut circular = None;
     for field in fields.split('\t') {
         match field.split_once(':') {
             Some(("SN", value)) if !value.is_empty() && name.is_none() => {
@@ -944,7 +987,10 @@ fn sam_sq(line: &str) -> Result<Option<(String, SequenceIdentity)>> {
                     );
             }
             Some(("M5", value)) if md5.is_none() => md5 = Some(value.to_owned()),
-            Some(("SN" | "LN" | "M5", _)) => {
+            Some(("TP", "circular" | "linear")) if circular.is_none() => {
+                circular = Some(field == "TP:circular");
+            }
+            Some(("SN" | "LN" | "M5" | "TP", _)) => {
                 return Err(Error::Format(format!(
                     "invalid or repeated @SQ field {field}"
                 )));
@@ -952,7 +998,16 @@ fn sam_sq(line: &str) -> Result<Option<(String, SequenceIdentity)>> {
             _ => {}
         }
     }
-    Ok(name.map(|name| (name, SequenceIdentity { length, md5 })))
+    let circular_length = if circular == Some(true) {
+        Some(length.ok_or_else(|| Error::Format("circular @SQ requires a positive LN".into()))?)
+    } else {
+        None
+    };
+    Ok(name.map(|name| SamReference {
+        name,
+        identity: SequenceIdentity { length, md5 },
+        circular_length,
+    }))
 }
 
 /// Parses one SAM alignment line, returning the record and any reference
@@ -1777,6 +1832,7 @@ mod tests {
     fn header_ref_names_and_lookup() {
         let header = Header {
             ref_names: vec!["chr1".to_string(), "chr2".to_string()],
+            ..Header::default()
         };
         assert_eq!(header.ref_id("chr1"), Some(0));
         assert_eq!(header.ref_id("chr2"), Some(1));

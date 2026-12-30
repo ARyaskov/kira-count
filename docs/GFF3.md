@@ -15,3 +15,13 @@ the normalized geometry and group identities.
 
 Parsing GFF3 currently retains the complete parent graph in memory. The working
 memory budget does not cap text annotation parsing or the process RSS.
+
+## Alignment topology
+
+For a whole-file scan, mark each circular alignment reference with
+`TP:circular` and a positive `LN` in its SAM sequence dictionary. The reader
+projects covered CIGAR blocks onto the circle before overlap resolution.
+A query restricted to a circular reference through a linear BAM index is
+rejected because the index can omit reads starting near the other end.
+Rust callers constructing `Header` literals can use `..Header::default()`
+for an all-linear dictionary.

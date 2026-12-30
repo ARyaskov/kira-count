@@ -846,7 +846,11 @@ fn overlap_candidates(
         // contributes no features.
         if let Some(chr_id) = scratch.references.get(ref_id as usize).copied().flatten() {
             if simple_union {
-                if let Err(message) = cigar.aligned_blocks_into(pos, &mut scratch.blocks) {
+                if let Err(message) = cigar.aligned_blocks_on_reference_into(
+                    pos,
+                    header.circular_length(ref_id),
+                    &mut scratch.blocks,
+                ) {
                     stats.warnings.push(format!("read `{qname}`: {message}"));
                     continue;
                 }
@@ -867,7 +871,7 @@ fn overlap_candidates(
                 }
                 continue;
             }
-            match cigar.aligned_blocks(pos) {
+            match cigar.aligned_blocks_on_reference(pos, header.circular_length(ref_id)) {
                 // A CIGAR without reference-covering ops (only S/I/H/P)
                 // aligns zero reference bases; an empty entry would later
                 // index an empty merged block list.
@@ -1321,6 +1325,7 @@ mod tests {
     fn header_for(index: &FeatureIndex) -> Header {
         Header {
             ref_names: index.chromosomes.clone(),
+            ..Header::default()
         }
     }
 
@@ -2314,6 +2319,7 @@ mod tests {
         // Header order intentionally differs from index order.
         let header = Header {
             ref_names: vec!["chr1".into(), "absent".into(), "chr0".into()],
+            ..Header::default()
         };
         let mut reads = [
             (2, 4, "3M"),
@@ -2411,6 +2417,7 @@ mod tests {
             let index = FeatureIndex::build(&records).expect("index");
             let header = Header {
                 ref_names: vec!["chr1".into(), "chr0".into(), "absent".into()],
+                ..Header::default()
             };
             let mut left = record("pair", 0x41, Some(draw(3) as u32), Some(draw(16)), "2M1I2M");
             let mut right = record("pair", 0x81, Some(draw(3) as u32), Some(draw(16)), "2M2N2M");
