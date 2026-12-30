@@ -774,6 +774,8 @@ fn parse_gff3(
     let mut all = Vec::new();
     let mut group_values = Vec::new();
     let mut by_id: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut lengths = BTreeMap::<String, u64>::new();
+    let mut circular = BTreeSet::<String>::new();
     for (line_number, line) in lines.lines().enumerate() {
         let line = line?;
         let line = line.trim_end_matches(['\r', '\n']);
@@ -781,6 +783,54 @@ fn parse_gff3(
             return Err(Error::Unsupported(
                 "embedded FASTA in GFF3 is not supported".to_string(),
             ));
+        }
+        if let Some(directive) = line.strip_prefix("##sequence-region ") {
+            let fields: Vec<_> = directive.split_whitespace().collect();
+            if fields.len() != 3 {
+                return Err(Error::Format(format!(
+                    "GFF3 line {}: invalid sequence-region",
+                    line_number + 1
+                )));
+            }
+            let start = fields[1]
+                .parse::<u64>()
+                .ok()
+                .filter(|&value| value > 0)
+                .ok_or_else(|| {
+                    Error::Format(format!(
+                        "GFF3 line {}: invalid sequence start",
+                        line_number + 1
+                    ))
+                })?;
+            let length = fields[2]
+                .parse::<u64>()
+                .ok()
+                .filter(|&value| value > 0)
+                .ok_or_else(|| {
+                    Error::Format(format!(
+                        "GFF3 line {}: invalid sequence length",
+                        line_number + 1
+                    ))
+                })?;
+            if start > length {
+                return Err(Error::Format(format!(
+                    "GFF3 line {}: inverted sequence-region",
+                    line_number + 1
+                )));
+            }
+            if start != 1 {
+                continue;
+            }
+            let name = resolver.resolve(fields[0])?;
+            if lengths
+                .insert(name.clone(), length)
+                .is_some_and(|previous| previous != length)
+            {
+                return Err(Error::Format(format!(
+                    "GFF3: conflicting sequence lengths for `{name}`"
+                )));
+            }
+            continue;
         }
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -802,10 +852,28 @@ fn parse_gff3(
                 attributes.legacy.insert("ID".into(), id.to_owned());
             }
         }
+        let chr = resolver.resolve(fields[0])?;
+        if fields[2] == "region"
+            && attributes
+                .legacy
+                .get("Is_circular")
+                .is_some_and(|v| v == "true")
+        {
+            circular.insert(chr.clone());
+            if start == 0
+                && lengths
+                    .insert(chr.clone(), end)
+                    .is_some_and(|previous| previous != end)
+            {
+                return Err(Error::Format(format!(
+                    "GFF3: conflicting sequence lengths for `{chr}`"
+                )));
+            }
+        }
         group_values.push(attributes.grouping);
         all.push(FeatureRecord {
             group_id: String::new(),
-            chr: resolver.resolve(fields[0])?,
+            chr,
             start,
             end,
             strand,
@@ -816,10 +884,43 @@ fn parse_gff3(
         });
     }
 
+    for record in &mut all {
+        if circular.contains(&record.chr) {
+            let length = *lengths.get(&record.chr).ok_or_else(|| {
+                Error::Format(format!(
+                    "GFF3: circular sequence `{}` has no length",
+                    record.chr
+                ))
+            })?;
+            if record.start >= length || record.end - record.start > length {
+                return Err(Error::InvalidCoordinate(format!(
+                    "GFF3: feature on circular sequence `{}` exceeds one revolution",
+                    record.chr
+                )));
+            }
+            if record.end > length {
+                record.blocks = vec![
+                    Interval::new(record.start, length)?,
+                    Interval::new(0, record.end - length)?,
+                ];
+            }
+        } else if lengths
+            .get(&record.chr)
+            .is_some_and(|&length| record.end > length)
+        {
+            return Err(Error::InvalidCoordinate(format!(
+                "GFF3: feature extends beyond non-circular sequence `{}`",
+                record.chr
+            )));
+        }
+    }
+
     let graph = GffGraph {
         records: &all,
         group_values: &group_values,
         by_id,
+        lengths: &lengths,
+        circular: &circular,
     };
     graph.validate()?;
     let mut records = Vec::new();
@@ -864,6 +965,8 @@ struct GffGraph<'a> {
     records: &'a [FeatureRecord],
     group_values: &'a [Vec<String>],
     by_id: BTreeMap<String, Vec<usize>>,
+    lengths: &'a BTreeMap<String, u64>,
+    circular: &'a BTreeSet<String>,
 }
 
 impl GffGraph<'_> {
@@ -903,6 +1006,15 @@ impl GffGraph<'_> {
                             )));
                         }
                         covered |= model.start <= record.start && model.end >= record.end;
+                        if self.circular.contains(&record.chr)
+                            && let Some(&length) = self.lengths.get(&record.chr)
+                            && let (Some(start), Some(end)) = (
+                                record.start.checked_add(length),
+                                record.end.checked_add(length),
+                            )
+                        {
+                            covered |= model.start <= start && model.end >= end;
+                        }
                         edges[part].push(child);
                         incoming[child] += 1;
                     }

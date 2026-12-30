@@ -1,0 +1,143 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "kira-gff3-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run(args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_kira-count"))
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+fn path(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+#[test]
+fn circular_features_count_at_both_ends_directly_and_in_kci() {
+    let tmp = TempDir::new();
+    let gff = tmp.0.join("circular.gff3");
+    let sam = tmp.0.join("reads.sam");
+    let kci = tmp.0.join("circular.kci");
+    fs::write(
+        &gff,
+        concat!(
+            "##gff-version 3\n##sequence-region c 1 100\n",
+            "c\ts\tregion\t1\t100\t.\t+\t.\tID=c;Is_circular=true\n",
+            "c\ts\tgene\t95\t105\t.\t+\t.\tID=g\n",
+            "c\ts\tmRNA\t95\t105\t.\t+\t.\tID=t;Parent=g\n",
+            "c\ts\texon\t95\t105\t.\t+\t.\tID=e;Parent=t\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &sam,
+        concat!(
+            "@SQ\tSN:c\tLN:100\n",
+            "a\t0\tc\t2\t60\t2M\t*\t0\t0\tAA\t*\tNH:i:1\n",
+            "b\t0\tc\t96\t60\t2M\t*\t0\t0\tAA\t*\tNH:i:1\n",
+            "c\t0\tc\t50\t60\t2M\t*\t0\t0\tAA\t*\tNH:i:1\n",
+        ),
+    )
+    .unwrap();
+    let (ok, direct, err) = run(&[
+        "count",
+        "--unit",
+        "alignment",
+        "--bam",
+        path(&sam),
+        "--annotation",
+        path(&gff),
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(direct, "g\t2\n");
+    let (ok, _, err) = run(&["index", "--annotation", path(&gff), "--output", path(&kci)]);
+    assert!(ok, "{err}");
+    let (ok, indexed, err) = run(&[
+        "count",
+        "--unit",
+        "alignment",
+        "--bam",
+        path(&sam),
+        "--index",
+        path(&kci),
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(indexed, direct);
+}
+
+#[test]
+fn circular_parent_can_contain_a_child_near_origin() {
+    let tmp = TempDir::new();
+    let gff = tmp.0.join("circular.gff3");
+    fs::write(
+        &gff,
+        concat!(
+            "##sequence-region c 1 100\n",
+            "c\ts\tregion\t1\t100\t.\t+\t.\tIs_circular=true\n",
+            "c\ts\tgene\t95\t105\t.\t+\t.\tID=g\n",
+            "c\ts\tmRNA\t95\t105\t.\t+\t.\tID=t;Parent=g\n",
+            "c\ts\texon\t2\t3\t.\t+\t.\tParent=t\n",
+        ),
+    )
+    .unwrap();
+    let (ok, _, err) = run(&[
+        "index",
+        "--annotation",
+        path(&gff),
+        "--output",
+        path(&tmp.0.join("out.kci")),
+    ]);
+    assert!(ok, "{err}");
+}
+
+#[test]
+fn invalid_circular_geometry_is_rejected() {
+    let tmp = TempDir::new();
+    let gff = tmp.0.join("invalid.gff3");
+    fs::write(
+        &gff,
+        concat!(
+            "##sequence-region c 1 100\n",
+            "c\ts\tregion\t1\t100\t.\t+\t.\tIs_circular=true\n",
+            "c\ts\texon\t95\t196\t.\t+\t.\tgene_id=g\n",
+        ),
+    )
+    .unwrap();
+    let (ok, _, err) = run(&[
+        "index",
+        "--annotation",
+        path(&gff),
+        "--output",
+        path(&tmp.0.join("out.kci")),
+    ]);
+    assert!(!ok && err.contains("one revolution"), "{err}");
+}
