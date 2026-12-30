@@ -73,3 +73,10 @@ Its schema 1 metadata declares `coverage=unknown`. The matching
 kira-matrix `CountBundle::read` accepts this declaration and preserves the
 uncertainty. `read_complete` requires explicit complete coverage. Both
 axes require unique labels with at least one non-whitespace character.
+
+## Typed MEX features
+
+Use `write_mex_features` with one `MexFeature` per row to retain distinct
+IDs, display names and measurement types. Display names may repeat. IDs
+identify rows and must be unique. The original writers still use each ID
+as its name and label every row as Gene Expression.

@@ -1309,6 +1309,64 @@ pub fn write_mex_dir_multi(
     counters: &[&Counter],
     compress: bool,
 ) -> Result<()> {
+    write_mex_rows(dir, feature_ids, barcodes, counters, compress, |w, row| {
+        let id = &feature_ids[row];
+        writeln!(w, "{id}\t{id}\tGene Expression")?;
+        Ok(())
+    })
+}
+
+/// Metadata for one row of a 10x feature-barcode matrix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MexFeature {
+    pub id: String,
+    pub name: String,
+    pub feature_type: String,
+}
+
+/// Preserve the names, types and original order of all feature modalities.
+/// The counters must contain integer counts in the same row order.
+pub fn write_mex_features(
+    dir: &Path,
+    features: &[MexFeature],
+    barcodes: &[String],
+    counters: &[&Counter],
+    compress: bool,
+) -> Result<()> {
+    for feature in features {
+        if feature.name.trim().is_empty()
+            || feature.name.chars().any(char::is_control)
+            || !matches!(
+                feature.feature_type.as_str(),
+                "Gene Expression"
+                    | "Antibody Capture"
+                    | "CRISPR Guide Capture"
+                    | "Multiplexing Capture"
+                    | "CUSTOM"
+            )
+        {
+            return Err(Error::Config(format!(
+                "invalid MEX metadata for feature {:?}",
+                feature.id
+            )));
+        }
+    }
+    let ids: Vec<_> = features.iter().map(|feature| feature.id.clone()).collect();
+    write_mex_rows(dir, &ids, barcodes, counters, compress, |w, row| {
+        let f = &features[row];
+        writeln!(w, "{}\t{}\t{}", f.id, f.name, f.feature_type)?;
+        Ok(())
+    })
+}
+
+fn write_mex_rows(
+    dir: &Path,
+    feature_ids: &[String],
+    barcodes: &[String],
+    counters: &[&Counter],
+    compress: bool,
+    emit: impl Fn(&mut dyn Write, usize) -> Result<()>,
+) -> Result<()> {
     validate_matrix_axes(feature_ids, barcodes, counters, false)?;
     let suffix = if compress { ".gz" } else { "" };
     publish_matrix_bundle(dir, |stage| {
@@ -1319,8 +1377,8 @@ pub fn write_mex_dir_multi(
             &stage.join(format!("features.tsv{suffix}")),
             compress,
             |w| {
-                for id in feature_ids {
-                    writeln!(w, "{id}\t{id}\tGene Expression")?;
+                for row in 0..feature_ids.len() {
+                    emit(w, row)?;
                 }
                 Ok(())
             },
