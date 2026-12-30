@@ -366,3 +366,74 @@ fn escaped_sequence_id_resolves_before_aliases_and_directive_bounds_are_enforced
         );
     }
 }
+
+#[test]
+fn polycistronic_and_trans_spliced_transcripts_accept_non_containing_gene_parents() {
+    let tmp = TempDir::new();
+    let gff = tmp.0.join("parents.gff3");
+    let sam = tmp.0.join("reads.sam");
+    let kci = tmp.0.join("parents.kci");
+    let models = concat!(
+        "##gff-version 3\n##sequence-region c 1 1000\n",
+        "c\ts\tgene\t100\t120\t.\t+\t.\tID=g1\n",
+        "c\ts\tgene\t150\t170\t.\t+\t.\tID=g2\n",
+        "c\ts\tmRNA\t100\t170\t.\t+\t.\tID=polycistronic;Parent=g1,g2\n",
+        "c\ts\texon\t100\t170\t.\t+\t.\tParent=polycistronic\n",
+        "c\ts\tgene\t300\t310\t.\t+\t.\tID=g3\n",
+        "c\ts\tgene\t500\t520\t.\t+\t.\tID=g4\n",
+        "c\ts\tmRNA\t300\t310\t.\t+\t.\tID=trans_spliced;Parent=g3,g4\n",
+        "c\ts\tmRNA\t500\t520\t.\t+\t.\tID=trans_spliced;Parent=g3,g4\n",
+        "c\ts\texon\t300\t310\t.\t+\t.\tParent=trans_spliced\n",
+        "c\ts\texon\t500\t520\t.\t+\t.\tParent=trans_spliced\n",
+    );
+    fs::write(&gff, models).unwrap();
+    fs::write(
+        &sam,
+        concat!(
+            "@SQ\tSN:c\tLN:1000\n",
+            "a\t0\tc\t125\t60\t1M\t*\t0\t0\tA\t*\tNH:i:1\n",
+            "b\t0\tc\t305\t60\t1M\t*\t0\t0\tA\t*\tNH:i:1\n",
+            "c\t0\tc\t505\t60\t1M\t*\t0\t0\tA\t*\tNH:i:1\n",
+            "d\t0\tc\t400\t60\t1M\t*\t0\t0\tA\t*\tNH:i:1\n",
+        ),
+    )
+    .unwrap();
+    let (ok, _, err) = run(&[
+        "index",
+        "--annotation",
+        path(&gff),
+        "--output",
+        path(&kci),
+        "--group-by",
+        "transcript_id",
+    ]);
+    assert!(ok, "{err}");
+    for (option, annotation) in [("--annotation", &gff), ("--index", &kci)] {
+        let mut args = vec![
+            "count",
+            "--unit",
+            "alignment",
+            "--bam",
+            path(&sam),
+            option,
+            path(annotation),
+        ];
+        if option == "--annotation" {
+            args.extend(["--group-by", "transcript_id"]);
+        }
+        let (ok, output, err) = run(&args);
+        assert!(ok, "{err}");
+        assert_eq!(output, "polycistronic\t1\ntrans_spliced\t2\n");
+    }
+
+    let cycle = models.replace("ID=g1\n", "ID=g1;Parent=polycistronic\n");
+    fs::write(&gff, cycle).unwrap();
+    let (ok, _, err) = run(&[
+        "index",
+        "--annotation",
+        path(&gff),
+        "--output",
+        path(&tmp.0.join("invalid.kci")),
+    ]);
+    assert!(!ok && err.contains("cycle in parent graph"), "{err}");
+}

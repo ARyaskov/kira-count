@@ -30,3 +30,8 @@ Sequence identifiers in records and sequence-region directives are percent
 decoded before alias lookup. Use aliases for decoded names containing spaces.
 Linear features must fit the declared bounds, including regions starting
 after position one.
+
+Parent links must be acyclic with compatible strands on the same contig.
+A child may extend outside a parent span, including discontinuous transcripts
+and transcripts shared by several genes. Cross-contig parent models remain
+unsupported.

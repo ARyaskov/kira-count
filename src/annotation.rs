@@ -930,8 +930,6 @@ fn parse_gff3(
         records: &all,
         group_values: &group_values,
         by_id,
-        lengths: &lengths,
-        circular: &circular,
     };
     graph.validate()?;
     let mut selected = BTreeMap::new();
@@ -990,8 +988,6 @@ struct GffGraph<'a> {
     records: &'a [FeatureRecord],
     group_values: &'a [Vec<String>],
     by_id: BTreeMap<String, Vec<usize>>,
-    lengths: &'a BTreeMap<String, u64>,
-    circular: &'a BTreeSet<String>,
 }
 
 impl GffGraph<'_> {
@@ -1018,7 +1014,9 @@ impl GffGraph<'_> {
         for (child, record) in self.records.iter().enumerate() {
             for parent in &record.parents {
                 if let Some(parts) = self.by_id.get(parent) {
-                    let mut covered = false;
+                    // GFF3 Parent describes a part-of relationship. Distant
+                    // regulatory elements and polycistronic or trans-spliced
+                    // transcripts can extend beyond a parent's interval.
                     for &part in parts {
                         let model = &self.records[part];
                         if model.chr != record.chr
@@ -1030,25 +1028,8 @@ impl GffGraph<'_> {
                                 "GFF3: conflicting chromosome or strand for parent `{parent}`"
                             )));
                         }
-                        covered |= model.start <= record.start && model.end >= record.end;
-                        if self.circular.contains(&record.chr)
-                            && let Some(&length) = self.lengths.get(&record.chr)
-                            && let (Some(start), Some(end)) = (
-                                record.start.checked_add(length),
-                                record.end.checked_add(length),
-                            )
-                        {
-                            covered |= model.start <= start && model.end >= end;
-                        }
                         edges[part].push(child);
                         incoming[child] += 1;
-                    }
-                    // A discontinuous parent can comprise several parts. A
-                    // child must fit inside at least one declared parent span.
-                    if !covered {
-                        return Err(Error::Format(format!(
-                            "GFF3: child lies outside parent `{parent}`"
-                        )));
                     }
                 }
             }
