@@ -506,6 +506,7 @@ pub(crate) struct CountingPlan<'a> {
     pub policy: ResolvedPolicy,
     pub require_nh: bool,
     pub strict_loci: bool,
+    pub validate_mapping_denominator: bool,
 }
 
 impl<'a> CountingPlan<'a> {
@@ -520,6 +521,7 @@ impl<'a> CountingPlan<'a> {
             policy,
             require_nh,
             strict_loci,
+            validate_mapping_denominator: strict_loci || config.native_fractional(),
         }
     }
 

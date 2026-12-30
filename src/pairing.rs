@@ -709,7 +709,7 @@ pub(crate) fn assemble_units(
     let config = plan.config;
     if plan.require_nh {
         for record in &fragment.records {
-            if config.native_fractional()
+            if plan.validate_mapping_denominator
                 && config.needs_locus(record)
                 && SamFlags(record.flag).secondary()
                 && record.nh == Some(1)
@@ -790,7 +790,7 @@ pub(crate) fn assemble_units(
         }
         // NH is a denominator per template. A filtered input may contain fewer
         // than NH hits, but it must never contribute more than NH weights.
-        if config.native_fractional() {
+        if plan.validate_mapping_denominator {
             let mut denominator = None;
             let mut ends = [0u32; 2];
             let mut seen = HashSet::new();
@@ -803,7 +803,7 @@ pub(crate) fn assemble_units(
                     || r.hi.is_some_and(|hi| !seen.insert((end, hi)))
                 {
                     return Err(Error::Format(format!(
-                        "read `{qname}`: inconsistent NH or repeated locus in fractional mode"
+                        "read `{qname}`: inconsistent NH or repeated locus in a weighted mapping mode"
                     )));
                 }
             }
@@ -835,28 +835,6 @@ pub(crate) fn assemble_units(
             continue;
         }
         let is_paired = records.iter().any(|record| SamFlags(record.flag).paired());
-        if plan.strict_loci {
-            let nhs: HashSet<u32> = records
-                .iter()
-                .filter(|r| config.needs_locus(r))
-                .filter_map(|r| r.nh)
-                .collect();
-            let hits: HashSet<u32> = records
-                .iter()
-                .filter(|r| config.needs_locus(r))
-                .filter_map(|r| r.hi)
-                .collect();
-            if nhs.len() > 1
-                || nhs
-                    .iter()
-                    .next()
-                    .is_some_and(|nh| hits.len() > *nh as usize)
-            {
-                return Err(Error::Format(format!(
-                    "read `{qname}`: inconsistent NH or HI across loci"
-                )));
-            }
-        }
         if !is_paired
             && !plan.strict_loci
             && records
@@ -909,7 +887,7 @@ pub(crate) fn assemble_units(
             }
             group.push(record);
         }
-        if config.native_fractional() {
+        if plan.validate_mapping_denominator {
             let mut eligible = loci.values().filter_map(|group| {
                 group
                     .iter()
