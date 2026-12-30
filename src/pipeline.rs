@@ -146,22 +146,19 @@ impl CountParams {
                 "overlap fractions must be within 0.0..=1.0".to_string(),
             ));
         }
-        let mut filters = self.filters.clone();
-        if !self.htseq_accounting
-            && !filters.featurecounts_profile
-            && filters.multimapping_policy == Some(crate::counting::MultimappingPolicy::Fractional)
-        {
-            filters.skip_supplementary = true;
-        }
-        Ok(CountingConfig {
+        let mut config = CountingConfig {
             unit: self.unit,
             mode: self.mode,
             strandedness: self.strandedness,
             nonunique: self.nonunique,
-            filters,
+            filters: self.filters.clone(),
             seed: self.seed,
             htseq_accounting: self.htseq_accounting,
-        })
+        };
+        if crate::counting::CountingPlan::new(&config).native_fractional {
+            config.filters.skip_supplementary = true;
+        }
+        Ok(config)
     }
 }
 

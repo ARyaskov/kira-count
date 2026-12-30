@@ -1257,13 +1257,6 @@ fn count_params(
             "--frac-overlap must be within 0.0..=1.0, got {fraction}"
         )));
     }
-    if args.multimapping == Some(MultimappingPolicy::Fractional)
-        && args.supplementary == Some(RecordPolicy::Score)
-    {
-        return Err(Error::Config(
-            "fractional mapping cannot score supplementary segments".into(),
-        ));
-    }
     let filters = Filters {
         collation: globals.collation,
         min_mapq: args.min_mapq,
@@ -1294,7 +1287,7 @@ fn count_params(
         min_fragment_len: args.min_fragment_len,
         max_fragment_len: args.max_fragment_len,
     };
-    Ok(CountParams {
+    let params = CountParams {
         inputs: args
             .bams
             .iter()
@@ -1334,7 +1327,15 @@ fn count_params(
         tmp_dir: globals.tmp_dir.clone(),
         quiet: globals.quiet,
         verbose: globals.verbose,
-    })
+    };
+    if args.supplementary == Some(RecordPolicy::Score)
+        && crate::counting::CountingPlan::new(&params.resolve_counting_config()?).native_fractional
+    {
+        return Err(Error::Config(
+            "fractional mapping cannot score supplementary segments".into(),
+        ));
+    }
+    Ok(params)
 }
 
 fn effective_threads(threads: Option<usize>) -> usize {

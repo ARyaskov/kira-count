@@ -456,36 +456,6 @@ impl CountingConfig {
         }
     }
 
-    pub(crate) fn native_fractional(&self) -> bool {
-        !self.filters.featurecounts_profile
-            && !self.htseq_accounting
-            && self.filters.multimapping_policy == Some(MultimappingPolicy::Fractional)
-    }
-
-    /// Only eligible mappings need enough evidence to distinguish loci.
-    pub(crate) fn needs_locus(&self, record: &AlignmentRecord) -> bool {
-        !SamFlags(record.flag).supplementary() && self.scored_record(record)
-    }
-
-    pub(crate) fn scored_record(&self, record: &AlignmentRecord) -> bool {
-        let f = SamFlags(record.flag);
-        let p = &self.filters;
-        if f.unmapped()
-            || (f.supplementary()
-                && (p.skip_supplementary || p.primary_only || self.native_fractional()))
-            || record.pos.is_none()
-            || (f.secondary() && (p.skip_secondary || p.primary_only))
-            || (f.qc_fail() && p.skip_qc_fail)
-        {
-            return false;
-        }
-        p.featurecounts_profile
-            || self.htseq_accounting
-            || (self.passes_native_pair_filters(record)
-                && !(p.skip_duplicate && f.duplicate())
-                && record.mapq.is_none_or(|q| q >= p.min_mapq))
-    }
-
     fn passes_native_pair_filters(&self, record: &AlignmentRecord) -> bool {
         let p = &self.filters;
         let flag = SamFlags(record.flag);
@@ -507,22 +477,51 @@ pub(crate) struct CountingPlan<'a> {
     pub require_nh: bool,
     pub strict_loci: bool,
     pub validate_mapping_denominator: bool,
+    pub native_fractional: bool,
 }
 
 impl<'a> CountingPlan<'a> {
     pub fn new(config: &'a CountingConfig) -> Self {
         let policy = config.resolved_policy();
         let strict_loci = policy.mapping == MultimappingPolicy::Loci;
+        let native_fractional = policy.mapping == MultimappingPolicy::Fractional
+            && !config.htseq_accounting
+            && !config.filters.featurecounts_profile;
         let require_nh = strict_loci
             || config.filters.missing_nh == MissingNhPolicy::Error
-            || (config.native_fractional() && config.filters.missing_nh == MissingNhPolicy::Detect);
+            || (native_fractional && config.filters.missing_nh == MissingNhPolicy::Detect);
         Self {
             config,
             policy,
             require_nh,
             strict_loci,
-            validate_mapping_denominator: strict_loci || config.native_fractional(),
+            validate_mapping_denominator: strict_loci || native_fractional,
+            native_fractional,
         }
+    }
+
+    /// Only eligible mappings need enough evidence to distinguish loci.
+    pub(crate) fn needs_locus(self, record: &AlignmentRecord) -> bool {
+        !SamFlags(record.flag).supplementary() && self.scored_record(record)
+    }
+
+    pub(crate) fn scored_record(self, record: &AlignmentRecord) -> bool {
+        let f = SamFlags(record.flag);
+        let p = &self.config.filters;
+        if f.unmapped()
+            || (f.supplementary()
+                && (p.skip_supplementary || p.primary_only || self.native_fractional))
+            || record.pos.is_none()
+            || (f.secondary() && (p.skip_secondary || p.primary_only))
+            || (f.qc_fail() && p.skip_qc_fail)
+        {
+            return false;
+        }
+        p.featurecounts_profile
+            || self.config.htseq_accounting
+            || (self.config.passes_native_pair_filters(record)
+                && !(p.skip_duplicate && f.duplicate())
+                && record.mapq.is_none_or(|q| q >= p.min_mapq))
     }
 
     pub fn rejects_multimapping(self) -> bool {
@@ -676,7 +675,7 @@ pub(crate) fn assign_with_scratch(
                 }
                 return false;
             }
-            if (filters.skip_supplementary || cfg.native_fractional()) && f.supplementary() {
+            if (filters.skip_supplementary || plan.native_fractional) && f.supplementary() {
                 return false;
             }
             if filters.skip_duplicate && f.duplicate() && !filters.featurecounts_profile {
@@ -794,7 +793,7 @@ pub(crate) fn assign_with_scratch(
     }
     if any_missing_nh
         && (filters.missing_nh == MissingNhPolicy::Exclude
-            || (cfg.native_fractional() && filters.missing_nh != MissingNhPolicy::Include))
+            || (plan.native_fractional && filters.missing_nh != MissingNhPolicy::Include))
     {
         stats.alignment_not_unique += 1;
         return Assignment {

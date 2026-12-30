@@ -24,10 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::alignment::{AlignmentRecord, Reader, SamFlags};
 use crate::cigar::{Cigar, CigarOp};
-use crate::counting::{
-    CountingConfig, CountingUnit, DiscordantPolicy, Fragment, MissingNhPolicy, MultimappingPolicy,
-    NonUnique,
-};
+use crate::counting::{CountingUnit, DiscordantPolicy, Fragment, MissingNhPolicy, NonUnique};
 use crate::error::{Error, Result};
 
 /// Number of external hash partitions.
@@ -604,15 +601,18 @@ pub struct FragmentSource {
 
 /// Resolve a missing hit index only within a read group, for opposite ends
 /// whose reference and position fields point back to each other.
-fn reconcile_hits(records: &mut [AlignmentRecord], config: &CountingConfig) -> Result<()> {
+fn reconcile_hits(
+    records: &mut [AlignmentRecord],
+    plan: crate::counting::CountingPlan<'_>,
+) -> Result<()> {
     let eligible = |r: &AlignmentRecord| {
         let f = SamFlags(r.flag);
-        f.paired() && !f.mate_unmapped() && f.read1() != f.read2() && config.needs_locus(r)
+        f.paired() && !f.mate_unmapped() && f.read1() != f.read2() && plan.needs_locus(r)
     };
     // Older paired libraries may report NH but neither HI nor 0x100.
     // Use oriented mate coordinates as a local key only when no eligible
     // record has an explicit index. Strict locus mode requires producer HI.
-    if config.filters.multimapping_policy != Some(MultimappingPolicy::Loci)
+    if !plan.strict_loci
         && records.len() > 1
         && records
             .iter()
@@ -620,7 +620,7 @@ fn reconcile_hits(records: &mut [AlignmentRecord], config: &CountingConfig) -> R
         && records.iter().all(|r| r.hi.is_none())
     {
         let mut coordinates = BTreeMap::new();
-        for r in records.iter_mut().filter(|r| config.needs_locus(r)) {
+        for r in records.iter_mut().filter(|r| plan.needs_locus(r)) {
             let flags = SamFlags(r.flag);
             if !flags.paired() || flags.read1() == flags.read2() {
                 continue;
@@ -707,10 +707,10 @@ pub(crate) fn assemble_units(
     plan: crate::counting::CountingPlan<'_>,
 ) -> Result<Vec<Fragment>> {
     let config = plan.config;
-    if plan.require_nh {
+    if plan.require_nh || plan.validate_mapping_denominator {
         for record in &fragment.records {
             if plan.validate_mapping_denominator
-                && config.needs_locus(record)
+                && plan.needs_locus(record)
                 && SamFlags(record.flag).secondary()
                 && record.nh == Some(1)
             {
@@ -719,7 +719,7 @@ pub(crate) fn assemble_units(
                     record.qname
                 )));
             }
-            if config.needs_locus(record) && record.nh.is_none_or(|nh| nh == 0) {
+            if plan.require_nh && plan.needs_locus(record) && record.nh.is_none_or(|nh| nh == 0) {
                 return Err(Error::Format(format!(
                     "read `{}`: a positive NH tag is required",
                     record.qname
@@ -729,7 +729,7 @@ pub(crate) fn assemble_units(
     }
     if plan.strict_loci {
         for record in &fragment.records {
-            if config.needs_locus(record)
+            if plan.needs_locus(record)
                 && !(config.unit == CountingUnit::Fragment && SamFlags(record.flag).paired())
                 && record.nh.is_some_and(|nh| nh > 1)
                 && record.hi.is_none_or(|hi| hi == 0)
@@ -742,7 +742,7 @@ pub(crate) fn assemble_units(
         }
     }
     if config.unit == CountingUnit::Alignment {
-        validate_discordance(&fragment, config)?;
+        validate_discordance(&fragment, plan)?;
         return Ok(vec![fragment]);
     }
     let qname = fragment.qname;
@@ -775,10 +775,10 @@ pub(crate) fn assemble_units(
     }
     for (_, mut records) in buckets {
         if config.unit == CountingUnit::Fragment {
-            reconcile_hits(&mut records, config)?;
+            reconcile_hits(&mut records, plan)?;
             if plan.strict_loci
                 && records.iter().any(|r| {
-                    config.needs_locus(r)
+                    plan.needs_locus(r)
                         && r.nh.is_some_and(|n| n > 1)
                         && r.hi.is_none_or(|hi| hi == 0)
                 })
@@ -791,11 +791,17 @@ pub(crate) fn assemble_units(
         // NH is a denominator per template. A filtered input may contain fewer
         // than NH hits, but it must never contribute more than NH weights.
         if plan.validate_mapping_denominator {
+            let is_paired = records.iter().any(|record| SamFlags(record.flag).paired());
             let mut denominator = None;
             let mut ends = [0u32; 2];
             let mut seen = HashSet::new();
-            for r in records.iter().filter(|r| config.needs_locus(r)) {
-                let Some(nh) = r.nh else { continue };
+            for r in records.iter().filter(|r| plan.needs_locus(r)) {
+                let Some(nh) = r.nh.or_else(|| {
+                    (!is_paired && config.filters.missing_nh == MissingNhPolicy::Include)
+                        .then_some(1)
+                }) else {
+                    continue;
+                };
                 let end = SamFlags(r.flag).read2() as usize;
                 ends[end] += 1;
                 if denominator.replace(nh).is_some_and(|n| n != nh)
@@ -874,9 +880,9 @@ pub(crate) fn assemble_units(
                 });
             if (is_paired || explicit_loci)
                 && !repeated_orphan
-                && config.needs_locus(&record)
+                && plan.needs_locus(&record)
                 && group.iter().any(|other| {
-                    let eligible = config.needs_locus(other);
+                    let eligible = plan.needs_locus(other);
                     let other = SamFlags(other.flag);
                     eligible && other.read1() == flags.read1() && other.read2() == flags.read2()
                 })
@@ -888,14 +894,34 @@ pub(crate) fn assemble_units(
             group.push(record);
         }
         if plan.validate_mapping_denominator {
-            let mut eligible = loci.values().filter_map(|group| {
-                group
-                    .iter()
-                    .find(|r| config.needs_locus(r))
-                    .and_then(|r| r.nh)
-            });
-            if let Some(nh) = eligible.next()
-                && eligible.count() >= nh as usize
+            let mut denominator = None;
+            let mut known_loci = 0usize;
+            let mut fallback_loci = 0usize;
+            for group in loci.values() {
+                let mut eligible = group.iter().filter(|r| plan.needs_locus(r)).peekable();
+                if eligible.peek().is_none() {
+                    continue;
+                }
+                let mut nh = None;
+                let mut missing_nh = false;
+                for r in eligible {
+                    nh = nh.or(r.nh);
+                    missing_nh |= r.nh.is_none();
+                }
+                if missing_nh && config.filters.missing_nh == MissingNhPolicy::Exclude {
+                    continue;
+                }
+                if let Some(nh) = nh {
+                    denominator = Some(nh);
+                    known_loci += 1;
+                } else {
+                    fallback_loci += 1;
+                }
+            }
+            // Include allows one unit-weight locus without NH evidence.
+            if fallback_loci > 1
+                || (fallback_loci == 1 && known_loci != 0)
+                || denominator.is_some_and(|nh| known_loci > nh as usize)
             {
                 return Err(Error::Format(format!(
                     "read `{qname}`: more eligible loci than NH"
@@ -910,19 +936,19 @@ pub(crate) fn assemble_units(
         }
     }
     for unit in &units {
-        validate_discordance(unit, config)?;
+        validate_discordance(unit, plan)?;
     }
     Ok(units)
 }
 
-fn validate_discordance(unit: &Fragment, config: &CountingConfig) -> Result<()> {
-    if config.filters.discordant != DiscordantPolicy::Error {
+fn validate_discordance(unit: &Fragment, plan: crate::counting::CountingPlan<'_>) -> Result<()> {
+    if plan.config.filters.discordant != DiscordantPolicy::Error {
         return Ok(());
     }
     let records: Vec<_> = unit
         .records
         .iter()
-        .filter(|r| config.scored_record(r))
+        .filter(|r| plan.scored_record(r))
         .collect();
     let reason = match crate::counting::unit_discordance(&records) {
         Some(false) => return Ok(()),
