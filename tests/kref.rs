@@ -610,9 +610,9 @@ fn library_count_exposes_verification_options_and_typed_evidence() {
         retain_annotation_records: false,
     };
     let run = run_count_with_options(&params, &options).unwrap();
-    assert!(run.records.is_empty());
-    assert_eq!(run.feature_ids, ["A"]);
-    assert_eq!(run.counters[0].stats.assigned, 1);
+    assert!(run.records().is_empty());
+    assert_eq!(run.feature_ids(), ["A"]);
+    assert_eq!(run.counters()[0].stats.assigned, 1);
     let report = run.reference_report();
     assert_eq!(report.source, ReferenceSource::Annotation);
     assert_eq!(report.verification, Some(ReferenceVerification::Sequences));
@@ -634,7 +634,7 @@ fn library_count_exposes_verification_options_and_typed_evidence() {
     assert!(run_count_with_options(&params, &options).is_ok());
     options.reference.verification = ReferenceVerification::Semantic;
     assert!(run_count_with_options(&params, &options).is_err());
-    assert_eq!(run_count(&params).unwrap().records.len(), 1);
+    assert_eq!(run_count(&params).unwrap().records().len(), 1);
     let strict = run_count_strict_reference(&params).unwrap();
     assert_eq!(
         strict.reference_report().verification,

@@ -3678,8 +3678,8 @@ fn index_input_policy_is_shared_by_library_and_cli() {
     };
     let mut options = CountOptions::default();
     let result = run_count_with_options(&params, &options).unwrap();
-    assert_eq!(result.feature_ids, ["A"]);
-    assert_eq!(result.counters[0].stats.assigned, 1);
+    assert_eq!(result.feature_ids(), ["A"]);
+    assert_eq!(result.counters()[0].stats.assigned, 1);
 
     let check_group_requirement = |policy, text, matches| {
         let result = run_count_with_group_requirement(
@@ -3698,8 +3698,8 @@ fn index_input_policy_is_shared_by_library_and_cli() {
         ]);
         if matches {
             let run = result.unwrap();
-            assert_eq!(run.feature_ids, ["A"]);
-            assert_eq!(run.counters[0].stats.assigned, 1);
+            assert_eq!(run.feature_ids(), ["A"]);
+            assert_eq!(run.counters()[0].stats.assigned, 1);
             assert_success(code, &stderr, "matching grouping requirement");
             assert_eq!(stdout, "A\t1\n");
         } else {

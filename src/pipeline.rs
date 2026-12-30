@@ -384,24 +384,72 @@ impl CountCoverage {
     }
 }
 
+/// An immutable projection of a collected count table in the requested order.
+/// Coordinates always refer to the underlying labeled rows and samples.
+#[derive(Debug)]
+pub struct CountSelection<'a> {
+    rows: Vec<(&'a str, usize)>,
+    columns: Vec<(&'a str, &'a Counter)>,
+}
+
+impl<'a> CountSelection<'a> {
+    pub fn features(&self) -> impl ExactSizeIterator<Item = &'a str> + '_ {
+        self.rows.iter().map(|(label, _)| *label)
+    }
+
+    pub fn samples(&self) -> impl ExactSizeIterator<Item = &'a str> + '_ {
+        self.columns.iter().map(|(label, _)| *label)
+    }
+
+    /// Exact count in fixed-point units of 1 / SCALE, or None outside the view.
+    pub fn weight(&self, row: usize, column: usize) -> Option<i128> {
+        let (_, original) = *self.rows.get(row)?;
+        let (_, counter) = *self.columns.get(column)?;
+        Some(
+            i128::from(counter.integer[original]) * crate::counting::SCALE
+                + counter
+                    .fractional
+                    .get(original)
+                    .copied()
+                    .unwrap_or_default(),
+        )
+    }
+}
+
+fn axis_selection<'a>(labels: &'a [String], requested: &[&str]) -> Result<Vec<(&'a str, usize)>> {
+    let mut indices: std::collections::HashMap<_, _> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+    requested
+        .iter()
+        .map(|&name| {
+            indices
+                .remove_entry(name)
+                .ok_or_else(|| Error::Config(format!("unknown or repeated axis label {name:?}")))
+        })
+        .collect()
+}
+
 /// Result of a counting run: one counter per input, in input order.
 pub struct CountRun {
     /// Actual annotation selection, including inherited KCI settings.
-    pub feature_type: String,
+    pub(crate) feature_type: String,
     /// Actual grouping key used to construct the feature axis.
-    pub group_by: String,
+    pub(crate) group_by: String,
     annotation_format: String,
     counting_unit: CountingUnit,
     /// Interned feature identifiers (counter row order).
-    pub feature_ids: Vec<String>,
+    pub(crate) feature_ids: Vec<String>,
     /// Annotation records as parsed (empty when loaded from a KCI index).
-    pub records: Vec<FeatureRecord>,
+    pub(crate) records: Vec<FeatureRecord>,
     /// Shared feature index used for the assignments.
-    pub index: Arc<FeatureIndex>,
+    pub(crate) index: Arc<FeatureIndex>,
     /// One counter per input, in input order.
-    pub counters: Vec<Counter>,
+    pub(crate) counters: Vec<Counter>,
     /// Content fingerprint of the annotation source.
-    pub fingerprint: String,
+    pub(crate) fingerprint: String,
     pub(crate) annotation_provenance: Option<kci::BuildProvenance>,
     reference_evidence: ReferenceCheckReport<SharedNames>,
     reference_report: OnceLock<ReferenceCheckReport>,
@@ -412,6 +460,47 @@ pub struct CountRun {
 }
 
 impl CountRun {
+    pub fn feature_ids(&self) -> &[String] {
+        &self.feature_ids
+    }
+    pub fn samples(&self) -> &[String] {
+        &self.samples
+    }
+    pub fn counters(&self) -> &[Counter] {
+        &self.counters
+    }
+    pub fn index(&self) -> &FeatureIndex {
+        &self.index
+    }
+    pub fn records(&self) -> &[FeatureRecord] {
+        &self.records
+    }
+    pub fn feature_type(&self) -> &str {
+        &self.feature_type
+    }
+    pub fn group_by(&self) -> &str {
+        &self.group_by
+    }
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// Reorder or subset both axes without separating labels from measured values.
+    /// A streaming run does not retain the sample columns.
+    pub fn select(&self, features: &[&str], samples: &[&str]) -> Result<CountSelection<'_>> {
+        if self.counters.len() != self.samples.len() {
+            return Err(Error::Config(
+                "selection requires a collected count run".into(),
+            ));
+        }
+        let rows = axis_selection(&self.feature_ids, features)?;
+        let columns = axis_selection(&self.samples, samples)?
+            .into_iter()
+            .map(|(name, i)| (name, &self.counters[i]))
+            .collect();
+        Ok(CountSelection { rows, columns })
+    }
+
     /// Biological entity represented by a row when the grouping identifies one.
     pub fn row_entity(&self) -> Option<&str> {
         match (self.annotation_format.as_str(), self.group_by.as_str()) {

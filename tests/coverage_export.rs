@@ -145,7 +145,7 @@ fn indexed_region_is_partial_for_library_exports() {
     };
     let dest = dir.join("bundle");
     let partial = run_count(&params).unwrap();
-    assert_eq!(partial.counters[0].integer, [1, 0]);
+    assert_eq!(partial.counters()[0].integer, [1, 0]);
     assert_eq!(partial.coverage(), CountCoverage::Partial);
     assert!(partial.require_complete_coverage().is_err());
     assert!(write_count_run_bundle(&dest, &partial, false).is_err());
@@ -153,18 +153,41 @@ fn indexed_region_is_partial_for_library_exports() {
 
     params.region = None;
     let whole = run_count(&params).unwrap();
-    assert_eq!(whole.counters[0].integer, [1, 1]);
+    assert_eq!(whole.counters()[0].integer, [1, 1]);
     assert_eq!(whole.coverage(), CountCoverage::Complete);
     write_count_run_bundle(&dest, &whole, false).unwrap();
     let metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(dest.join("metadata.json")).unwrap()).unwrap();
     assert_eq!(metadata["coverage"], "complete");
 
+    let other = dir.join("other.sam");
+    fs::write(
+        &other,
+        "@SQ\tSN:chr1\tLN:100\nc\t0\tchr1\t1\t60\t4M\t*\t0\t0\tAAAA\tIIII\n",
+    )
+    .unwrap();
+    params.inputs.push(CountInput {
+        path: other.display().to_string(),
+        name: "other".into(),
+    });
+    let cohort = run_count(&params).unwrap();
+    let selected = cohort.select(&["B", "A"], &["other", "sample"]).unwrap();
+    assert_eq!(selected.features().collect::<Vec<_>>(), ["B", "A"]);
+    assert_eq!(selected.samples().collect::<Vec<_>>(), ["other", "sample"]);
+    assert_eq!(selected.weight(0, 0), Some(0));
+    assert_eq!(selected.weight(1, 0), Some(kira_count::counting::SCALE));
+    assert_eq!(selected.weight(0, 1), Some(kira_count::counting::SCALE));
+    assert_eq!(selected.weight(2, 0), None);
+    assert!(cohort.select(&["B", "B"], &["other"]).is_err());
+    assert!(cohort.select(&["A"], &["missing"]).is_err());
+    assert_eq!(cohort.samples(), ["sample", "other"]);
+    params.inputs.pop();
+
     let sam = dir.join("headerless.sam");
     fs::write(&sam, "a\t0\tchr1\t1\t60\t4M\t*\t0\t0\tAAAA\tIIII\n").unwrap();
     params.inputs[0].path = sam.display().to_string();
     let unknown = run_count(&params).unwrap();
-    assert_eq!(unknown.counters[0].integer, [1, 0]);
+    assert_eq!(unknown.counters()[0].integer, [1, 0]);
     assert_eq!(unknown.coverage(), CountCoverage::Unknown);
     assert!(write_count_run_bundle(&dir.join("unknown"), &unknown, false).is_err());
     fs::remove_dir_all(dir).unwrap();

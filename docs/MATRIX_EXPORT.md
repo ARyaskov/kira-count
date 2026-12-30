@@ -80,3 +80,13 @@ Use `write_mex_features` with one `MexFeature` per row to retain distinct
 IDs, display names and measurement types. Display names may repeat. IDs
 identify rows and must be unique. The original writers still use each ID
 as its name and label every row as Gene Expression.
+
+## Collected runs
+
+The public fields of `CountRun` have become read-only accessors. For
+example, replace `run.counters[0]` with `run.counters()[0]` and
+`run.feature_ids` with `run.feature_ids()`. Use
+`run.select(&["B", "A"], &["S2", "S1"])` for a labeled view in the
+specified order. Duplicate or unknown labels are errors. The view's
+`weight(row, column)` returns an exact integer in units of 1 / SCALE.
+Only collected runs contain the sample columns needed to create a view.
