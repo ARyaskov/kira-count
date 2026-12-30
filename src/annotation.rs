@@ -923,7 +923,7 @@ fn parse_gff3(
         circular: &circular,
     };
     graph.validate()?;
-    let mut records = Vec::new();
+    let mut selected = BTreeMap::new();
     for (i, record) in all.iter().enumerate() {
         if record.feature_type != feature_type {
             continue;
@@ -949,6 +949,15 @@ fn parse_gff3(
                 record.feature_type
             )));
         }
+        selected.insert(i, ids);
+    }
+    drop(graph);
+    let mut records = Vec::with_capacity(selected.len());
+    for (i, mut record) in all.into_iter().enumerate() {
+        let Some(mut ids) = selected.remove(&i) else {
+            continue;
+        };
+        let last = ids.pop().expect("nonempty groups validated above");
         for id in ids {
             let mut projected = record.clone();
             projected.group_id = id.clone();
@@ -957,6 +966,11 @@ fn parse_gff3(
             }
             records.push(projected);
         }
+        record.group_id = last.clone();
+        if group_by == "Parent" {
+            record.parents = vec![last];
+        }
+        records.push(record);
     }
     Ok(records)
 }

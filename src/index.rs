@@ -52,6 +52,80 @@ pub struct FeatureIndex {
     /// Per-chromosome block entries, private query state.
     entries: IndexEntries,
     bins: Option<(u32, Vec<Vec<u64>>)>,
+    block_max_end: Vec<Vec<u64>>,
+}
+
+const QUERY_BLOCK_SIZE: usize = 64;
+
+pub(crate) fn query_tree_bytes(chromosomes: &[(u64, u64)]) -> u64 {
+    let vectors = (chromosomes.len() as u64).saturating_mul(std::mem::size_of::<Vec<u64>>() as u64);
+    chromosomes.iter().fold(vectors, |total, &(_, count)| {
+        let leaves = count.div_ceil(QUERY_BLOCK_SIZE as u64);
+        if count <= QUERY_BLOCK_SIZE as u64 {
+            total
+        } else {
+            let bytes = leaves
+                .checked_next_power_of_two()
+                .and_then(|n| n.checked_mul(16))
+                .unwrap_or(u64::MAX);
+            total.saturating_add(bytes)
+        }
+    })
+}
+
+fn block_max_tree(ends: &[u64]) -> Vec<u64> {
+    if ends.len() <= QUERY_BLOCK_SIZE {
+        return Vec::new();
+    }
+    let leaves = ends.len().div_ceil(QUERY_BLOCK_SIZE).next_power_of_two();
+    let mut tree = vec![0; leaves * 2];
+    for (block, values) in ends.chunks(QUERY_BLOCK_SIZE).enumerate() {
+        tree[leaves + block] = values.iter().copied().max().unwrap_or(0);
+    }
+    for node in (1..leaves).rev() {
+        tree[node] = tree[node * 2].max(tree[node * 2 + 1]);
+    }
+    tree
+}
+
+struct BlockQuery<'a, F> {
+    tree: &'a [u64],
+    range: std::ops::Range<usize>,
+    first: usize,
+    span: &'a Interval,
+    entries: &'a IndexEntries,
+    visit: F,
+}
+
+impl<F: FnMut(u32, Interval)> BlockQuery<'_, F> {
+    fn visit(&mut self, node: usize, begin: usize, end: usize) {
+        if end * QUERY_BLOCK_SIZE <= self.range.start
+            || begin * QUERY_BLOCK_SIZE >= self.range.end
+            || self.tree[node] <= self.span.start
+        {
+            return;
+        }
+        if end - begin == 1 {
+            let from = (begin * QUERY_BLOCK_SIZE).max(self.range.start);
+            let to = (end * QUERY_BLOCK_SIZE).min(self.range.end);
+            for local in from..to {
+                let i = self.first + local;
+                if self.entries.ends[i] > self.span.start {
+                    (self.visit)(
+                        self.entries.fids[i],
+                        Interval {
+                            start: self.entries.starts[i],
+                            end: self.entries.ends[i],
+                        },
+                    );
+                }
+            }
+        } else {
+            let mid = (begin + end) / 2;
+            self.visit(node * 2, begin, mid);
+            self.visit(node * 2 + 1, mid, end);
+        }
+    }
 }
 
 impl IndexData {
@@ -162,6 +236,13 @@ impl FeatureIndex {
                     feature_lengths[*fid as usize].saturating_add(segment.len());
             }
         }
+        let block_max_end = entries
+            .chr_index
+            .iter()
+            .map(|&(first, count)| {
+                block_max_tree(&entries.ends[first as usize..(first + count) as usize])
+            })
+            .collect();
         Self {
             chromosomes,
             feature_ids,
@@ -170,6 +251,7 @@ impl FeatureIndex {
             feature_strands,
             entries,
             bins: None,
+            block_max_end,
         }
     }
 
@@ -229,16 +311,29 @@ impl FeatureIndex {
         let low =
             first + entries.prefix_max_end[chr_id as usize].partition_point(|&m| m <= span.start);
         if low < high {
-            for i in low..high {
-                if entries.ends[i] > span.start {
-                    visit(
-                        entries.fids[i],
-                        Interval {
-                            start: entries.starts[i],
-                            end: entries.ends[i],
-                        },
-                    );
+            let tree = &self.block_max_end[chr_id as usize];
+            if tree.is_empty() {
+                for i in low..high {
+                    if entries.ends[i] > span.start {
+                        visit(
+                            entries.fids[i],
+                            Interval {
+                                start: entries.starts[i],
+                                end: entries.ends[i],
+                            },
+                        );
+                    }
                 }
+            } else {
+                BlockQuery {
+                    tree,
+                    range: (low - first)..(high - first),
+                    first,
+                    span,
+                    entries,
+                    visit: &mut visit,
+                }
+                .visit(1, 0, tree.len() / 2);
             }
         }
     }
@@ -359,6 +454,39 @@ mod tests {
         assert_eq!(
             index.query_blocks(0, &[iv(100, 110), iv(450, 460)]),
             vec![0]
+        );
+    }
+
+    #[test]
+    fn block_tree_preserves_hits_after_a_long_interval() {
+        let mut records = vec![record("long", "chr1", vec![iv(0, 20_000)])];
+        for i in 1..1000 {
+            records.push(record(
+                &format!("short{i}"),
+                "chr1",
+                vec![iv(i * 10, i * 10 + 2)],
+            ));
+        }
+        let index = FeatureIndex::build(&records).unwrap();
+        for span in [
+            iv(1, 2),
+            iv(639, 642),
+            iv(4999, 5002),
+            iv(9990, 9992),
+            iv(15_000, 15_001),
+            iv(21_000, 21_001),
+        ] {
+            let actual: Vec<_> = index
+                .query(0, &span)
+                .into_iter()
+                .map(|fid| index.feature_ids[fid as usize].clone())
+                .collect();
+            assert_eq!(actual, naive_query(&records, "chr1", &span));
+        }
+        assert_eq!(
+            query_tree_bytes(&index.entries.chr_index),
+            std::mem::size_of::<Vec<u64>>() as u64
+                + (index.block_max_end[0].len() * std::mem::size_of::<u64>()) as u64
         );
     }
 

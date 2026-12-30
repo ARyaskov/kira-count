@@ -2280,10 +2280,12 @@ impl KciIndex {
             4 * size_of::<Interval>() as u64 + map_entry_bytes::<(u32, u32), Vec<Interval>>(),
         );
         let lengths = (self.n_features() as u64).saturating_mul(size_of::<u64>() as u64);
+        let query_tree = crate::index::query_tree_bytes(&self.content.index.entries.chr_index);
         let required_bytes = memory
             .decoded_bytes
             .saturating_add(unions)
-            .saturating_add(lengths);
+            .saturating_add(lengths)
+            .saturating_add(query_tree);
         if required_bytes > memory.limit_bytes {
             return Err(Error::KciMemoryLimit {
                 required_bytes,
@@ -2445,6 +2447,37 @@ mod tests {
                     direct.query(0, &iv(start, start + width))
                 );
             }
+        }
+    }
+
+    #[test]
+    fn binned_query_tree_and_budget_cover_long_interval() {
+        let mut records = vec![record("long", "chr1", vec![iv(0, 20_000)], Strand::Unknown)];
+        for i in 1..1000 {
+            records.push(record(
+                &format!("short{i}"),
+                "chr1",
+                vec![iv(i * 10, i * 10 + 2)],
+                Strand::Unknown,
+            ));
+        }
+        let bytes = build(&records, &params()).unwrap();
+        let (kci, memory) = load_with_budget(&bytes, u64::MAX).unwrap();
+        let required = kci.ensure_counting_budget(memory).unwrap();
+        assert!(
+            kci.ensure_counting_budget(KciLoadMemory {
+                decoded_bytes: memory.decoded_bytes,
+                limit_bytes: required - 1
+            })
+            .is_err()
+        );
+        let direct = FeatureIndex::build(&records).unwrap();
+        let binned = kci.to_feature_index().unwrap();
+        for start in [0, 639, 640, 4999, 9990, 15_000, 21_000] {
+            assert_eq!(
+                binned.query(0, &iv(start, start + 2)),
+                direct.query(0, &iv(start, start + 2))
+            );
         }
     }
 
