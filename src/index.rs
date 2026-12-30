@@ -380,6 +380,11 @@ impl FeatureIndex {
         self.feature_ids.len()
     }
 
+    /// Exclusive upper bound of the selected blocks, including nested intervals.
+    pub(crate) fn selected_end(&self, chr: u32) -> Option<u64> {
+        self.entries.prefix_max_end[chr as usize].last().copied()
+    }
+
     /// Chromosome id for a name, if interned.
     pub fn chr_id(&self, name: &str) -> Option<u32> {
         self.chromosomes

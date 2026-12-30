@@ -453,6 +453,7 @@ pub struct CountRun {
     pub(crate) annotation_provenance: Option<kci::BuildProvenance>,
     reference_evidence: ReferenceCheckReport<SharedNames>,
     reference_report: OnceLock<ReferenceCheckReport>,
+    cohort_identity: Option<bool>,
     coverage_gaps: Vec<(String, SharedNames)>,
     coverage: CountCoverage,
     region: Option<String>,
@@ -530,6 +531,11 @@ impl CountRun {
             "annotation_feature_type": self.feature_type,
             "group_by": self.group_by,
             "row_entity": self.row_entity(),
+            "cohort_reference_status": match self.cohort_identity {
+                Some(true) => "matched",
+                Some(false) => "incomplete",
+                None => "not_applicable",
+            },
         })
     }
 
@@ -584,6 +590,13 @@ impl CountRun {
             metadata.extend(fields);
         }
         Ok(metadata)
+    }
+
+    /// Agreement between input dictionaries on all selected contigs.
+    /// None for one input, false for missing LN or M5 evidence. This does
+    /// not establish the identity of an annotation without a dictionary.
+    pub fn cohort_identity_confirmed(&self) -> Option<bool> {
+        self.cohort_identity
     }
 
     /// Whether this result covers the entire selected feature space.
@@ -757,6 +770,7 @@ pub(crate) fn for_each_count_column_ready(
     }
     let mut names_pool = HashSet::new();
     let mut coverage_gaps = Vec::new();
+    let mut cohort = CohortDictionary::new(&index, params.inputs.len());
     let mut unknown_coverage = false;
     let mut reference_inputs = Vec::with_capacity(params.inputs.len());
     let counting = Instant::now();
@@ -771,7 +785,7 @@ pub(crate) fn for_each_count_column_ready(
             ),
         );
         let decoder_workers = (params.threads / 3).clamp(1, 4);
-        let open_input = || {
+        let mut open_input = || {
             let mut reader = Reader::open_with_options(
                 Some(Path::new(&input.path)),
                 params.alignment_format.as_deref(),
@@ -799,17 +813,11 @@ pub(crate) fn for_each_count_column_ready(
                 return Err(Error::Config(reason.clone()));
             }
             reader.check_topology(&topologies, &index.chromosomes)?;
-            Ok((reader, check))
+            let missing = cohort.observe(&reader, &index, &params.inputs, nth)?;
+            Ok((reader, check, missing))
         };
-        let (reader, check) = open_input()?;
-        let names: std::collections::HashSet<_> = reader.header.ref_names.iter().collect();
-        let missing: Vec<_> = index
-            .chromosomes
-            .iter()
-            .filter(|name| !names.contains(name))
-            .cloned()
-            .collect();
-        if names.is_empty() && !index.chromosomes.is_empty() {
+        let (reader, check, missing) = open_input()?;
+        if reader.header.ref_names.is_empty() && !index.chromosomes.is_empty() {
             unknown_coverage = true;
         } else if !missing.is_empty() {
             coverage_gaps.push((input.name.clone(), share_names(&mut names_pool, missing)));
@@ -885,6 +893,9 @@ pub(crate) fn for_each_count_column_ready(
             format!("alignment counting took {:?}", counting.elapsed()),
         );
     }
+    if cohort.confirmed == Some(false) {
+        progress(params, "warning: cohort reference identity incomplete; selected contigs lack shared LN or M5 evidence".to_owned());
+    }
     let count_coverage = if params.region.is_some() || !coverage_gaps.is_empty() {
         CountCoverage::Partial
     } else if unknown_coverage {
@@ -904,6 +915,7 @@ pub(crate) fn for_each_count_column_ready(
         fingerprint,
         annotation_provenance: provenance,
         coverage_gaps,
+        cohort_identity: cohort.confirmed,
         coverage: count_coverage,
         region: params.region.clone(),
         samples: params
@@ -1262,6 +1274,104 @@ fn template_counts(fragment: &Fragment) -> (u64, u64) {
         groups.len() as u64,
         groups.values().map(|m| u64::from(m.count_ones())).sum(),
     )
+}
+
+// Retain the first available source for each field independently. An
+// incomplete first sample must not hide conflicts between later samples.
+#[derive(Default)]
+struct ContigEvidence {
+    length: Option<(u64, usize)>,
+    md5: Option<(Box<str>, usize)>,
+}
+
+struct CohortDictionary {
+    evidence: Vec<ContigEvidence>,
+    confirmed: Option<bool>,
+}
+
+impl CohortDictionary {
+    fn new(index: &FeatureIndex, samples: usize) -> Self {
+        let mut evidence = Vec::new();
+        if samples > 1 {
+            evidence.resize_with(index.chromosomes.len(), ContigEvidence::default);
+        }
+        Self {
+            evidence,
+            confirmed: (samples > 1).then_some(!index.chromosomes.is_empty()),
+        }
+    }
+
+    /// Compare by annotation ID, never by the header-local sequence number.
+    fn observe(
+        &mut self,
+        reader: &Reader,
+        index: &FeatureIndex,
+        inputs: &[CountInput],
+        sample: usize,
+    ) -> Result<Vec<String>> {
+        let mut present = vec![false; index.chromosomes.len()];
+        for (name, observed) in reader.reference_dictionary() {
+            let Some(chr) = index.chr_id(name) else {
+                continue;
+            };
+            present[chr as usize] = true;
+            let path = &inputs[sample].path;
+            if let (Some(length), Some(end)) = (observed.length, index.selected_end(chr))
+                && end > length
+            {
+                return Err(Error::Format(format!(
+                    "alignment {path}, reference {name}: selected annotation end {end} exceeds @SQ LN {length}"
+                )));
+            }
+            let Some(previous) = self.evidence.get_mut(chr as usize) else {
+                continue;
+            };
+            if let Some(length) = observed.length {
+                let (expected, source) = *previous.length.get_or_insert((length, sample));
+                if length != expected {
+                    return Err(Error::Format(format!(
+                        "reference {name}: conflicting @SQ LN between {} ({expected}) and {path} ({length})",
+                        inputs[source].path
+                    )));
+                }
+            } else {
+                self.confirmed = Some(false);
+            }
+            if let Some(md5) = observed.md5.as_deref() {
+                if !valid_m5(md5) {
+                    return Err(Error::Format(format!(
+                        "alignment {path}, reference {name}: invalid @SQ M5"
+                    )));
+                }
+                let (expected, source) = previous.md5.get_or_insert_with(|| (md5.into(), sample));
+                if !expected.eq_ignore_ascii_case(md5) {
+                    return Err(Error::Format(format!(
+                        "reference {name}: conflicting @SQ M5 between {} and {path}",
+                        inputs[*source].path
+                    )));
+                }
+            } else {
+                self.confirmed = Some(false);
+            }
+        }
+        let mut missing = Vec::new();
+        if present.contains(&false) {
+            if self.confirmed.is_some() {
+                self.confirmed = Some(false);
+            }
+            if !reader.header.ref_names.is_empty() {
+                missing.extend(
+                    index
+                        .chromosomes
+                        .iter()
+                        .zip(present)
+                        .filter(|(_, seen)| !seen)
+                        .map(|(name, _)| name.clone()),
+                );
+            }
+        }
+        Ok(missing)
+    }
 }
 
 #[derive(Default)]

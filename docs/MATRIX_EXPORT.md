@@ -16,6 +16,17 @@ The CLI requires every selected annotation contig in each input dictionary.
 Region queries and headerless inputs cannot certify whole-assay coverage.
 Dictionary coverage alone does not guarantee that an upstream BAM is complete.
 For partial data use a table or plain matrix and retain the run summary.
+For each selected contig, the last covered annotation base must fit within
+the known reference length, even for a single input. Across samples, known
+lengths (LN) and checksums (M5) for the same selected contig must agree.
+Header order and unselected decoys do not affect this comparison.
+
+The bundle and run settings report `cohort_reference_status` separately from
+coverage. `matched` means all samples provided matching LN and M5 values on
+every selected contig. `incomplete` means some evidence was missing, and
+`not_applicable` denotes a single input. Matching input dictionaries alone
+cannot verify the assembly of a GTF without sequence checksums.
+
 The CLI stages nonzero coordinates on disk and releases each column before
 reading the next. Preserve coordinate indices when importing column-major data.
 

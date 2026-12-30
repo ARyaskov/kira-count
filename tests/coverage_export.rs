@@ -192,3 +192,103 @@ fn indexed_region_is_partial_for_library_exports() {
     assert!(write_count_run_bundle(&dir.join("unknown"), &unknown, false).is_err());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn selected_contigs_must_fit_and_agree_across_samples() {
+    let dir = std::env::temp_dir().join(format!("kira-dictionaries-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let gtf = dir.join("genes.gtf");
+    let kci = dir.join("genes.kci");
+    fs::write(
+        &gtf,
+        concat!(
+            "a\ts\texon\t1\t100\t.\t+\t.\tgene_id \"A\";\n",
+            "a\ts\texon\t40\t50\t.\t+\t.\tgene_id \"B\";\n",
+        ),
+    )
+    .unwrap();
+    let exe = env!("CARGO_BIN_EXE_kira-count");
+    let built = Command::new(exe)
+        .args(["index", "--annotation"])
+        .arg(&gtf)
+        .arg("--output")
+        .arg(&kci)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let write_sample = |name: &str, len: usize, checksum: &str, reverse: bool| {
+        let md5 = if checksum.is_empty() {
+            String::new()
+        } else {
+            format!("\tM5:{}", checksum.repeat(32))
+        };
+        let selected = format!("@SQ\tSN:a\tLN:{len}{md5}\n");
+        let header = if reverse {
+            format!("@SQ\tSN:decoy\tLN:20\n{selected}")
+        } else {
+            format!("{selected}@SQ\tSN:decoy\tLN:10\n")
+        };
+        fs::write(
+            dir.join(name),
+            format!("{header}r\t0\ta\t5\t60\t4M\t*\t0\t0\tAAAA\tIIII\n"),
+        )
+        .unwrap();
+    };
+    write_sample("first.sam", 100, "a", false);
+    write_sample("reverse.sam", 100, "A", true);
+    write_sample("unknown.sam", 100, "", false);
+    write_sample("long.sam", 101, "", true);
+    write_sample("short.sam", 99, "", false);
+    write_sample("conflict.sam", 100, "b", true);
+    for (flag, path) in [("--annotation", &gtf), ("--index", &kci)] {
+        let bundle = dir.join("bundle");
+        let run = |samples: &[&str]| {
+            let mut cmd = Command::new(exe);
+            cmd.args(["count", flag])
+                .arg(path)
+                .args([
+                    "--unit",
+                    "alignment",
+                    "--threads",
+                    "1",
+                    "--out-format",
+                    "mtx-bundle",
+                    "--output",
+                ])
+                .arg(&bundle);
+            for sample in samples {
+                cmd.arg("--bam").arg(dir.join(sample));
+            }
+            cmd.output().unwrap()
+        };
+        for (samples, diagnostic) in [
+            (&["short.sam"][..], "end 100 exceeds @SQ LN 99"),
+            (&["first.sam", "long.sam"], "conflicting @SQ LN"),
+            (
+                &["unknown.sam", "first.sam", "conflict.sam"],
+                "conflicting @SQ M5",
+            ),
+        ] {
+            let out = run(samples);
+            assert!(!out.status.success() && !bundle.exists(), "{out:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(diagnostic),
+                "{out:?}"
+            );
+        }
+        for (samples, status) in [
+            (&["first.sam"][..], "not_applicable"),
+            (&["first.sam", "reverse.sam"], "matched"),
+            (&["first.sam", "unknown.sam"], "incomplete"),
+        ] {
+            let out = run(samples);
+            assert!(out.status.success(), "{out:?}");
+            let metadata: serde_json::Value =
+                serde_json::from_slice(&fs::read(bundle.join("metadata.json")).unwrap()).unwrap();
+            assert_eq!(metadata["coverage"], "complete");
+            assert_eq!(metadata["cohort_reference_status"], status);
+            fs::remove_dir_all(&bundle).unwrap();
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
