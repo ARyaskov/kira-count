@@ -200,3 +200,19 @@ fn paired_alternatives_without_hit_indices_use_reciprocal_positions() {
     );
     assert!(!count(reads, &["--multimapping", "loci"]).status.success());
 }
+
+#[test]
+fn cli_group_quota_does_not_block_record_streaming() {
+    let sam = "r\t0\tchr1\t110\t30\t4M\t*\t0\t0\tAAAA\tIIII\n".repeat(2);
+    let limited = count(
+        &sam,
+        &["--order", "name", "--max-records-per-template", "1"],
+    );
+    assert!(!limited.status.success());
+    assert!(String::from_utf8_lossy(&limited.stderr).contains("template limit"));
+    check(
+        &sam,
+        &["--unit", "alignment", "--max-records-per-template", "1"],
+        "G1\t2\nG2\t0\n",
+    );
+}

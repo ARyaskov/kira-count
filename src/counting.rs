@@ -149,6 +149,8 @@ pub enum DiscordantPolicy {
 /// Record filters; `Default` is the NATIVE profile (nothing filtered).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Filters {
+    /// Grouping limits applied before assigning paired fragments or reads.
+    pub collation: crate::pairing::CollationLimits,
     /// Apply featureCounts fragment-level filters and exclusive reporting.
     pub featurecounts_profile: bool,
     /// Reject unpaired records in a mixed paired-end library.

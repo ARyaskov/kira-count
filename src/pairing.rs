@@ -360,12 +360,101 @@ fn push_opt_string(out: &mut Vec<u8>, value: &Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Limits on a single QNAME and on live temporary collation files.
+/// None uses the collation budget for decoded bytes (minimum 1 MiB),
+/// one million records, and no separate disk quota.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CollationLimits {
+    pub max_records_per_template: Option<usize>,
+    pub max_bytes_per_template: Option<usize>,
+    pub max_temporary_bytes: Option<u64>,
+}
+
+impl CollationLimits {
+    fn check(self, name: &str, records: usize, bytes: usize, budget: usize) -> Result<()> {
+        let record_limit = self.max_records_per_template.unwrap_or(1_000_000);
+        let byte_limit = self.max_bytes_per_template.unwrap_or(budget.max(1 << 20));
+        if records > record_limit || bytes > byte_limit {
+            return Err(Error::Config(format!(
+                "QNAME `{name}` exceeds template limit: {records}/{record_limit} records, {bytes}/{byte_limit} estimated bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn record_bytes(record: &AlignmentRecord) -> usize {
+    let tag_bytes: usize = [&record.rg, &record.cb, &record.ub]
+        .into_iter()
+        .flatten()
+        .map(String::capacity)
+        .sum();
+    size_of::<AlignmentRecord>() * 2
+        + record.qname.capacity()
+        + tag_bytes
+        + record
+            .cigar
+            .as_ref()
+            .map_or(0, |c| c.0.capacity() * size_of::<(CigarOp, u32)>())
+}
+
 /// Temporary partition files, removed on drop (RAII cleanup).
 #[derive(Debug)]
 struct TempSpill {
+    limit: Option<u64>,
+    live: u64,
+    peak: u64,
+    written: u64,
+    depth: u32,
     paths: Vec<(usize, PathBuf)>,
     /// Directory created by this source (removed on drop when set).
     created_dir: Option<PathBuf>,
+}
+
+impl TempSpill {
+    fn new(limit: Option<u64>, created_dir: Option<PathBuf>) -> Self {
+        Self {
+            limit,
+            created_dir,
+            paths: Vec::new(),
+            live: 0,
+            peak: 0,
+            written: 0,
+            depth: 0,
+        }
+    }
+
+    fn reserve(&mut self, n: u64) -> Result<()> {
+        let next = self
+            .live
+            .checked_add(n)
+            .ok_or_else(|| Error::Config("spill size overflow".into()))?;
+        if let Some(limit) = self.limit
+            && next > limit
+        {
+            return Err(Error::Config(format!(
+                "collation requires {next} bytes, exceeding --max-temporary-bytes {limit}"
+            )));
+        }
+        self.live = next;
+        self.peak = self.peak.max(next);
+        self.written = self.written.saturating_add(n);
+        Ok(())
+    }
+
+    fn remove(&mut self, path: &Path) -> Result<()> {
+        let bytes = fs::metadata(path)?.len();
+        fs::remove_file(path)?;
+        self.live -= bytes;
+        Ok(())
+    }
+
+    fn report(&self) -> String {
+        format!(
+            "collation temporary bytes written={}, peak={}, repartition depth={}",
+            self.written, self.peak, self.depth
+        )
+    }
 }
 
 impl Drop for TempSpill {
@@ -390,6 +479,7 @@ fn split_partition(
     leaves: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let mut input = std::io::BufReader::new(File::open(path)?);
+    spill.depth = spill.depth.max(shift / 6);
     type PartitionWriter = (PathBuf, BufWriter<File>, u64, usize);
     let mut writers: Vec<Option<PartitionWriter>> = (0..PARTITIONS).map(|_| None).collect();
     let mut payload = Vec::new();
@@ -434,6 +524,7 @@ fn split_partition(
             *slot = Some((child, BufWriter::new(file), 0, 0));
         }
         let (_, writer, bytes, decoded) = slot.as_mut().expect("writer created");
+        spill.reserve(u64::from(len) + 4)?;
         writer.write_all(&len_buf)?;
         writer.write_all(&payload)?;
         *bytes += u64::from(len) + 4;
@@ -463,7 +554,7 @@ fn split_partition(
                 spill,
                 leaves,
             )?;
-            fs::remove_file(child)?;
+            spill.remove(&child)?;
         } else {
             leaves.push(child);
         }
@@ -493,6 +584,8 @@ fn decoded_frame_estimate(frame_bytes: usize) -> usize {
 pub struct FragmentSource {
     order: InputOrder,
     max_buffer: usize,
+    limits: CollationLimits,
+    current_bytes: usize,
     reader: Reader,
     scratch: Vec<u8>,
     notes: Vec<String>,
@@ -871,7 +964,26 @@ pub fn fragment_source(
     max_buffer: usize,
     tmp_dir: Option<PathBuf>,
 ) -> Result<FragmentSource> {
+    fragment_source_with_limits(
+        reader,
+        order,
+        max_buffer,
+        tmp_dir,
+        CollationLimits::default(),
+    )
+}
+
+/// Build a grouped input with explicit per-template and disk limits.
+pub fn fragment_source_with_limits(
+    reader: Reader,
+    order: InputOrder,
+    max_buffer: usize,
+    tmp_dir: Option<PathBuf>,
+    limits: CollationLimits,
+) -> Result<FragmentSource> {
     let mut source = FragmentSource {
+        limits,
+        current_bytes: 0,
         order,
         max_buffer,
         reader,
@@ -915,7 +1027,7 @@ struct NameValidator {
 }
 
 impl NameValidator {
-    fn new(tmp_dir: Option<&Path>) -> Result<Self> {
+    fn new(tmp_dir: Option<&Path>, limit: Option<u64>) -> Result<Self> {
         let tag = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let directory = match tmp_dir {
@@ -930,10 +1042,7 @@ impl NameValidator {
             }
         };
         Ok(Self {
-            spill: TempSpill {
-                paths: Vec::new(),
-                created_dir: tmp_dir.is_none().then(|| directory.clone()),
-            },
+            spill: TempSpill::new(limit, tmp_dir.is_none().then(|| directory.clone())),
             writers: (0..PARTITIONS).map(|_| None).collect(),
             sizes: vec![0; PARTITIONS],
             directory,
@@ -959,6 +1068,7 @@ impl NameValidator {
         let frame_len = len
             .checked_add(4)
             .ok_or_else(|| Error::Format("QNAME exceeds u32 bytes".into()))?;
+        self.spill.reserve(u64::from(frame_len) + 4)?;
         let writer = writer.as_mut().expect("name partition writer");
         writer.write_all(&frame_len.to_le_bytes())?;
         writer.write_all(&len.to_le_bytes())?;
@@ -967,7 +1077,7 @@ impl NameValidator {
         Ok(())
     }
 
-    fn validate(mut self, max_buffer: usize) -> Result<()> {
+    fn validate(mut self, max_buffer: usize) -> Result<String> {
         for writer in self.writers.iter_mut().flatten() {
             writer.flush()?;
         }
@@ -987,7 +1097,7 @@ impl NameValidator {
                     }
                     result => result?,
                 }
-                fs::remove_file(path)?;
+                self.spill.remove(&path)?;
             } else {
                 leaves.push(path);
             }
@@ -1017,7 +1127,7 @@ impl NameValidator {
                 }
             }
         }
-        Ok(())
+        Ok(self.spill.report())
     }
 }
 
@@ -1033,7 +1143,8 @@ impl FragmentSource {
         }
         let bytes = name.len().saturating_add(size_of::<Box<str>>() + 1);
         if bytes > self.max_buffer.saturating_sub(self.visited_name_bytes) {
-            let mut validator = NameValidator::new(self.tmp_dir.as_deref())?;
+            let mut validator =
+                NameValidator::new(self.tmp_dir.as_deref(), self.limits.max_temporary_bytes)?;
             for previous in std::mem::take(&mut self.visited_names) {
                 validator.insert(&previous)?;
             }
@@ -1060,7 +1171,7 @@ impl FragmentSource {
                 Some(record) => record,
                 None => {
                     if let Some(validator) = self.name_validator.take() {
-                        validator.validate(self.max_buffer)?;
+                        self.notes.push(validator.validate(self.max_buffer)?);
                     }
                     let last = self.current.take();
                     if let Some(frag) = &last {
@@ -1081,6 +1192,19 @@ impl FragmentSource {
                     .current
                     .as_ref()
                     .is_some_and(|frag| frag.qname == record.qname);
+            let count = if same {
+                self.current.as_ref().map_or(0, |f| f.records.len())
+            } else {
+                0
+            };
+            self.current_bytes = if same { self.current_bytes } else { 0 };
+            self.current_bytes = self.current_bytes.saturating_add(record_bytes(&record));
+            self.limits.check(
+                &record.qname,
+                count + 1,
+                self.current_bytes,
+                self.max_buffer,
+            )?;
             if same {
                 self.current
                     .as_mut()
@@ -1129,7 +1253,7 @@ impl FragmentSource {
     }
 
     fn load_partition_data(&mut self, mut file: impl Read) -> Result<()> {
-        let mut map: HashMap<String, Vec<AlignmentRecord>> = HashMap::new();
+        let mut map: HashMap<String, (Vec<AlignmentRecord>, usize)> = HashMap::new();
         let mut len_buf = [0u8; 4];
         let mut payload: Vec<u8> = Vec::new();
         loop {
@@ -1151,11 +1275,15 @@ impl FragmentSource {
                 .map_err(|_| Error::Corrupt("partition record payload truncated".to_string()))?;
             let record = decode_record(&payload)?;
             self.records_emitted += 1;
-            map.entry(record.qname.clone()).or_default().push(record);
+            let (group, bytes) = map.entry(record.qname.clone()).or_default();
+            *bytes = bytes.saturating_add(record_bytes(&record));
+            self.limits
+                .check(&record.qname, group.len() + 1, *bytes, self.max_buffer)?;
+            group.push(record);
         }
         let mut groups: Vec<_> = map.into_iter().collect();
         groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        for (mut name, mut records) in groups {
+        for (mut name, (mut records, _)) in groups {
             // Anonymous unpaired records use a private grouping key while on disk.
             if name.starts_with('\0') {
                 name = "*".to_owned();
@@ -1180,10 +1308,7 @@ impl FragmentSource {
     fn partition_input(&mut self, tmp_dir: Option<PathBuf>) -> Result<()> {
         let tag = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let mut spill = TempSpill {
-            paths: Vec::new(),
-            created_dir: None,
-        };
+        let mut spill = TempSpill::new(self.limits.max_temporary_bytes, None);
         let mut writers: Vec<Option<BufWriter<File>>> = (0..PARTITIONS).map(|_| None).collect();
         let mut partition_bytes = vec![0u64; PARTITIONS];
         let mut partition_decoded = vec![0usize; PARTITIONS];
@@ -1204,6 +1329,7 @@ impl FragmentSource {
                     writer_slot.replace(BufWriter::new(file));
                 }
                 let writer = writer_slot.as_mut().expect("partition writer just created");
+                spill.reserve(frame.len() as u64)?;
                 writer.write_all(frame)?;
                 partition_bytes[partition] += frame.len() as u64;
                 partition_decoded[partition] = partition_decoded[partition]
@@ -1298,13 +1424,14 @@ impl FragmentSource {
                 || partition_decoded[partition] > self.max_buffer
             {
                 split_partition(&path, 6, self.max_buffer, true, &mut spill, &mut leaves)?;
-                fs::remove_file(&path)?;
+                spill.remove(&path)?;
             } else {
                 leaves.push(path);
             }
         }
         spill.paths = leaves.into_iter().enumerate().collect();
         let used = spill.paths.len();
+        self.notes.push(spill.report());
         self.spill = Some(spill);
         self.notes.push(format!(
             "input order {order:?}: grouped QNAMEs via external hash partitioning into {used} \

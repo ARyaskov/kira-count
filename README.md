@@ -218,6 +218,18 @@ unique-only counting. Alignment mode sees one record at a time. Use
 producer promises NH. See [aligner interoperability](docs/ALIGNER_PROFILE.md),
 [GFF3 topology](docs/GFF3.md) and [bulk export](docs/MATRIX_EXPORT.md).
 
+## Collation limits
+
+`--max-records-per-template` limits a QNAME group to one million records by
+default. `--max-bytes-per-template` limits estimated decoded bytes per group
+and defaults to the collation budget with a 1 MiB minimum. Both accept
+integer values. `--max-temporary-bytes` sets a per-sample limit on live
+collation file bytes, including recursive partitions and name validation.
+This optional disk quota excludes output staging and final files.
+Spill diagnostics report bytes written, peak live bytes and partition depth.
+These are working limits. Process RSS also includes input buffers, the index,
+allocator overhead and the current record.
+
 ## Validation
 
 [Reference comparisons](https://github.com/ARyaskov/kira-count/blob/main/docs/COMPATIBILITY.md) cover shared synthetic inputs,

@@ -432,6 +432,9 @@ impl CountRun {
             "min_overlap_bases": f.min_overlap_bases, "min_read_overlap_fraction": f.min_read_overlap_fraction,
             "min_feature_overlap_fraction": f.min_feature_overlap_fraction, "largest_overlap": f.largest_overlap,
             "discordant": format!("{:?}", f.discordant).to_lowercase(),
+            "max_records_per_template": f.collation.max_records_per_template,
+            "max_bytes_per_template": f.collation.max_bytes_per_template,
+            "max_temporary_bytes": f.collation.max_temporary_bytes,
             "missing_nh": format!("{:?}", f.missing_nh).to_lowercase(),
             "assign_all": f.assign_to_all, "fractional": f.fractional,
         });
@@ -832,10 +835,17 @@ pub(crate) fn count_reader(
         return count_units(units, &header, index, config, counting_threads, batch_bytes);
     }
 
-    let mut source = pairing::fragment_source(reader, order, max_buffer, params.tmp_dir.clone())?;
+    let mut source = pairing::fragment_source_with_limits(
+        reader,
+        order,
+        max_buffer,
+        params.tmp_dir.clone(),
+        config.filters.collation,
+    )?;
     for note in source.notes() {
         progress(params, format!("pairing: {note}"));
     }
+    let initial_notes = source.notes().len();
     let fragments = std::iter::from_fn(|| source.next_fragment().transpose());
     let mut merged = count_units(
         fragments,
@@ -845,6 +855,9 @@ pub(crate) fn count_reader(
         counting_threads,
         batch_bytes,
     )?;
+    for note in &source.notes()[initial_notes..] {
+        progress(params, format!("pairing: {note}"));
+    }
     let (read, emitted) = source.record_counts();
     if read != emitted {
         merged.stats.warnings.push(format!(

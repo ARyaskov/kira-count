@@ -61,3 +61,46 @@ fn name_validation_with_small_budget_accepts_distinct_groups() {
     }
     assert_eq!(count, 3);
 }
+
+#[test]
+fn collation_limits_cover_ordered_groups_partitions_and_validation_files() {
+    use kira_count::pairing::{CollationLimits, fragment_source_with_limits};
+    for order in [InputOrder::Name, InputOrder::Unsorted, InputOrder::Pos] {
+        for limits in [
+            CollationLimits {
+                max_records_per_template: Some(2),
+                ..Default::default()
+            },
+            CollationLimits {
+                max_bytes_per_template: Some(4),
+                ..Default::default()
+            },
+        ] {
+            let result =
+                fragment_source_with_limits(input(&["a", "a", "a"]), order, 8192, None, limits)
+                    .and_then(|mut source| source.next_fragment());
+            assert!(result.unwrap_err().to_string().contains("template limit"));
+        }
+        let limits = CollationLimits {
+            max_temporary_bytes: Some(1),
+            ..Default::default()
+        };
+        let result = fragment_source_with_limits(
+            input(&["a", "b", "c", "d", "e", "f"]),
+            order,
+            96,
+            None,
+            limits,
+        )
+        .and_then(|mut source| {
+            while source.next_fragment()?.is_some() {}
+            Ok(())
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("max-temporary-bytes")
+        );
+    }
+}

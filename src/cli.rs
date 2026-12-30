@@ -58,6 +58,15 @@ struct Cli {
     /// Directory for external-memory temporary files
     #[arg(long, global = true, value_name = "PATH")]
     tmp_dir: Option<PathBuf>,
+    /// Per-QNAME record limit during grouping (default 1000000)
+    #[arg(long, global = true)]
+    max_records_per_template: Option<usize>,
+    /// Estimated decoded bytes per QNAME (default collation budget, at least 1 MiB)
+    #[arg(long, global = true)]
+    max_bytes_per_template: Option<usize>,
+    /// Maximum live bytes of temporary collation files per sample
+    #[arg(long, global = true)]
+    max_temporary_bytes: Option<u64>,
     /// Seed for deterministic multimapping picks
     #[arg(long, global = true, value_name = "N", default_value_t = 0)]
     seed: u64,
@@ -476,6 +485,7 @@ enum OutFormatArg {
 /// Top-level options resolved once for the whole invocation.
 #[derive(Debug)]
 struct Globals {
+    collation: crate::pairing::CollationLimits,
     threads: Option<usize>,
     memory_limit: u64,
     tmp_dir: Option<PathBuf>,
@@ -492,6 +502,11 @@ struct Globals {
 pub fn entry() -> Result<()> {
     let cli = Cli::parse();
     let globals = Globals {
+        collation: crate::pairing::CollationLimits {
+            max_records_per_template: cli.max_records_per_template,
+            max_bytes_per_template: cli.max_bytes_per_template,
+            max_temporary_bytes: cli.max_temporary_bytes,
+        },
         threads: cli.threads,
         memory_limit: parse_memory_limit(&cli.memory_limit)?,
         tmp_dir: cli.tmp_dir,
@@ -1011,6 +1026,7 @@ fn cmd_htseq(
     // both form exactly one counting unit per QNAME group; the unit field
     // records the HTSeq contract without changing that behavior.
     let mut config = htseq_config(false);
+    config.filters.collation = globals.collation;
     config.filters.min_mapq = minaqual;
     config.nonunique = nonunique_from_arg(nonunique);
     config.filters.skip_secondary = secondary_alignments == RecordPolicy::Ignore;
@@ -1124,6 +1140,7 @@ fn cmd_featurecounts(
         return Err(Error::Config("-d must not exceed -D".to_string()));
     }
     let filters = &mut config.filters;
+    filters.collation = globals.collation;
     filters.min_mapq = options.min_mapq;
     filters.skip_duplicate = options.ignore_dup;
     filters.featurecounts_profile = true;
@@ -1241,6 +1258,7 @@ fn count_params(
         )));
     }
     let filters = Filters {
+        collation: globals.collation,
         min_mapq: args.min_mapq,
         featurecounts_profile: false,
         exclude_unpaired: false,
