@@ -11,7 +11,7 @@ does not estimate transcript abundances, call cells or deduplicate UMIs.
 
 ## Installation
 
-Rust 1.100.0 or later is required to build from source.
+Rust 1.100.1 or later is required to build from source.
 
 ```sh
 cargo install kira-count --locked

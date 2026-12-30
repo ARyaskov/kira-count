@@ -7,7 +7,7 @@
 # runtime, so the image's binary runs on any x86-64 or aarch64 host and
 # has NO AVX2 requirement at startup.
 
-FROM rust:1.100.0-slim AS builder
+FROM rust:1.100.1-slim AS builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./

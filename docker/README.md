@@ -7,7 +7,7 @@ CI.
 
 Design points of the example:
 
-* Multi-stage build: `rust:1.100.0-slim` builder, `debian:bookworm-slim`
+* Multi-stage build: `rust:1.100.1-slim` builder, `debian:bookworm-slim`
   runtime; the final image contains only the `kira-count` binary.
 * `cargo build --release --locked` with **no `RUSTFLAGS`**: no
   `target-cpu=native` and no compile-time target features. SIMD dispatch

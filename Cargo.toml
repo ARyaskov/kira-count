@@ -2,7 +2,7 @@
 name = "kira-count"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
 description = "Count reads and fragments from SAM, BAM or CRAM alignments against GTF, GFF3, BED or SAF annotations"
 repository = "https://github.com/ARyaskov/kira-count"
