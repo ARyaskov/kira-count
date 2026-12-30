@@ -24,7 +24,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::alignment::{AlignmentRecord, Reader, SamFlags};
 use crate::cigar::{Cigar, CigarOp};
-use crate::counting::{CountingUnit, DiscordantPolicy, Fragment, MissingNhPolicy, NonUnique};
+use crate::counting::{
+    CountingUnit, DiscordantPolicy, Fragment, MissingNhPolicy, MultimappingPolicy, NonUnique,
+};
 use crate::error::{Error, Result};
 
 /// Number of external hash partitions.
@@ -1012,6 +1014,24 @@ fn append_native_loci(
     }
     let mut loci: BTreeMap<(Option<u32>, bool), LocusRecords> = BTreeMap::new();
     let explicit_loci = plan.strict_loci;
+    let split_secondary = !is_paired
+        && !config.filters.featurecounts_profile
+        && plan.policy.mapping == MultimappingPolicy::All;
+    if split_secondary
+        && records.iter().any(|r| {
+            let flags = SamFlags(r.flag);
+            r.hi.is_none() && flags.secondary() && flags.supplementary() && plan.scored_record(r)
+        })
+    {
+        let mut candidates = records
+            .iter()
+            .filter(|r| r.hi.is_none() && SamFlags(r.flag).secondary() && plan.needs_locus(r));
+        if candidates.nth(1).is_some() {
+            return Err(Error::Format(format!(
+                "read `{qname}`: cannot associate a supplementary segment with multiple secondary hits without HI; use --skip-supplementary"
+            )));
+        }
+    }
     for record in records {
         let flags = SamFlags(record.flag);
         if explicit_loci && flags.supplementary() {
@@ -1032,6 +1052,20 @@ fn append_native_loci(
             config.filters.featurecounts_profile && same_orphan && record.nh.is_some_and(|n| n > 1);
         if plan.needs_locus(&record) {
             let end = 1 << ((u8::from(flags.read1()) << 1) | u8::from(flags.read2()));
+            // Without HI the secondary bit identifies alternatives, not a
+            // shared locus. Keep supplementary segments in their existing
+            // group and emit each additional eligible hit independently.
+            if split_secondary
+                && flags.secondary()
+                && record.hi.is_none()
+                && group.eligible_ends & end != 0
+            {
+                units.push(Fragment {
+                    qname: qname.to_owned(),
+                    records: vec![record],
+                });
+                continue;
+            }
             if (is_paired || explicit_loci) && !repeated_orphan && group.eligible_ends & end != 0 {
                 return Err(Error::Format(format!(
                     "read `{qname}`: multiple alignments share one end without an unambiguous locus"

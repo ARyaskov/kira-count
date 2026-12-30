@@ -327,3 +327,73 @@ fn featurecounts_collapses_only_repeated_orphans_at_the_same_position() {
     assert_eq!(std::fs::read_to_string(&output).unwrap(), table);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn unpaired_secondary_hits_without_nh_or_hi_are_independent_under_all() {
+    let mut untagged = HEADER.to_owned();
+    let mut tagged = HEADER.to_owned();
+    for (hit, flag, pos) in [(1, 0, 110), (2, 256, 510), (3, 256, 910)] {
+        let record = format!("r\t{flag}\tchr1\t{pos}\t60\t4M\t*\t0\t0\tAAAA\tIIII");
+        untagged.push_str(&format!("{record}\n"));
+        tagged.push_str(&format!("{record}\tNH:i:3\tHI:i:{hit}\n"));
+    }
+    for unit in ["read", "fragment", "alignment"] {
+        for order in ["name", "unsorted"] {
+            let opts = [
+                "--unit",
+                unit,
+                "--order",
+                order,
+                "--multimapping",
+                "all",
+                "--assignment",
+                "none",
+            ];
+            for input in [&untagged, &tagged] {
+                counts(count(input, &opts), "G1\t2\nG2\t1\n");
+            }
+        }
+        counts(
+            count(&untagged, &["--unit", unit, "--nonunique", "all"]),
+            "G1\t2\nG2\t1\n",
+        );
+        counts(
+            count(
+                &untagged,
+                &["--unit", unit, "--multimapping", "all", "--skip-secondary"],
+            ),
+            "G1\t1\nG2\t0\n",
+        );
+    }
+    let split = format!("{untagged}r\t2048\tchr1\t520\t60\t2S2M\t*\t0\t0\tAAAA\tIIII\n");
+    for unit in ["read", "fragment"] {
+        counts(count(&untagged, &["--unit", unit]), "G1\t0\nG2\t0\n");
+        counts(
+            count(&split, &["--unit", unit, "--multimapping", "all"]),
+            "G1\t2\nG2\t1\n",
+        );
+    }
+}
+
+#[test]
+fn secondary_supplementary_segments_cannot_choose_between_untagged_hits() {
+    let segment = "r\t2304\tchr1\t920\t60\t2S2M\t*\t0\t0\tAAAA\tIIII\n";
+    let hits = concat!(
+        "r\t0\tchr1\t110\t60\t4M\t*\t0\t0\tAAAA\tIIII\n",
+        "r\t256\tchr1\t510\t60\t4M\t*\t0\t0\tAAAA\tIIII\n",
+        "r\t256\tchr1\t910\t60\t2M2S\t*\t0\t0\tAAAA\tIIII\n",
+    );
+    for records in [
+        format!("{HEADER}{hits}{segment}"),
+        format!("{HEADER}{segment}{hits}"),
+    ] {
+        rejects(
+            count(&records, &["--multimapping", "all"]),
+            "multiple secondary hits without HI",
+        );
+        counts(
+            count(&records, &["--multimapping", "all", "--skip-supplementary"]),
+            "G1\t2\nG2\t1\n",
+        );
+    }
+}

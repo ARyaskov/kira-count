@@ -123,6 +123,16 @@ Native CLI `--missing-nh detect` rejects observed secondary mappings with
 incomplete NH under unique-only counting. In alignment mode a primary cannot
 see other records. The library default and `include` assume multiplicity one
 when no NH exists. Use `exclude` to drop missing evidence or `error` to fail.
+
+For unpaired reads without NH or HI, native `--multimapping all` and
+`--nonunique all` count each eligible secondary hit independently in read
+and fragment modes. Two hits on the same gene can contribute two counts.
+Supplementary segments do not create extra loci in this fallback. If a
+scored secondary supplementary segment (0x900) cannot be linked to one
+of several secondary hits without HI, counting fails. Use
+`--skip-supplementary` to exclude these segments explicitly. Paired
+reads still require enough evidence to associate the ends.
+
 The following legacy options are also supported.
 
 * **Feature ambiguity** — one unit overlaps several distinct meta-features. Default: the
