@@ -395,6 +395,68 @@ pub(crate) fn assign_with_scratch(
         };
     }
 
+    // featureCounts reports the first applicable exclusion in a fixed order.
+    // Evaluate those exclusions on the complete mapped unit before removing
+    // individual records, since one failing mate can determine the result.
+    if filters.featurecounts_profile {
+        let paired = cfg.unit == CountingUnit::Fragment;
+        let low_quality = !mapped
+            .iter()
+            .any(|r| r.mapq.is_none_or(|q| q >= filters.min_mapq));
+        let failure = if filters.skip_unmapped_mate
+            && (mapped.iter().any(|r| SamFlags(r.flag).mate_unmapped())
+                || mapped.iter().any(|r| !SamFlags(r.flag).paired())
+                || (paired
+                    && (!mapped.iter().any(|r| SamFlags(r.flag).read1())
+                        || !mapped.iter().any(|r| SamFlags(r.flag).read2()))))
+        {
+            stats.singleton += 1;
+            Some(AssignmentStatus::Filtered)
+        } else if !paired && low_quality {
+            stats.too_low_qual += 1;
+            Some(AssignmentStatus::TooLowQual)
+        } else if filters.discordant == DiscordantPolicy::Exclude && cross_reference_pair(&mapped) {
+            stats.chimera += 1;
+            Some(AssignmentStatus::Filtered)
+        } else if (filters.min_fragment_len.is_some() || filters.max_fragment_len.is_some()) && {
+            let len = mapped
+                .iter()
+                .map(|record| u64::from(record.tlen.unsigned_abs()))
+                .max()
+                .unwrap_or(0);
+            filters.min_fragment_len.is_some_and(|m| len < m)
+                || filters.max_fragment_len.is_some_and(|m| len > m)
+        } {
+            stats.fragment_length += 1;
+            Some(AssignmentStatus::Filtered)
+        } else if filters.skip_duplicate && mapped.iter().any(|r| SamFlags(r.flag).duplicate()) {
+            stats.duplicate += 1;
+            Some(AssignmentStatus::Filtered)
+        } else if mapping_rejected(cfg) && mapped.iter().any(|r| r.nh.is_some_and(|nh| nh > 1)) {
+            stats.multimapping += 1;
+            stats.alignment_not_unique += 1;
+            Some(AssignmentStatus::AlignmentNotUnique)
+        } else if filters.skip_secondary && mapped.iter().all(|r| SamFlags(r.flag).secondary()) {
+            stats.secondary += 1;
+            Some(AssignmentStatus::Filtered)
+        } else if low_quality {
+            stats.too_low_qual += 1;
+            Some(AssignmentStatus::TooLowQual)
+        } else {
+            None
+        };
+        if let Some(status) = failure {
+            if status == AssignmentStatus::Filtered {
+                stats.filtered += 1;
+            }
+            return Assignment {
+                status,
+                contributions: Vec::new(),
+                multimapped: false,
+            };
+        }
+    }
+
     // 2. flag filters (qc_fail, duplicate, secondary, supplementary).
     // Secondary exclusions are counted per record (featureCounts
     // `Unassigned_Secondary`).
@@ -459,6 +521,7 @@ pub(crate) fn assign_with_scratch(
         };
     }
     if filters.featurecounts_profile
+        && cfg.unit == CountingUnit::Fragment
         && filters.skip_unmapped_mate
         && (kept.iter().any(|r| SamFlags(r.flag).mate_unmapped())
             || !kept.iter().any(|r| SamFlags(r.flag).read1())
