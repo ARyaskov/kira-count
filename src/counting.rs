@@ -437,10 +437,15 @@ impl CountingConfig {
 
     /// Only eligible mappings need enough evidence to distinguish loci.
     pub(crate) fn needs_locus(&self, record: &AlignmentRecord) -> bool {
+        !SamFlags(record.flag).supplementary() && self.scored_record(record)
+    }
+
+    pub(crate) fn scored_record(&self, record: &AlignmentRecord) -> bool {
         let f = SamFlags(record.flag);
         let p = &self.filters;
         if f.unmapped()
-            || f.supplementary()
+            || (f.supplementary()
+                && (p.skip_supplementary || p.primary_only || self.native_fractional()))
             || record.pos.is_none()
             || (f.secondary() && (p.skip_secondary || p.primary_only))
             || (f.qc_fail() && p.skip_qc_fail)
@@ -739,10 +744,10 @@ pub(crate) fn assign_with_scratch(
     let htseq_multimapped = cfg.htseq_accounting && multimapping;
     if !filters.featurecounts_profile
         && filters.discordant == DiscordantPolicy::Exclude
-        && cross_reference_pair(&kept)
+        && unit_discordance(&kept) != Some(false)
     {
         stats.filtered += 1;
-        stats.chimera += 1;
+        stats.chimera += u64::from(unit_discordance(&kept) == Some(true));
         return Assignment {
             status: AssignmentStatus::Filtered,
             contributions: Vec::new(),
@@ -1148,6 +1153,41 @@ fn weight_candidates(
         contributions,
         multimapped: htseq_multimapped,
     }
+}
+
+/// Actual mapped ends settle a missing RNEXT, while a singleton without
+/// mate information remains unresolved.
+pub(crate) fn unit_discordance(records: &[&AlignmentRecord]) -> Option<bool> {
+    if cross_reference_pair(records) || records.iter().any(|r| mate_discordance(r) == Some(true)) {
+        return Some(true);
+    }
+    let mut ends = 0u8;
+    for r in records {
+        let flags = SamFlags(r.flag);
+        if flags.paired() && !flags.unmapped() && r.ref_id.is_some() {
+            if flags.read1() {
+                ends |= 1;
+            }
+            if flags.read2() {
+                ends |= 2;
+            }
+        }
+    }
+    if ends != 3 && records.iter().any(|r| mate_discordance(r).is_none()) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// A split unit can retain only one end. RNEXT still carries the mate's
+/// reference, unless the mate was unmapped or its dictionary entry is absent.
+pub(crate) fn mate_discordance(record: &AlignmentRecord) -> Option<bool> {
+    let flags = SamFlags(record.flag);
+    if !flags.paired() || flags.unmapped() || flags.mate_unmapped() {
+        return Some(false);
+    }
+    Some(record.ref_id? != record.mate_ref_id?)
 }
 
 /// True when the retained mapped ends of a paired template use different references.

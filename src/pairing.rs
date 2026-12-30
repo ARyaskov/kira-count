@@ -26,7 +26,7 @@ use crate::alignment::{AlignmentRecord, Reader, SamFlags};
 use crate::cigar::{Cigar, CigarOp};
 use crate::counting::{
     CountingConfig, CountingUnit, DiscordantPolicy, Fragment, MissingNhPolicy, MultimappingPolicy,
-    NonUnique, cross_reference_pair,
+    NonUnique,
 };
 use crate::error::{Error, Result};
 
@@ -648,6 +648,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
         }
     }
     if config.unit == CountingUnit::Alignment {
+        validate_discordance(&fragment, config)?;
         return Ok(vec![fragment]);
     }
     let qname = fragment.qname;
@@ -836,18 +837,27 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
             });
         }
     }
-    if config.filters.discordant == DiscordantPolicy::Error {
-        for unit in &units {
-            let records: Vec<_> = unit.records.iter().collect();
-            if cross_reference_pair(&records) {
-                return Err(Error::Format(format!(
-                    "read `{}`: paired ends align to different references",
-                    unit.qname
-                )));
-            }
-        }
+    for unit in &units {
+        validate_discordance(unit, config)?;
     }
     Ok(units)
+}
+
+fn validate_discordance(unit: &Fragment, config: &CountingConfig) -> Result<()> {
+    if config.filters.discordant != DiscordantPolicy::Error {
+        return Ok(());
+    }
+    let records: Vec<_> = unit
+        .records
+        .iter()
+        .filter(|r| config.scored_record(r))
+        .collect();
+    let reason = match crate::counting::unit_discordance(&records) {
+        Some(false) => return Ok(()),
+        Some(true) => "paired ends align to different references",
+        None => "cannot determine mate reference",
+    };
+    Err(Error::Format(format!("read `{}`: {reason}", unit.qname)))
 }
 
 /// Builds a fragment source. For `Pos`/`Unsorted` this runs the full

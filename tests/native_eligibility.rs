@@ -157,6 +157,35 @@ fn fractional_mapping_requires_evidence_and_conserves_weight() {
 }
 
 #[test]
+fn discordance_survives_unit_splitting() {
+    let observed = "r\t65\tchr1\t110\t30\t4M\t*\t0\t0\tAAAA\tIIII\nr\t129\tchr1\t130\t30\t4M\t*\t0\t0\tAAAA\tIIII\n";
+    for policy in ["error", "exclude"] {
+        check(observed, &["--discordant", policy], "G1\t1\nG2\t0\n");
+    }
+    let rec = "@SQ\tSN:chr1\tLN:2000\n@SQ\tSN:chr2\tLN:2000\nr\t65\tchr1\t110\t30\t4M\tchr2\t130\t0\tAAAA\tIIII\n";
+    for unit in ["fragment", "alignment", "read"] {
+        for mate in ["chr2", "*"] {
+            let sam = rec.replace("\tchr2\t130", &format!("\t{mate}\t130"));
+            check(
+                &sam,
+                &["--unit", unit, "--discordant", "exclude"],
+                "G1\t0\nG2\t0\n",
+            );
+            assert!(
+                !count(&sam, &["--unit", unit, "--discordant", "error"])
+                    .status
+                    .success()
+            );
+        }
+        check(
+            &rec.replace("\tchr2\t130", "\t=\t130"),
+            &["--unit", unit, "--discordant", "error"],
+            "G1\t1\nG2\t0\n",
+        );
+    }
+}
+
+#[test]
 fn paired_alternatives_without_hit_indices_use_reciprocal_positions() {
     let reads = concat!(
         "p\t99\tchr1\t110\t40\t4M\t=\t130\t24\tAAAA\tIIII\tNH:i:2\n",

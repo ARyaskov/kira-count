@@ -41,7 +41,10 @@ reciprocal coordinates. For paired alternatives with NH but no HI, the
 non-strict profiles can use oriented positions of both ends. Strict locus
 mode requires HI for multiple hits. Anonymous unpaired records remain separate. Anonymous
 paired records cannot be grouped reliably and cause an error.
-`--discordant` controls pairs on different references. Strict intersection
+`--discordant` controls pairs on different references. Split units use RNEXT.
+If the mate reference is unresolved and both mapped ends are unavailable,
+`exclude` filters the record and `error` stops with a diagnostic.
+Strict intersection
 requires coverage on every chromosome, whereas nonempty intersection ignores
 unannotated positions. The HTSeq profile scores single-end records independently.
 
