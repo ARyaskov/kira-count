@@ -476,6 +476,7 @@ pub(crate) struct AssignmentScratch {
     references: Vec<Option<u32>>,
     candidates: Vec<u32>,
     blocks: Vec<Interval>,
+    mate_support: Vec<u8>,
 }
 
 impl AssignmentScratch {
@@ -488,6 +489,7 @@ impl AssignmentScratch {
                 .collect(),
             candidates: Vec::new(),
             blocks: Vec::new(),
+            mate_support: Vec::new(),
         }
     }
 }
@@ -794,8 +796,9 @@ fn overlap_candidates(
 ) -> Vec<(u32, u64)> {
     let filters = &cfg.filters;
     // 7. covered blocks per chromosome across all surviving records.
-    // HTSeq assigns stranded blocks independently, including discordant mates.
-    let strand_blocks = cfg.htseq_accounting && cfg.strandedness != Strandedness::Unstranded;
+    // Both compatibility profiles test each end against the selected strand.
+    let strand_blocks = (cfg.htseq_accounting || filters.featurecounts_profile)
+        && cfg.strandedness != Strandedness::Unstranded;
     let mate_votes = filters.featurecounts_profile
         && cfg.unit == CountingUnit::Fragment
         && !filters.assign_to_all
@@ -804,12 +807,21 @@ fn overlap_candidates(
     // Without length-dependent filters the union is just a set of IDs.
     // Reuse the worker buffers and skip segment merging and length scans.
     let simple_union = cfg.mode == OverlapMode::Union
-        && !mate_votes
+        && (!mate_votes
+            || (kept.len() == 2
+                && kept.iter().all(|r| {
+                    let flags = SamFlags(r.flag);
+                    flags.read1() != flags.read2()
+                })
+                && SamFlags(kept[0].flag).read1() != SamFlags(kept[1].flag).read1()))
         && !filters.largest_overlap
         && filters.min_overlap_bases <= 1
         && filters.min_feature_overlap_fraction == 0.0
         && filters.min_read_overlap_fraction == 0.0;
     scratch.candidates.clear();
+    if simple_union && mate_votes {
+        scratch.mate_support.resize(index.n_features(), 0);
+    }
     let mut blocks_by_chr: BTreeMap<(u32, bool), Vec<Interval>> = BTreeMap::new();
     let mut unknown_ref = false;
     let mut unannotated_blocks = false;
@@ -865,6 +877,14 @@ fn overlap_candidates(
                                     .all(|r| orientation_ok(r, strand, cfg.strandedness))
                             }
                         {
+                            if mate_votes {
+                                let mask = &mut scratch.mate_support[fid as usize];
+                                let first = *mask == 0;
+                                *mask |= if SamFlags(record.flag).read1() { 1 } else { 2 };
+                                if !first {
+                                    return;
+                                }
+                            }
                             scratch.candidates.push(fid);
                         }
                     });
@@ -881,7 +901,7 @@ fn overlap_candidates(
                         || (filters.featurecounts_profile && filters.largest_overlap)
                     {
                         merge_segments(&mut blocks);
-                        blocks_by_record.push((chr_id, blocks.clone()));
+                        blocks_by_record.push((chr_id, blocks.clone(), *record));
                     }
                     let forward =
                         strand_blocks && orientation_ok(record, Strand::Forward, cfg.strandedness);
@@ -907,7 +927,20 @@ fn overlap_candidates(
     }
     if simple_union {
         scratch.candidates.sort_unstable();
-        scratch.candidates.dedup();
+        if mate_votes {
+            // Multiple exons and repeated blocks on one end count as one vote.
+            // Clear only the touched slots before reusing the worker scratch.
+            let shared = scratch
+                .candidates
+                .iter()
+                .any(|&id| scratch.mate_support[id as usize] == 3);
+            scratch.candidates.retain(|&id| {
+                let mask = std::mem::take(&mut scratch.mate_support[id as usize]);
+                !shared || mask == 3
+            });
+        } else {
+            scratch.candidates.dedup();
+        }
         return scratch.candidates.iter().map(|&fid| (fid, 1)).collect();
     }
     if blocks_by_chr.is_empty()
@@ -924,7 +957,7 @@ fn overlap_candidates(
     // Subread filters individual annotation intervals before grouping by
     // gene. A junction read can pass for one exon and fail for the next.
     let filter_exons = filters.featurecounts_profile && filters.min_feature_overlap_fraction > 0.0;
-    let mut qualifying = BTreeMap::<(u32, u32), Vec<Interval>>::new();
+    let mut qualifying = BTreeMap::<(u32, u32, bool), Vec<Interval>>::new();
     for ((chr_id, forward), mut merged) in blocks_by_chr {
         merge_segments(&mut merged);
         if filter_exons {
@@ -940,7 +973,7 @@ fn overlap_candidates(
                 if covered as f64 / interval.len() as f64 + 1e-9
                     >= filters.min_feature_overlap_fraction
                 {
-                    let segments = qualifying.entry((chr_id, fid)).or_default();
+                    let segments = qualifying.entry((chr_id, fid, forward)).or_default();
                     if segments.is_empty() {
                         scratch.candidates.push(fid);
                     }
@@ -948,14 +981,18 @@ fn overlap_candidates(
                 }
             }
             for &fid in &scratch.candidates {
-                merge_segments(qualifying.get_mut(&(chr_id, fid)).expect("qualified exon"));
+                merge_segments(
+                    qualifying
+                        .get_mut(&(chr_id, fid, forward))
+                        .expect("qualified exon"),
+                );
             }
         } else {
             index.query_blocks_into(chr_id, &merged, &mut scratch.candidates);
         }
         let segments = |fid| {
             if filter_exons {
-                qualifying[&(chr_id, fid)].as_slice()
+                qualifying[&(chr_id, fid, forward)].as_slice()
             } else {
                 index.segments(chr_id, fid)
             }
@@ -1024,9 +1061,24 @@ fn overlap_candidates(
             }
         }
     }
-    let contribution = |chr: u32, blocks: &[Interval], fid: u32| {
+    let contribution = |chr: u32, blocks: &[Interval], record: &AlignmentRecord, fid: u32| {
+        if strand_blocks
+            && !orientation_ok(
+                record,
+                index.feature_strands[fid as usize],
+                cfg.strandedness,
+            )
+        {
+            return 0;
+        }
         let segments = if filter_exons {
-            qualifying.get(&(chr, fid)).map_or(&[][..], Vec::as_slice)
+            qualifying
+                .get(&(
+                    chr,
+                    fid,
+                    strand_blocks && orientation_ok(record, Strand::Forward, cfg.strandedness),
+                ))
+                .map_or(&[][..], Vec::as_slice)
         } else {
             index.segments(chr, fid)
         };
@@ -1044,7 +1096,7 @@ fn overlap_candidates(
                 // mates contribute two observations to the query fraction.
                 let read_overlap: u64 = blocks_by_record
                     .iter()
-                    .map(|(chr, blocks)| contribution(*chr, blocks, *fid))
+                    .map(|(chr, blocks, record)| contribution(*chr, blocks, record, *fid))
                     .sum();
                 let fraction = read_overlap as f64 / query_span.max(1) as f64;
                 if fraction + 1e-9 < filters.min_read_overlap_fraction {
@@ -1069,7 +1121,7 @@ fn overlap_candidates(
         for (fid, overlap) in &mut candidates {
             *overlap = blocks_by_record
                 .iter()
-                .map(|(chr, blocks)| contribution(*chr, blocks, *fid))
+                .map(|(chr, blocks, record)| contribution(*chr, blocks, record, *fid))
                 .sum();
         }
     }
@@ -1079,7 +1131,7 @@ fn overlap_candidates(
         for (fid, score) in &mut candidates {
             *score = blocks_by_record
                 .iter()
-                .filter(|(chr, blocks)| contribution(*chr, blocks, *fid) > 0)
+                .filter(|(chr, blocks, record)| contribution(*chr, blocks, record, *fid) > 0)
                 .count() as u64;
         }
     }
