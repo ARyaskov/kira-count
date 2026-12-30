@@ -57,7 +57,11 @@ jobs:
           persist-credentials: false
       - name: Install Rust
         run: rustup toolchain install "${{ matrix.rust }}" --profile minimal
+      - name: Test all features supported on the minimum Rust version
+        if: matrix.rust == '1.100.0'
+        run: cargo +${{ matrix.rust }} test --locked --features hts,mmap
       - name: Test all features
+        if: matrix.rust != '1.100.0'
         run: cargo +${{ matrix.rust }} test --locked --all-features
       - name: Build the portable release binary
         run: cargo +${{ matrix.rust }} build --release --locked
