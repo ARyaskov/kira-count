@@ -128,6 +128,77 @@ pub struct AlignmentRecord {
     pub ub: Option<String>,
 }
 
+enum CountingTag<'a> {
+    Integer(&'a mut Option<u32>),
+    Text(&'a mut Option<String>),
+}
+
+impl AlignmentRecord {
+    fn counting_tag(&mut self, tag: [u8; 2]) -> Option<CountingTag<'_>> {
+        match &tag {
+            b"NH" => Some(CountingTag::Integer(&mut self.nh)),
+            b"HI" => Some(CountingTag::Integer(&mut self.hi)),
+            b"RG" => Some(CountingTag::Text(&mut self.rg)),
+            b"CB" => Some(CountingTag::Text(&mut self.cb)),
+            b"UB" => Some(CountingTag::Text(&mut self.ub)),
+            _ => None,
+        }
+    }
+}
+
+/// The spec permits [A-Za-z][A-Za-z0-9]. Use a fixed bitset to detect
+/// duplicates without allocating a set per alignment.
+struct SeenTags([u64; (52_usize * 62).div_ceil(64)]);
+
+impl SeenTags {
+    fn new() -> Self {
+        Self([0; (52_usize * 62).div_ceil(64)])
+    }
+
+    fn insert(&mut self, [first, second]: [u8; 2]) -> std::result::Result<(), String> {
+        fn letter(byte: u8) -> Option<usize> {
+            match byte {
+                b'A'..=b'Z' => Some(usize::from(byte - b'A')),
+                b'a'..=b'z' => Some(usize::from(byte - b'a') + 26),
+                _ => None,
+            }
+        }
+        let invalid = || {
+            format!(
+                "invalid optional tag name {:?}",
+                String::from_utf8_lossy(&[first, second])
+            )
+        };
+        let row = letter(first).ok_or_else(invalid)?;
+        let column = if second.is_ascii_digit() {
+            usize::from(second - b'0') + 52
+        } else {
+            letter(second).ok_or_else(invalid)?
+        };
+        let index = row * 62 + column;
+        let mask = 1 << (index % 64);
+        let word = &mut self.0[index / 64];
+        if *word & mask != 0 {
+            return Err(format!(
+                "duplicate optional tag {}{}",
+                first as char, second as char
+            ));
+        }
+        *word |= mask;
+        Ok(())
+    }
+}
+
+fn counting_text(value: &[u8], tag: [u8; 2]) -> std::result::Result<String, String> {
+    if value.iter().any(|&b| !(b' '..=b'~').contains(&b)) {
+        return Err(format!(
+            "invalid string in tag {}{}",
+            tag[0] as char, tag[1] as char
+        ));
+    }
+    Ok(String::from_utf8_lossy(value).into_owned())
+}
+
 /// SAM FLAG bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SamFlags(pub u16);
@@ -680,6 +751,12 @@ impl Reader {
             RawRecord::Normalized(record) => record,
             RawRecord::BamBlock { len } => decode_bam_record(&scratch[4..4 + len], &self.header)?,
         };
+        if record.nh == Some(0) && !SamFlags(record.flag).unmapped() {
+            return Err(Error::Format(format!(
+                "read `{}`: mapped alignment has zero NH",
+                record.qname
+            )));
+        }
         if SamFlags(record.flag).paired() {
             if self.library_check == LibraryCheck::SingleEnd {
                 return Err(Error::Config("paired-end reads were detected in a single-end read library; pass -p to count paired-end input".to_string()));
@@ -873,10 +950,7 @@ fn convert_cram_record(
     record: &impl noodles_sam::alignment::Record,
     header: &noodles_sam::Header,
 ) -> Result<AlignmentRecord> {
-    use noodles_sam::alignment::record::{
-        cigar::op::Kind,
-        data::field::{Tag, Value},
-    };
+    use noodles_sam::alignment::record::{cigar::op::Kind, data::field::Value};
     let reference_id = |value: Option<io::Result<usize>>| -> Result<Option<u32>> {
         value
             .transpose()?
@@ -912,28 +986,7 @@ fn convert_cram_record(
             .map_err(|_| Error::Format("CRAM CIGAR operation exceeds u32".to_string()))?;
         operations.push((len, code));
     }
-    let data = record.data();
-    let integer = |tag: Tag| -> Result<Option<u32>> {
-        data.get(&tag)
-            .transpose()?
-            .map(|value| {
-                value
-                    .as_int()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or_else(|| Error::Corrupt(format!("invalid CRAM tag {tag:?}")))
-            })
-            .transpose()
-    };
-    let text = |tag: Tag| -> Result<Option<String>> {
-        data.get(&tag)
-            .transpose()?
-            .map(|value| match value {
-                Value::String(text) => Ok(String::from_utf8_lossy(text).into_owned()),
-                _ => Err(Error::Corrupt(format!("invalid CRAM tag {tag:?}"))),
-            })
-            .transpose()
-    };
-    Ok(AlignmentRecord {
+    let mut alignment = AlignmentRecord {
         qname: record
             .name()
             .map(|name| String::from_utf8_lossy(name).into_owned())
@@ -950,12 +1003,38 @@ fn convert_cram_record(
         mate_ref_id: reference_id(record.mate_reference_sequence_id(header))?,
         mate_pos: position(record.mate_alignment_start())?,
         tlen: record.template_length()?,
-        nh: integer(Tag::ALIGNMENT_HIT_COUNT)?,
-        hi: integer(Tag::HIT_INDEX)?,
-        rg: text(Tag::READ_GROUP)?,
-        cb: text(Tag::CELL_BARCODE_ID)?,
-        ub: text(Tag::new(b'U', b'B'))?,
-    })
+        ..AlignmentRecord::default()
+    };
+    let mut seen_tags = SeenTags::new();
+    for field in record.data().iter() {
+        let (tag, value) = field?;
+        let tag = *tag.as_ref();
+        seen_tags.insert(tag).map_err(Error::Corrupt)?;
+        let invalid = || {
+            Error::Corrupt(format!(
+                "invalid CRAM tag {}{}",
+                tag[0] as char, tag[1] as char
+            ))
+        };
+        match alignment.counting_tag(tag) {
+            Some(CountingTag::Integer(slot)) => {
+                *slot = Some(
+                    value
+                        .as_int()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .ok_or_else(invalid)?,
+                );
+            }
+            Some(CountingTag::Text(slot)) => {
+                let Value::String(value) = value else {
+                    return Err(invalid());
+                };
+                *slot = Some(counting_text(value, tag).map_err(Error::Corrupt)?);
+            }
+            None => {}
+        }
+    }
+    Ok(alignment)
 }
 
 struct SamReference {
@@ -1089,8 +1168,8 @@ fn parse_sam_line(
         cb: None,
         ub: None,
     };
-    // Aux fields: only NH, HI, RG, CB and UB are decoded (types A, Z, i); all other
-    // tags are ignored.
+    // Validate tag names and uniqueness even for values counting does not read.
+    let mut seen_tags = SeenTags::new();
     for aux in &fields[11..] {
         if aux.is_empty() {
             continue; // trailing tab tolerance
@@ -1099,32 +1178,29 @@ fn parse_sam_line(
         let (Some(tag), Some(ty), Some(value)) = (parts.next(), parts.next(), parts.next()) else {
             return Err(Error::Format(format!("malformed SAM aux field `{aux}`")));
         };
-        if !matches!(tag, "NH" | "HI" | "RG" | "CB" | "UB") {
-            continue;
-        }
-        if !matches!(ty, "A" | "Z" | "i") {
-            return Err(Error::Format(format!(
-                "tag {tag} has unsupported type `{ty}` (expected A, Z or i)"
-            )));
-        }
-        match tag {
-            "NH" => {
-                record.nh = Some(
+        let bytes: [u8; 2] = tag
+            .as_bytes()
+            .try_into()
+            .map_err(|_| Error::Format(format!("invalid optional tag name {tag:?}")))?;
+        seen_tags.insert(bytes).map_err(Error::Format)?;
+        match record.counting_tag(bytes) {
+            Some(CountingTag::Integer(slot)) if ty == "i" => {
+                *slot = Some(
                     value
                         .parse::<u32>()
-                        .map_err(|_| Error::Format(format!("invalid NH value `{value}`")))?,
+                        .map_err(|_| Error::Format(format!("invalid {tag} value `{value}`")))?,
                 );
             }
-            "HI" => {
-                record.hi = Some(
-                    value
-                        .parse::<u32>()
-                        .map_err(|_| Error::Format(format!("invalid HI value `{value}`")))?,
-                );
+            Some(CountingTag::Text(slot)) if ty == "Z" => {
+                *slot = Some(counting_text(value.as_bytes(), bytes).map_err(Error::Format)?);
             }
-            "RG" => record.rg = Some(value.to_string()),
-            "CB" => record.cb = Some(value.to_string()),
-            _ => record.ub = Some(value.to_string()),
+            Some(CountingTag::Integer(_)) => {
+                return Err(Error::Format(format!("SAM tag {tag} must be type i")));
+            }
+            Some(CountingTag::Text(_)) => {
+                return Err(Error::Format(format!("SAM tag {tag} must be type Z")));
+            }
+            None => {}
         }
     }
     Ok((record, unknown_refs))
@@ -1275,21 +1351,30 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
     };
 
     let mut long_cigar_words = None;
+    let mut seen_tags = SeenTags::new();
     while off < data.len() {
-        let tag = (le_byte(off)?, le_byte(off + 1)?);
+        let tag = [le_byte(off)?, le_byte(off + 1)?];
         let ty = le_byte(off + 2)?;
         off += 3;
-        match tag {
-            (b'N', b'H') => {
-                record.nh = Some(read_bam_aux_int(data, &mut off, ty)?);
+        seen_tags.insert(tag).map_err(Error::Corrupt)?;
+        match record.counting_tag(tag) {
+            Some(CountingTag::Integer(slot)) => {
+                *slot = Some(read_bam_aux_int(data, &mut off, tag, ty)?);
             }
-            (b'H', b'I') => {
-                record.hi = Some(read_bam_aux_int(data, &mut off, ty)?);
-            }
-            (b'C', b'G') => {
-                if long_cigar_words.is_some() {
-                    return Err(Error::Corrupt("duplicate BAM CG tag".to_string()));
+            Some(CountingTag::Text(slot)) => {
+                if ty != b'Z' {
+                    return Err(Error::Corrupt(format!(
+                        "BAM aux tag {}{} must be type Z, found `{}`",
+                        tag[0] as char, tag[1] as char, ty as char
+                    )));
                 }
+                let nul = data[off..].iter().position(|&b| b == 0).ok_or_else(|| {
+                    Error::Corrupt("BAM aux Z string is not NUL-terminated".to_string())
+                })?;
+                *slot = Some(counting_text(&data[off..off + nul], tag).map_err(Error::Corrupt)?);
+                off += nul + 1;
+            }
+            None if tag == *b"CG" => {
                 if ty != b'B' || take(&mut off, 1, "CG subtype")? != b"I" {
                     return Err(Error::Corrupt("BAM CG tag must be a B,I array".to_string()));
                 }
@@ -1301,25 +1386,7 @@ fn decode_bam_record(data: &[u8], header: &Header) -> Result<AlignmentRecord> {
                     .ok_or_else(|| Error::Corrupt("BAM CG length overflows".to_string()))?;
                 long_cigar_words = Some(take(&mut off, size, "CG array")?);
             }
-            (b'C', b'B') | (b'U', b'B') | (b'R', b'G') => {
-                if ty != b'Z' {
-                    return Err(Error::Corrupt(format!(
-                        "BAM aux tag {}{} must be type Z, found `{}`",
-                        tag.0 as char, tag.1 as char, ty as char
-                    )));
-                }
-                let nul = data[off..].iter().position(|&b| b == 0).ok_or_else(|| {
-                    Error::Corrupt("BAM aux Z string is not NUL-terminated".to_string())
-                })?;
-                let value = String::from_utf8_lossy(&data[off..off + nul]).into_owned();
-                off += nul + 1;
-                match tag {
-                    (b'C', b'B') => record.cb = Some(value),
-                    (b'U', b'B') => record.ub = Some(value),
-                    _ => record.rg = Some(value),
-                }
-            }
-            _ => skip_bam_aux(data, &mut off, ty)?,
+            None => skip_bam_aux(data, &mut off, ty)?,
         }
     }
 
@@ -1379,7 +1446,7 @@ fn decode_bam_cigar(bytes: &[u8]) -> Result<Cigar> {
 }
 
 /// Reads an integer aux value of any SAM integer type as `u32`.
-fn read_bam_aux_int(data: &[u8], off: &mut usize, ty: u8) -> Result<u32> {
+fn read_bam_aux_int(data: &[u8], off: &mut usize, tag: [u8; 2], ty: u8) -> Result<u32> {
     let mut take_bytes = |n: usize| -> Result<&[u8]> {
         let start = *off;
         let slice = data
@@ -1397,13 +1464,16 @@ fn read_bam_aux_int(data: &[u8], off: &mut usize, ty: u8) -> Result<u32> {
         b'I' => u32::from_le_bytes(take_bytes(4)?.try_into().expect("4 bytes")) as i64,
         other => {
             return Err(Error::Corrupt(format!(
-                "BAM NH tag has non-integer type `{}`",
-                other as char
+                "BAM tag {}{} has non-integer type `{}`",
+                tag[0] as char, tag[1] as char, other as char
             )));
         }
     };
     if value < 0 {
-        return Err(Error::Corrupt(format!("BAM NH value {value} is negative")));
+        return Err(Error::Corrupt(format!(
+            "BAM tag {}{} value {value} is negative",
+            tag[0] as char, tag[1] as char
+        )));
     }
     Ok(value as u32)
 }
@@ -2043,6 +2113,52 @@ mod tests {
         records.insert(0, record);
         let bytes = assemble_bam(records, None);
         assert!(collect_records(bytes, ReaderKind::Bam).is_err());
+    }
+
+    #[test]
+    fn optional_tag_types_and_duplicates_fail_for_sam_and_bam() {
+        for (suffix, aux, problem) in [
+            ("NH:Z:1", vec![("NH", Aux::Text("1"))], "NH"),
+            ("RG:i:1", vec![("RG", Aux::Int(1))], "RG"),
+            (
+                "NH:i:2\tNH:i:1",
+                vec![("NH", Aux::Int(2)), ("NH", Aux::Int(1))],
+                "duplicate optional tag NH",
+            ),
+            (
+                "NM:i:2\tNM:i:1",
+                vec![("NM", Aux::Int(2)), ("NM", Aux::Int(1))],
+                "duplicate optional tag NM",
+            ),
+            (
+                "NH:i:0",
+                vec![("NH", Aux::Int(0))],
+                "mapped alignment has zero NH",
+            ),
+        ] {
+            let sam = format!("{HEADER_TEXT}r\t0\tchr1\t101\t60\t1M\t*\t0\t0\tA\tI\t{suffix}\n");
+            let bam = assemble_bam(
+                vec![bam_record(
+                    "r",
+                    0,
+                    0,
+                    100,
+                    60,
+                    &[(1, 0)],
+                    -1,
+                    -1,
+                    0,
+                    "A",
+                    b"I",
+                    &aux,
+                )],
+                None,
+            );
+            for (input, kind) in [(sam.into_bytes(), ReaderKind::Sam), (bam, ReaderKind::Bam)] {
+                let error = collect_records(input, kind).unwrap_err().to_string();
+                assert!(error.contains(problem), "{kind:?}: {error}");
+            }
+        }
     }
 
     #[test]
