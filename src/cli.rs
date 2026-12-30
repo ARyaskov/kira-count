@@ -264,6 +264,9 @@ enum Command {
 /// Additional featureCounts assignment options.
 #[derive(Args, Debug)]
 struct FeaturecountsOptions {
+    /// Reject unpaired records in a mixed paired-end library.
+    #[arg(long, requires = "paired")]
+    exclude_unpaired: bool,
     /// Include all reported alignment loci.
     #[arg(short = 'M')]
     multimapping: bool,
@@ -1119,11 +1122,12 @@ fn cmd_featurecounts(
     if fractional && !assign_all && !options.multimapping {
         return Err(Error::Config("--fraction requires -O or -M".to_string()));
     }
-    if (options.both_ends || options.exclude_chimeric || options.check_length)
-        && config.unit != CountingUnit::Fragment
-    {
+    if options.both_ends && !paired {
+        return Err(Error::Config("-B requires -p".into()));
+    }
+    if (options.exclude_chimeric || options.check_length) && config.unit != CountingUnit::Fragment {
         return Err(Error::Config(
-            "-B, -C and -P require -p --countReadPairs".to_string(),
+            "-C and -P require -p --countReadPairs".to_string(),
         ));
     }
     if options.check_length && options.min_fragment_len > options.max_fragment_len {
@@ -1133,6 +1137,7 @@ fn cmd_featurecounts(
     filters.min_mapq = options.min_mapq;
     filters.skip_duplicate = options.ignore_dup;
     filters.featurecounts_profile = true;
+    filters.exclude_unpaired = options.exclude_unpaired;
     filters.skip_unmapped_mate = options.both_ends;
     if options.exclude_chimeric {
         filters.discordant = DiscordantPolicy::Exclude;
@@ -1183,10 +1188,8 @@ fn cmd_featurecounts(
         region: None,
         library_check: if !paired {
             LibraryCheck::SingleEnd
-        } else if count_read_pairs {
-            LibraryCheck::RequiresPaired
         } else {
-            LibraryCheck::Any
+            LibraryCheck::RequiresPaired
         },
         unit: config.unit,
         mode: config.mode,
@@ -1254,6 +1257,7 @@ fn count_params(
     let filters = Filters {
         min_mapq: args.min_mapq,
         featurecounts_profile: false,
+        exclude_unpaired: false,
         min_overlap_bases: args.min_overlap,
         min_read_overlap_fraction: args.frac_overlap.unwrap_or(0.0),
         min_feature_overlap_fraction: args.frac_overlap_feature.unwrap_or(0.0),

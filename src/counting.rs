@@ -138,6 +138,8 @@ pub enum DiscordantPolicy {
 pub struct Filters {
     /// Apply featureCounts fragment-level filters and exclusive reporting.
     pub featurecounts_profile: bool,
+    /// Reject unpaired records in a mixed paired-end library.
+    pub exclude_unpaired: bool,
     /// Minimum MAPQ; unavailable MAPQ (255) passes the filter (HTSeq
     /// 2.0.5 `-a` comparison).
     pub min_mapq: u8,
@@ -288,6 +290,8 @@ pub struct Stats {
     pub secondary: u64,
     /// Fragments rejected for one mapped end.
     pub singleton: u64,
+    /// Reads rejected because their type does not match the declared library.
+    pub read_type: u64,
     /// Fragments excluded as chimeric.
     pub chimera: u64,
     /// Units rejected by fragment length.
@@ -323,6 +327,7 @@ impl Stats {
         self.secondary += other.secondary;
         self.filtered += other.filtered;
         self.singleton += other.singleton;
+        self.read_type += other.read_type;
         self.chimera += other.chimera;
         self.fragment_length += other.fragment_length;
         self.duplicate += other.duplicate;
@@ -403,7 +408,12 @@ pub(crate) fn assign_with_scratch(
         let low_quality = !mapped
             .iter()
             .any(|r| r.mapq.is_none_or(|q| q >= filters.min_mapq));
-        let failure = if filters.skip_unmapped_mate
+        let failure = if filters.exclude_unpaired
+            && mapped.iter().any(|r| !SamFlags(r.flag).paired())
+        {
+            stats.read_type += 1;
+            Some(AssignmentStatus::Filtered)
+        } else if filters.skip_unmapped_mate
             && (mapped.iter().any(|r| SamFlags(r.flag).mate_unmapped())
                 || mapped.iter().any(|r| !SamFlags(r.flag).paired())
                 || (paired

@@ -345,7 +345,7 @@ pub fn write_featurecounts_summary(
     let categories: [Category; 14] = [
         ("Assigned", |s| s.assigned),
         ("Unassigned_Unmapped", |s| s.not_aligned),
-        ("Unassigned_Read_Type", |_| 0),
+        ("Unassigned_Read_Type", |s| s.read_type),
         ("Unassigned_Singleton", |s| s.singleton),
         ("Unassigned_MappingQuality", |s| s.too_low_qual),
         ("Unassigned_Chimera", |s| s.chimera),

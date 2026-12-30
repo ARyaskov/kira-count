@@ -866,7 +866,7 @@ fn featurecounts_p_count_read_pairs_unit_and_library_checks() {
         "{stderr}"
     );
 
-    // `-p` alone on single-end input stays accepted and counts reads.
+    // The paired library declaration requires at least one paired read.
     let out = tmp.path().join("p-se.txt");
     let (code, _, stderr) = run_cli(&[
         "featurecounts",
@@ -877,9 +877,9 @@ fn featurecounts_p_count_read_pairs_unit_and_library_checks() {
         &path_text(&out),
         &se,
     ]);
-    assert_success(code, &stderr, "featurecounts -p on single-end input");
-    let table = fs::read_to_string(&out).expect("p-se counts");
-    assert!(table.contains("GP\tchr1\t101\t400\t+\t300\t1"), "{table}");
+    assert_ne!(code, 0, "{stderr}");
+    assert!(stderr.contains("no paired-end reads"), "{stderr}");
+    assert!(!out.exists());
 }
 
 /// featureCounts 2.1.1 output fidelity (executed reference): a two-exon
