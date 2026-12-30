@@ -611,9 +611,20 @@ fn reconcile_hits(records: &mut [AlignmentRecord], config: &CountingConfig) -> R
 /// scopes the template, and paired ends remain distinct in native read mode.
 pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Result<Vec<Fragment>> {
     if config.filters.missing_nh == MissingNhPolicy::Error
+        || (config.native_fractional() && config.filters.missing_nh == MissingNhPolicy::Detect)
         || config.filters.multimapping_policy == Some(MultimappingPolicy::Loci)
     {
         for record in &fragment.records {
+            if config.native_fractional()
+                && config.needs_locus(record)
+                && SamFlags(record.flag).secondary()
+                && record.nh == Some(1)
+            {
+                return Err(Error::Format(format!(
+                    "read `{}`: secondary alignment conflicts with NH=1",
+                    record.qname
+                )));
+            }
             if config.needs_locus(record) && record.nh.is_none_or(|nh| nh == 0) {
                 return Err(Error::Format(format!(
                     "read `{}`: a positive NH tag is required",
@@ -680,6 +691,26 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
                 return Err(Error::Format(format!(
                     "read `{qname}`: a positive HI tag is required for multiple loci"
                 )));
+            }
+        }
+        // NH is a denominator per template. A filtered input may contain fewer
+        // than NH hits, but it must never contribute more than NH weights.
+        if config.native_fractional() {
+            let mut denominator = None;
+            let mut ends = [0u32; 2];
+            let mut seen = HashSet::new();
+            for r in records.iter().filter(|r| config.needs_locus(r)) {
+                let Some(nh) = r.nh else { continue };
+                let end = SamFlags(r.flag).read2() as usize;
+                ends[end] += 1;
+                if denominator.replace(nh).is_some_and(|n| n != nh)
+                    || ends[end] > nh
+                    || r.hi.is_some_and(|hi| !seen.insert((end, hi)))
+                {
+                    return Err(Error::Format(format!(
+                        "read `{qname}`: inconsistent NH or repeated locus in fractional mode"
+                    )));
+                }
             }
         }
         // A secondary alignment is direct evidence of multiple mappings,
@@ -782,6 +813,21 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
                 )));
             }
             group.push(record);
+        }
+        if config.native_fractional() {
+            let mut eligible = loci.values().filter_map(|group| {
+                group
+                    .iter()
+                    .find(|r| config.needs_locus(r))
+                    .and_then(|r| r.nh)
+            });
+            if let Some(nh) = eligible.next()
+                && eligible.count() >= nh as usize
+            {
+                return Err(Error::Format(format!(
+                    "read `{qname}`: more eligible loci than NH"
+                )));
+            }
         }
         for (_, records) in loci {
             units.push(Fragment {

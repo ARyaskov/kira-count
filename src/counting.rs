@@ -429,6 +429,12 @@ impl CountingConfig {
         }
     }
 
+    pub(crate) fn native_fractional(&self) -> bool {
+        !self.filters.featurecounts_profile
+            && !self.htseq_accounting
+            && self.filters.multimapping_policy == Some(MultimappingPolicy::Fractional)
+    }
+
     /// Only eligible mappings need enough evidence to distinguish loci.
     pub(crate) fn needs_locus(&self, record: &AlignmentRecord) -> bool {
         let f = SamFlags(record.flag);
@@ -598,7 +604,7 @@ pub(crate) fn assign_with_scratch(
                 }
                 return false;
             }
-            if filters.skip_supplementary && f.supplementary() {
+            if (filters.skip_supplementary || cfg.native_fractional()) && f.supplementary() {
                 return false;
             }
             if filters.skip_duplicate && f.duplicate() && !filters.featurecounts_profile {
@@ -714,7 +720,10 @@ pub(crate) fn assign_with_scratch(
             }
         }
     }
-    if any_missing_nh && filters.missing_nh == MissingNhPolicy::Exclude {
+    if any_missing_nh
+        && (filters.missing_nh == MissingNhPolicy::Exclude
+            || (cfg.native_fractional() && filters.missing_nh != MissingNhPolicy::Include))
+    {
         stats.alignment_not_unique += 1;
         return Assignment {
             status: AssignmentStatus::AlignmentNotUnique,

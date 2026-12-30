@@ -127,6 +127,36 @@ fn incomplete_hit_index_needs_a_unique_reciprocal_mate() {
 }
 
 #[test]
+fn fractional_mapping_requires_evidence_and_conserves_weight() {
+    let opts = ["--multimapping", "fractional"];
+    let a = "r\t0\tchr1\t110\t30\t4M\t*\t0\t0\tAAAA\tIIII";
+    let b = "r\t256\tchr1\t910\t30\t4M\t*\t0\t0\tAAAA\tIIII";
+    let supplementary = "r\t2048\tchr1\t930\t30\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:2\n";
+    let missing = format!("{a}\n{b}\n");
+    let valid = format!("{a}\tNH:i:2\n{b}\tNH:i:2\n{supplementary}");
+    for unit in ["fragment", "read", "alignment"] {
+        let options = ["--unit", unit, opts[0], opts[1]];
+        assert!(!count(&missing, &options).status.success());
+        assert!(
+            !count(&valid.replace("NH:i:2", "NH:i:1"), &options)
+                .status
+                .success()
+        );
+        check(&valid, &options, "G1\t0.5\nG2\t0.5\n");
+    }
+    check(
+        &missing,
+        &["--multimapping", "fractional", "--missing-nh", "exclude"],
+        "G1\t0\nG2\t0\n",
+    );
+    assert!(
+        !count(&valid.replace("NH:i:2", "NH:i:1"), &opts)
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn paired_alternatives_without_hit_indices_use_reciprocal_positions() {
     let reads = concat!(
         "p\t99\tchr1\t110\t40\t4M\t=\t130\t24\tAAAA\tIIII\tNH:i:2\n",

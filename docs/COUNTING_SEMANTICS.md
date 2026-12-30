@@ -127,9 +127,13 @@ The following legacy options are also supported.
   Policy via `--nonunique`: `none` (default, HTSeq), `all`, `fraction` (1/n per overlapping
   feature; the NH tag does not divide), `random` (one deterministic seeded pick).
 
-**A missing `NH` tag is not "unique".** Records without `NH` are counted in
-`stats.missing_nh` and their multiplicity is treated as 1 for weighting, but the fact is
-recorded rather than silently equated with a confirmed unique alignment.
+Native `--multimapping fractional` with the default CLI policy requires
+positive NH on eligible records. It skips supplementary segments and checks
+for repeated HI, inconsistent NH and excess weights in grouped units.
+The explicit `--missing-nh include` fallback treats missing NH as one.
+Record-wise alignment mode can reject an individual secondary record with
+NH=1, but relies on producer multiplicity across independent records.
+Use grouped mode to check the number of reported loci per named template.
 
 ## Strandedness
 
