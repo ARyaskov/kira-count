@@ -12,10 +12,9 @@
 //! Allocator overhead and an indivisible group require additional memory.
 //!
 //! For [`InputOrder::Name`], one group is buffered and the names of
-//! visited groups are retained within an operational budget. A name
-//! that reappears, or exhaustion of that budget, returns
-//! [`Error::InputOrder`]. Callers with replayable input can discard
-//! the partial result and retry with external grouping.
+//! visited groups are retained within an operational budget. Additional names
+//! spill to disk and are checked before completion. A name that reappears
+//! returns [`Error::InputOrder`], allowing replayable input to be retried.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -501,6 +500,8 @@ pub struct FragmentSource {
     current: Option<Fragment>,
     visited_names: HashSet<Box<str>>,
     visited_name_bytes: usize,
+    name_validator: Option<NameValidator>,
+    tmp_dir: Option<PathBuf>,
     spill: Option<TempSpill>,
     partition_index: usize,
     groups: VecDeque<Fragment>,
@@ -700,6 +701,8 @@ pub fn fragment_source(
         current: None,
         visited_names: HashSet::new(),
         visited_name_bytes: 0,
+        name_validator: None,
+        tmp_dir: tmp_dir.clone(),
         spill: None,
         partition_index: 0,
         groups: VecDeque::new(),
@@ -720,21 +723,145 @@ pub fn fragment_source(
     Ok(source)
 }
 
+// Store names in hash partitions once in-memory repeat validation reaches
+// its working budget. A final bounded pass checks exact names before success.
+#[derive(Debug)]
+struct NameValidator {
+    // Close open files before the temporary paths are removed on drop.
+    writers: Vec<Option<BufWriter<File>>>,
+    spill: TempSpill,
+    sizes: Vec<u64>,
+    directory: PathBuf,
+    tag: u64,
+}
+
+impl NameValidator {
+    fn new(tmp_dir: Option<&Path>) -> Result<Self> {
+        let tag = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let directory = match tmp_dir {
+            Some(dir) => {
+                fs::create_dir_all(dir)?;
+                dir.to_path_buf()
+            }
+            None => {
+                let dir = std::env::temp_dir().join(format!("kira-names-{pid}-{tag}"));
+                fs::create_dir(&dir)?;
+                dir
+            }
+        };
+        Ok(Self {
+            spill: TempSpill {
+                paths: Vec::new(),
+                created_dir: tmp_dir.is_none().then(|| directory.clone()),
+            },
+            writers: (0..PARTITIONS).map(|_| None).collect(),
+            sizes: vec![0; PARTITIONS],
+            directory,
+            tag,
+        })
+    }
+
+    fn insert(&mut self, name: &str) -> Result<()> {
+        let partition = (fnv1a(name.as_bytes()) as usize) % PARTITIONS;
+        let writer = &mut self.writers[partition];
+        if writer.is_none() {
+            let path = self.directory.join(format!(
+                "kira-names-{}-{}-{partition}.bin",
+                std::process::id(),
+                self.tag
+            ));
+            let file = File::create_new(&path)?;
+            self.spill.paths.push((partition, path));
+            *writer = Some(BufWriter::new(file));
+        }
+        let len = u32::try_from(name.len())
+            .map_err(|_| Error::Format("QNAME exceeds u32 bytes".into()))?;
+        let frame_len = len
+            .checked_add(4)
+            .ok_or_else(|| Error::Format("QNAME exceeds u32 bytes".into()))?;
+        let writer = writer.as_mut().expect("name partition writer");
+        writer.write_all(&frame_len.to_le_bytes())?;
+        writer.write_all(&len.to_le_bytes())?;
+        writer.write_all(name.as_bytes())?;
+        self.sizes[partition] += u64::from(frame_len) + 4;
+        Ok(())
+    }
+
+    fn validate(mut self, max_buffer: usize) -> Result<()> {
+        for writer in self.writers.iter_mut().flatten() {
+            writer.flush()?;
+        }
+        self.writers.clear();
+        // Hash-table capacity, string allocations and metadata exceed the
+        // encoded payload. Keep validation partitions much smaller.
+        let threshold = (max_buffer / 8).max(64 * 1024);
+        let initial = self.spill.paths.clone();
+        let mut leaves = Vec::new();
+        for (partition, path) in initial {
+            if self.sizes[partition] > threshold as u64 {
+                match split_partition(&path, 6, threshold, false, &mut self.spill, &mut leaves) {
+                    Err(Error::Config(message)) if message.starts_with("QNAME `") => {
+                        return Err(Error::InputOrder(
+                            "QNAME appears in more than one group".into(),
+                        ));
+                    }
+                    result => result?,
+                }
+                fs::remove_file(path)?;
+            } else {
+                leaves.push(path);
+            }
+        }
+        for path in leaves {
+            let mut input = std::io::BufReader::new(File::open(path)?);
+            let mut names = HashSet::new();
+            let mut len_buf = [0u8; 4];
+            loop {
+                let n = input.read(&mut len_buf)?;
+                if n == 0 {
+                    break;
+                }
+                input.read_exact(&mut len_buf[n..])?;
+                let len = u32::from_le_bytes(len_buf) as usize;
+                let mut payload = vec![0; len];
+                input.read_exact(&mut payload)?;
+                let mut cursor = DecodeCursor {
+                    data: &payload,
+                    off: 0,
+                };
+                let name = cursor.string("qname")?;
+                if !names.insert(name.clone()) {
+                    return Err(Error::InputOrder(format!(
+                        "QNAME `{name}` appears in more than one group"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl FragmentSource {
     fn remember_group_name(&mut self, name: &str) -> Result<()> {
+        if let Some(validator) = &mut self.name_validator {
+            return validator.insert(name);
+        }
         if self.visited_names.contains(name) {
             return Err(Error::InputOrder(format!(
                 "QNAME `{name}` appears in more than one group"
             )));
         }
-        // Account for the string payload, its fat pointer and one hash
-        // control byte per occupied slot.
         let bytes = name.len().saturating_add(size_of::<Box<str>>() + 1);
-        if bytes > self.max_buffer - self.visited_name_bytes {
-            return Err(Error::InputOrder(format!(
-                "validating QNAME groups exceeded the {}-byte --memory-limit",
-                self.max_buffer
-            )));
+        if bytes > self.max_buffer.saturating_sub(self.visited_name_bytes) {
+            let mut validator = NameValidator::new(self.tmp_dir.as_deref())?;
+            for previous in std::mem::take(&mut self.visited_names) {
+                validator.insert(&previous)?;
+            }
+            self.visited_name_bytes = 0;
+            validator.insert(name)?;
+            self.name_validator = Some(validator);
+            return Ok(());
         }
         self.visited_names.try_reserve(1).map_err(|err| {
             Error::InputOrder(format!("could not reserve memory for QNAME groups: {err}"))
@@ -753,6 +880,9 @@ impl FragmentSource {
             let record = match self.reader.next_record(&mut self.scratch)? {
                 Some(record) => record,
                 None => {
+                    if let Some(validator) = self.name_validator.take() {
+                        validator.validate(self.max_buffer)?;
+                    }
                     let last = self.current.take();
                     if let Some(frag) = &last {
                         self.records_emitted += frag.records.len() as u64;
@@ -1119,7 +1249,7 @@ mod tests {
     }
 
     #[test]
-    fn name_order_reports_exhausted_validation_budget() {
+    fn name_order_spills_validation_when_budget_is_exhausted() {
         let lines = [
             line("a", 0, "chr1", 1, "4M", "*", 0, 0),
             line("b", 0, "chr1", 21, "4M", "*", 0, 0),
@@ -1127,11 +1257,7 @@ mod tests {
         let budget = size_of::<Box<str>>() + 2;
         let mut source =
             fragment_source(reader(&lines), InputOrder::Name, budget, None).expect("source");
-        assert!(matches!(
-            source.next_fragment(),
-            Err(Error::InputOrder(message)) if message.contains("--memory-limit")
-        ));
-        assert_eq!(source.visited_names.len(), 1);
+        assert_eq!(drain(&mut source).len(), 2);
     }
 
     #[test]

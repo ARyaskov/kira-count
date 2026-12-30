@@ -35,3 +35,29 @@ fn anonymous_records_are_independent_with_external_grouping() {
         assert_eq!(source.record_counts(), (400, 400));
     }
 }
+
+#[test]
+fn external_name_validation_detects_reopened_groups() {
+    let mut source =
+        fragment_source(input(&["a", "b", "c", "a"]), InputOrder::Name, 24, None).unwrap();
+    assert_eq!(source.next_fragment().unwrap().unwrap().qname, "a");
+    assert_eq!(source.next_fragment().unwrap().unwrap().qname, "b");
+    assert_eq!(source.next_fragment().unwrap().unwrap().qname, "c");
+    assert!(
+        source
+            .next_fragment()
+            .unwrap_err()
+            .to_string()
+            .contains("more than one group")
+    );
+}
+
+#[test]
+fn name_validation_with_small_budget_accepts_distinct_groups() {
+    let mut source = fragment_source(input(&["a", "b", "c"]), InputOrder::Name, 24, None).unwrap();
+    let mut count = 0;
+    while source.next_fragment().unwrap().is_some() {
+        count += 1;
+    }
+    assert_eq!(count, 3);
+}
