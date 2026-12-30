@@ -36,7 +36,10 @@ aligned blocks and `N` additionally marks a splice junction. Deletions and intro
   Mate blocks come from CIGAR operations. TLEN is used only for length filters.
 
 Read groups separate otherwise identical names. HI identifies alternative
-loci when available. Anonymous unpaired records remain separate. Anonymous
+loci when available. A missing mate HI can be recovered from unique
+reciprocal coordinates. For paired alternatives with NH but no HI, the
+non-strict profiles can use oriented positions of both ends. Strict locus
+mode requires HI for multiple hits. Anonymous unpaired records remain separate. Anonymous
 paired records cannot be grouped reliably and cause an error.
 `--discordant` controls pairs on different references. Strict intersection
 requires coverage on every chromosome, whereas nonempty intersection ignores

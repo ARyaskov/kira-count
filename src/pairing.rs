@@ -509,6 +509,104 @@ pub struct FragmentSource {
     records_emitted: u64,
 }
 
+/// Resolve a missing hit index only within a read group, for opposite ends
+/// whose reference and position fields point back to each other.
+fn reconcile_hits(records: &mut [AlignmentRecord], config: &CountingConfig) -> Result<()> {
+    let eligible = |r: &AlignmentRecord| {
+        let f = SamFlags(r.flag);
+        f.paired() && !f.mate_unmapped() && f.read1() != f.read2() && config.needs_locus(r)
+    };
+    // Older paired libraries may report NH but neither HI nor 0x100.
+    // Use oriented mate coordinates as a local key only when no eligible
+    // record has an explicit index. Strict locus mode requires producer HI.
+    if config.filters.multimapping_policy != Some(MultimappingPolicy::Loci)
+        && records.len() > 1
+        && records
+            .iter()
+            .any(|r| SamFlags(r.flag).paired() && r.nh.is_some_and(|n| n > 1))
+        && records.iter().all(|r| r.hi.is_none())
+    {
+        let mut coordinates = BTreeMap::new();
+        for r in records.iter_mut().filter(|r| config.needs_locus(r)) {
+            let flags = SamFlags(r.flag);
+            if !flags.paired() || flags.read1() == flags.read2() {
+                continue;
+            }
+            let here = r.ref_id.zip(r.pos);
+            let mate = if flags.mate_unmapped() {
+                None
+            } else {
+                r.mate_ref_id.zip(r.mate_pos)
+            };
+            if here.is_none() || (!flags.mate_unmapped() && mate.is_none()) {
+                continue;
+            }
+            let key = if flags.read1() {
+                (here, mate)
+            } else {
+                (mate, here)
+            };
+            let next = u32::try_from(coordinates.len() + 1)
+                .map_err(|_| Error::Format("too many candidate loci".into()))?;
+            r.hi = Some(*coordinates.entry(key).or_insert(next));
+        }
+        return Ok(());
+    }
+    if let [a, b] = records
+        && eligible(a)
+        && eligible(b)
+        && a.hi.is_some()
+        && b.hi.is_some()
+        && a.hi != b.hi
+        && SamFlags(a.flag).read1() != SamFlags(b.flag).read1()
+        && a.ref_id.is_some()
+        && b.ref_id.is_some()
+        && a.ref_id == b.mate_ref_id
+        && b.ref_id == a.mate_ref_id
+        && a.pos == b.mate_pos
+        && b.pos == a.mate_pos
+    {
+        return Err(Error::Format(format!(
+            "read `{}`: conflicting HI for reciprocal mates",
+            a.qname
+        )));
+    }
+    if !records.iter().any(|r| r.hi.is_some() && eligible(r))
+        || !records.iter().any(|r| r.hi.is_none() && eligible(r))
+    {
+        return Ok(());
+    }
+    let mut hits = HashMap::new();
+    let mut tagged = [false; 2];
+    for r in records.iter().filter(|r| eligible(r)) {
+        let first = SamFlags(r.flag).read1();
+        tagged[first as usize] |= r.hi.is_some();
+        let key = (first, r.ref_id, r.pos, r.mate_ref_id, r.mate_pos);
+        hits.entry(key)
+            .and_modify(|h| *h = None)
+            .or_insert(Some(r.hi));
+    }
+    for r in records.iter_mut().filter(|r| r.hi.is_none() && eligible(r)) {
+        let first = SamFlags(r.flag).read1();
+        if !tagged[!first as usize] {
+            continue;
+        }
+        let key = (!first, r.mate_ref_id, r.mate_pos, r.ref_id, r.pos);
+        if r.ref_id.is_none()
+            || r.mate_ref_id.is_none()
+            || r.mate_pos.is_none()
+            || !matches!(hits.get(&key), Some(Some(_)))
+        {
+            return Err(Error::Format(format!(
+                "read `{}`: incomplete HI without a unique reciprocal mate",
+                r.qname
+            )));
+        }
+        r.hi = hits[&key].flatten();
+    }
+    Ok(())
+}
+
 /// Expand a QNAME bucket into independently countable units. A read group
 /// scopes the template, and paired ends remain distinct in native read mode.
 pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Result<Vec<Fragment>> {
@@ -527,6 +625,7 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
     if config.filters.multimapping_policy == Some(MultimappingPolicy::Loci) {
         for record in &fragment.records {
             if config.needs_locus(record)
+                && !(config.unit == CountingUnit::Fragment && SamFlags(record.flag).paired())
                 && record.nh.is_some_and(|nh| nh > 1)
                 && record.hi.is_none_or(|hi| hi == 0)
             {
@@ -568,7 +667,21 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
             .or_default()
             .push(record);
     }
-    for (_, records) in buckets {
+    for (_, mut records) in buckets {
+        if config.unit == CountingUnit::Fragment {
+            reconcile_hits(&mut records, config)?;
+            if config.filters.multimapping_policy == Some(MultimappingPolicy::Loci)
+                && records.iter().any(|r| {
+                    config.needs_locus(r)
+                        && r.nh.is_some_and(|n| n > 1)
+                        && r.hi.is_none_or(|hi| hi == 0)
+                })
+            {
+                return Err(Error::Format(format!(
+                    "read `{qname}`: a positive HI tag is required for multiple loci"
+                )));
+            }
+        }
         // A secondary alignment is direct evidence of multiple mappings,
         // even when the producer did not report a numerical multiplicity.
         // Keep the evidence in the template until eligibility is known.
@@ -646,7 +759,17 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
             }
             let key = (record.hi, record.hi.is_none() && flags.secondary());
             let group = loci.entry(key).or_default();
+            // featureCounts collapses repeated orphan positions for NH>1.
+            let repeated_orphan = config.filters.featurecounts_profile
+                && flags.mate_unmapped()
+                && record.nh.is_some_and(|n| n > 1)
+                && group.iter().all(|r| {
+                    SamFlags(r.flag).mate_unmapped()
+                        && r.pos == record.pos
+                        && r.ref_id == record.ref_id
+                });
             if (is_paired || explicit_loci)
+                && !repeated_orphan
                 && config.needs_locus(&record)
                 && group.iter().any(|other| {
                     let eligible = config.needs_locus(other);

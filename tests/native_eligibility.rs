@@ -104,3 +104,40 @@ fn supplementary_segments_are_not_independent_loci() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("supplementary"));
 }
+
+#[test]
+fn incomplete_hit_index_needs_a_unique_reciprocal_mate() {
+    let first = "r\t99\tchr1\t110\t30\t4M\t=\t130\t24\tAAAA\tIIII\tNH:i:1\tHI:i:1\n";
+    let second = "r\t147\tchr1\t130\t30\t4M\t=\t110\t-24\tAAAA\tIIII\tNH:i:1\n";
+    let conflict = format!("{first}{}\tHI:i:2\n", second.trim_end());
+    assert!(!count(&conflict, &[]).status.success());
+    for pair in [format!("{first}{second}"), format!("{second}{first}")] {
+        check(&pair, &["--order", "name"], "G1\t1\nG2\t0\n");
+        check(&pair, &["--multimapping", "loci"], "G1\t1\nG2\t0\n");
+        check(&pair, &["--unit", "read"], "G1\t2\nG2\t0\n");
+    }
+    for bad in [
+        format!("{first}{first}{second}"),
+        format!("{first}{}", second.replace("=\t110", "=\t120")),
+    ] {
+        let out = count(&bad, &[]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unique reciprocal"));
+    }
+}
+
+#[test]
+fn paired_alternatives_without_hit_indices_use_reciprocal_positions() {
+    let reads = concat!(
+        "p\t99\tchr1\t110\t40\t4M\t=\t130\t24\tAAAA\tIIII\tNH:i:2\n",
+        "p\t99\tchr1\t910\t40\t4M\t=\t930\t24\tAAAA\tIIII\tNH:i:2\n",
+        "p\t147\tchr1\t930\t40\t4M\t=\t910\t-24\tAAAA\tIIII\tNH:i:2\n",
+        "p\t147\tchr1\t130\t40\t4M\t=\t110\t-24\tAAAA\tIIII\tNH:i:2\n",
+    );
+    check(
+        reads,
+        &["--multimapping", "fractional"],
+        "G1\t0.5\nG2\t0.5\n",
+    );
+    assert!(!count(reads, &["--multimapping", "loci"]).status.success());
+}
