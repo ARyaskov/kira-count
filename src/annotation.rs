@@ -356,6 +356,7 @@ impl ReferenceVerification {
 }
 
 pub(crate) struct AnnotationLoadOptions {
+    pub(crate) retain_gtf_attributes: bool,
     verify: ReferenceVerification,
     #[cfg(feature = "kref")]
     memory_limit: usize,
@@ -375,6 +376,7 @@ impl AnnotationLoadOptions {
     ) -> Self {
         Self {
             verify,
+            retain_gtf_attributes: true,
             #[cfg(feature = "kref")]
             memory_limit: _memory_limit,
             #[cfg(feature = "kref")]
@@ -481,7 +483,14 @@ fn parse_annotation(
             options.require_text_verification()?;
             let lines = read_lines(path)?;
             let records = match format {
-                AnnotationFormat::Gtf => parse_gtf(lines, feature_type, group_by, alias, policy),
+                AnnotationFormat::Gtf => parse_gtf(
+                    lines,
+                    feature_type,
+                    group_by,
+                    alias,
+                    policy,
+                    options.retain_gtf_attributes,
+                ),
                 AnnotationFormat::Gff3 => unreachable!("GFF3 handled above"),
                 AnnotationFormat::Saf => parse_saf(lines, alias),
                 AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
@@ -742,6 +751,7 @@ fn parse_gtf(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
+    retain_attributes: bool,
 ) -> Result<Vec<FeatureRecord>> {
     let mut resolver = AliasResolver::new(alias);
     let mut records = Vec::new();
@@ -772,10 +782,14 @@ fn parse_gtf(
         .into_iter()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-        let attrs = groups
-            .into_iter()
-            .filter_map(|(key, mut values)| values.pop().map(|value| (key, value)))
-            .collect();
+        let attrs = if retain_attributes {
+            groups
+                .into_iter()
+                .filter_map(|(key, mut values)| values.pop().map(|value| (key, value)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let mut record = FeatureRecord {
             group_id: String::new(),
             chr: resolver.resolve(fields[0])?,
@@ -1843,6 +1857,35 @@ mod tests {
         assert_eq!(records[0].end, 30);
         assert_eq!(records[1].parents, vec!["tB x"]);
         assert_eq!(records[2].group_id, "tA");
+    }
+
+    #[test]
+    fn compact_gtf_preserves_selected_ids_and_checks_ignored_attributes() {
+        let parse = |line: &'static str, retain| {
+            parse_gtf(
+                Box::new(std::io::Cursor::new(line.as_bytes())),
+                "exon",
+                "gene_id",
+                None,
+                GroupValuePolicy::default(),
+                retain,
+            )
+        };
+        let valid = "a\ts\texon\t1\t5\t.\t+\t.\tgene_id \"id\"; note \"one;two\";\n";
+        let mut full = parse(valid, true).unwrap();
+        assert_eq!(full[0].attrs["note"], "one;two");
+        full[0].attrs.clear();
+        let compact = parse(valid, false).unwrap();
+        assert_eq!(compact[0].group_id, full[0].group_id);
+        assert_eq!(compact[0].blocks, full[0].blocks);
+        assert!(compact[0].attrs.is_empty());
+        assert!(
+            parse(
+                "a\ts\texon\t1\t5\t.\t+\t.\tgene_id \"id\"; note \"bad;\n",
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]

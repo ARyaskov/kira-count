@@ -682,13 +682,21 @@ pub fn for_each_count_column(
     group_requirement: GroupValueRequirement,
     consume: impl FnMut(&CountInput, &FeatureIndex, Counter) -> Result<()>,
 ) -> Result<CountRun> {
-    for_each_count_column_ready(params, options, group_requirement, |_| Ok(()), consume)
+    for_each_count_column_ready(
+        params,
+        options,
+        group_requirement,
+        options.retain_annotation_records,
+        |_| Ok(()),
+        consume,
+    )
 }
 
 pub(crate) fn for_each_count_column_ready(
     params: &CountParams,
     options: &CountOptions,
     group_requirement: GroupValueRequirement,
+    retain_gtf_attributes: bool,
     ready: impl FnOnce(&FeatureIndex) -> Result<()>,
     mut consume: impl FnMut(&CountInput, &FeatureIndex, Counter) -> Result<()>,
 ) -> Result<CountRun> {
@@ -714,7 +722,13 @@ pub(crate) fn for_each_count_column_ready(
         provenance,
         reference_order,
         topologies,
-    } = load_features(params, group_requirement, verify, coverage)?;
+    } = load_features(
+        params,
+        group_requirement,
+        verify,
+        coverage,
+        retain_gtf_attributes,
+    )?;
     if strict_reference && dictionary.is_none() {
         return Err(Error::Config(
             "--strict-reference requires sequence identities from a KREF annotation or KCI index"
@@ -1382,6 +1396,7 @@ fn load_features(
     group_requirement: GroupValueRequirement,
     verify: ReferenceVerification,
     coverage: ReferenceCoverage,
+    retain_gtf_attributes: bool,
 ) -> Result<LoadedFeatures> {
     let memory_limit = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
     if let Some(index_path) = &params.index {
@@ -1463,6 +1478,10 @@ fn load_features(
         Some(name) => parse_annotation_format(name)?,
         None => AnnotationFormat::detect(annotation_path)?,
     };
+    let mut load_options =
+        AnnotationLoadOptions::new(verify, memory_limit, params.tmp_dir.as_deref())
+            .with_reference_order(coverage == ReferenceCoverage::Ordered);
+    load_options.retain_gtf_attributes = retain_gtf_attributes;
     let annotation::ParsedAnnotation {
         records,
         dictionary,
@@ -1475,8 +1494,7 @@ fn load_features(
         &params.group_by,
         alias.as_ref(),
         group_values,
-        AnnotationLoadOptions::new(verify, memory_limit, params.tmp_dir.as_deref())
-            .with_reference_order(coverage == ReferenceCoverage::Ordered),
+        load_options,
     )?;
     let index = FeatureIndex::build(&records)?;
     let fingerprint = file_fingerprint(annotation_path)?;

@@ -1,0 +1,8 @@
+file	url	sha256	annotation	layout
+gencode.v29.primary_assembly.annotation.gtf.gz	https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_29/gencode.v29.primary_assembly.annotation.gtf.gz	c9bc82ee8b434089cc14ef4b8070dbea36654f8872c122f9ec3c253b010a6b3e	-	-
+ENCFF697RJZ.bam	https://encode-public.s3.amazonaws.com/2021/12/31/8f59754f-0936-43f7-8a7c-ee2e9f8ab1fc/ENCFF697RJZ.bam	b6617f604ba5e2923cd3679bae5dc2e974eca7ce88eae51b74b2f911f0dc83f5	gencode.v29.primary_assembly.annotation.gtf.gz	paired
+ENCFF801OZA.bam	https://encode-public.s3.amazonaws.com/2021/12/31/f849b353-a78f-4bb9-939c-6664694ba788/ENCFF801OZA.bam	ca7f04b0c8467cfdfc36ba72be1f7c9163398ea8705799aca6667cba266feeb1	gencode.v29.primary_assembly.annotation.gtf.gz	paired
+ENCFF265FZX.bam	https://encode-public.s3.amazonaws.com/2021/07/01/de7d87ba-f16f-49cb-ae6d-4ad26807e86a/ENCFF265FZX.bam	71f5b6423e236fa4f966670d7b0528c5a657a98ace6bb2feed0226e3ab3ea91c	gencode.v29.primary_assembly.annotation.gtf.gz	single
+mm10.ensGene.gtf.gz	https://hgdownload.soe.ucsc.edu/goldenPath/mm10/bigZips/genes/mm10.ensGene.gtf.gz	e2d6085b41932c14bd827c04b75d31692c4a9e0c35510245c96acc5895cadda2	-	-
+ENCFF966BDE.bam	https://encode-public.s3.amazonaws.com/2024/06/13/1259e636-f75f-4f82-b0d8-27e15b9fc6c2/ENCFF966BDE.bam	6d234eab5a92f2ad89073f71063d50cf6729fa83fc45539cffd4755c48aa5420	mm10.ensGene.gtf.gz	paired
+ENCFF695MGR.bam	https://encode-public.s3.amazonaws.com/2024/06/13/3e313524-5c65-4b2f-bd29-06053d322e2e/ENCFF695MGR.bam	39654355933c2ef457b08431d702b47e9ab7d63cf7a23ab059d08a8c4ff1cbf1	mm10.ensGene.gtf.gz	paired

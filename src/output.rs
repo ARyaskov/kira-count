@@ -880,6 +880,7 @@ pub(crate) fn collect_count_columns(
         params,
         options,
         group,
+        false, // Table and bundle writers need GTF coordinates and IDs only.
         preflight,
         |input, index, counter| {
             if stats.is_empty() {

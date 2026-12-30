@@ -105,6 +105,14 @@ jobs:
           python -m unittest discover -s scripts/differential
           python scripts/differential/reference_suite.py --kira-bin target/debug/kira-count
 
+      - name: Check observed SAM locus tags
+        run: KIRA_COUNT_BIN=target/debug/kira-count python -m unittest discover -s scripts/interop
+      - name: Full ENCODE count and summary comparisons
+        if: github.event_name == 'schedule'
+        run: |
+          cargo +"$RUST_VERSION" build --release --locked --all-features
+          python scripts/differential/full_panel.py --fetch --data "$RUNNER_TEMP/encode" --kira-bin target/release/kira-count
+
   downstream:
     runs-on: ubuntu-24.04
     steps:

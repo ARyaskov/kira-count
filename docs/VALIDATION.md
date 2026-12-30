@@ -17,6 +17,48 @@ python3 -m unittest discover -s scripts/smoke
 python3 scripts/differential/reference_suite.py --kira-bin target/release/kira-count
 ```
 
+## Complete alignment files
+
+The weekly differential job downloads the seven files pinned by SHA-256 in
+[full_panel.tsv](../scripts/differential/full_panel.tsv). To repeat the check,
+run the following command after building the release binary. Omit `--fetch`
+for offline use. Select a single file with `--sample ENCFF966BDE.bam`.
+
+```sh
+python3 scripts/differential/full_panel.py --fetch --data /path/to/encode \
+  --kira-bin target/release/kira-count
+```
+
+These are complete public ENCODE BAM files, including every record in the
+published file. They are not raw sequencing runs. GRCh38 uses GENCODE v29
+primary assembly and mm10 uses UCSC ensGene. These are fixed comparison
+annotations, independent of the aligner's original annotation. Both counters
+receive the same GTF and BAM. The check uses featureCounts 2.1.1 with exon
+grouping by gene_id, unstranded, three threads and paired mode for paired
+inputs. A second paired run adds `--countReadPairs`.
+
+| BAM accession | Assembly | Records | Assigned alignments | Assigned fragments |
+| --- | --- | ---: | ---: | ---: |
+| ENCFF697RJZ | GRCh38 | 213690 | 28199 | 14699 |
+| ENCFF801OZA | GRCh38 | 2949374 | 1731480 | 901381 |
+| ENCFF265FZX | GRCh38 | 20415737 | 1621389 | single-end |
+| ENCFF966BDE | mm10 | 1697637 | 1521913 | 768958 |
+| ENCFF695MGR | mm10 | 8188024 | 7173700 | 3623861 |
+
+The local run matched the reference on all 467628 gene counts and 126
+summary entries. The comparison checks sample and gene identities, merged
+lengths and SHA-256 digests of sorted, linked exon tuples with duplicates.
+For ENCFF966BDE, unstranded position-order HTSeq 2.0.5 also matched byte
+for byte across 43432 genes and five status rows. Tool agreement under these
+profiles is evidence of interoperability. It does not establish the true
+biological origin of a read or coverage of other library preparations.
+
+In an artificial stress case with 4096 repeated orphan alignments at one
+position and NH=2, the featureCounts fractional profile retains the original
+kira-count result of 0.5. Subread 2.1.1 returned 1024. This input reports
+more copies than its declared multiplicity. The optimization for duplicate
+orphan lookups preserves the prior grouping rule.
+
 ## Real paired RNA-seq validation
 
 Use the eight `SRR*_subset.bam` files and `Homo_sapiens.GRCh37.75_subset.gtf`
@@ -145,6 +187,6 @@ for sanitizer coverage. See [parser harnesses](../fuzz/README.md).
 
 ## Evidence still needed
 
-Validation on full-sized cohorts, broader library protocols, alternate architectures,
+Validation on larger cohorts, broader library protocols, alternate architectures,
 large-scale memory profiles and long-running fuzz campaigns remains open.
 Local checks do not establish success of the hosted CI matrix.

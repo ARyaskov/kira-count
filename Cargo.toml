@@ -25,6 +25,8 @@ include = [
     "/src/cli.rs",
     "/src/compatibility.rs",
     "/src/counting.rs",
+    "/src/counting/overlap.rs",
+    "/src/counting/weights.rs",
     "/src/error.rs",
     "/src/index.rs",
     "/src/interval.rs",
