@@ -1151,6 +1151,10 @@ fn run_multi_family_fails_explicitly() {
     let summary = fs::read_to_string(out_dir.join("summary.json")).expect("summary");
     assert!(summary.contains("\"assigned\":4"), "{summary}");
 
+    let details: serde_json::Value = serde_json::from_str(&summary).unwrap();
+    assert_eq!(details["samples"][0]["assigned"], 4);
+    assert_eq!(details["config"]["filters"]["missing_nh"], "detect");
+    assert_eq!(details["config"]["group_by"], "gene_id");
     // More than one family is an explicit failure, never silently ignored.
     let deferred_dir = tmp.path().join("deferred");
     let (code, _, stderr) = run_cli(&[
@@ -3209,6 +3213,17 @@ fn multi_sample_mtx_and_bundle_preserve_axes() {
         serde_json::from_str(&fs::read_to_string(bundle.join("metadata.json")).unwrap()).unwrap();
     assert_eq!(meta["shape"], serde_json::json!([3, 2]));
     assert_eq!(meta["columns"], "samples");
+    assert_eq!(meta["coverage"], "complete");
+    assert_eq!(meta["source_unit"], meta["counting_unit"]);
+    assert_eq!(meta["feature_type"], "exon");
+    let qc = fs::read_to_string(bundle.join("sample_qc.jsonl")).unwrap();
+    let samples: Vec<serde_json::Value> = qc
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(samples.len(), 2);
+    assert_eq!(samples[0]["assigned"], 2);
+    assert_eq!(samples[1]["assigned"], 1);
     let (code, _, _) = run_cli(&bundle_args);
     assert_ne!(code, 0, "existing outputs must be preserved");
     assert_eq!(decode("matrix.mtx.gz"), expected);

@@ -417,7 +417,7 @@ pub struct SummaryMeta {
 /// the `preserve_order` feature). `peak_memory_bytes` is `null` when
 /// unknown.
 pub fn write_summary_json(w: &mut dyn Write, meta: &SummaryMeta) -> Result<()> {
-    write_summary_with_provenance(w, meta, None, None)
+    write_summary_with_provenance(w, meta, None, None, None)
 }
 
 fn write_summary_with_provenance(
@@ -425,6 +425,7 @@ fn write_summary_with_provenance(
     meta: &SummaryMeta,
     provenance: Option<&crate::kci::BuildProvenance>,
     reference_report: Option<&serde_json::Value>,
+    details: Option<(&serde_json::Value, &[serde_json::Value])>,
 ) -> Result<()> {
     let string = |text: &str| serde_json::to_string(text).expect("string escaping cannot fail");
     let array = |values: &[String]| serde_json::json!(values).to_string();
@@ -461,6 +462,13 @@ fn write_summary_with_provenance(
     push("warnings", array(&meta.warnings));
     if let Some(provenance) = provenance {
         push("annotation_provenance", provenance.json().to_string());
+    }
+    if let Some((settings, samples)) = details {
+        push("config", settings.to_string());
+        push(
+            "samples",
+            serde_json::Value::Array(samples.to_vec()).to_string(),
+        );
     }
     if let Some(report) = reference_report {
         push("reference_verification", report.to_string());
@@ -607,7 +615,7 @@ pub fn write_bulk_bundle(
         write_compressed(&stage.join("matrix.mtx.gz"), true, |w| {
             write_mtx_multi(w, feature_ids, samples, counters, fractional)
         })?;
-        write_bulk_axes(stage, feature_ids, samples, fractional)
+        write_bulk_axes(stage, feature_ids, samples, fractional, None)
     })
 }
 
@@ -620,6 +628,7 @@ pub(crate) fn stream_bulk_bundle(
     fractional: bool,
 ) -> Result<()> {
     publish_matrix_bundle(dir, |stage| {
+        let mut qc = BufWriter::new(fs::File::create_new(stage.join("sample_qc.jsonl"))?);
         let coords = stage.join("coordinates.tmp");
         let mut out = BufWriter::new(fs::File::create_new(&coords)?);
         let mut samples = Vec::with_capacity(params.inputs.len());
@@ -640,6 +649,7 @@ pub(crate) fn stream_bulk_bundle(
                     )?;
                 }
                 samples.push(input.name.clone());
+                writeln!(qc, "{}", sample_qc(&input.name, &counter))?;
                 for (row, &integer) in counter.integer.iter().enumerate() {
                     let part = counter.fractional.get(row).copied().unwrap_or_default();
                     if !fractional && part != 0 {
@@ -670,7 +680,37 @@ pub(crate) fn stream_bulk_bundle(
             Ok(())
         })?;
         fs::remove_file(coords)?;
-        write_bulk_axes(stage, &run.feature_ids, &samples, fractional)
+        qc.flush()?;
+        let mut settings = run.settings(params, options)?;
+        settings["source_unit"] = (if fractional {
+            "weighted-count"
+        } else {
+            params.unit.name()
+        })
+        .into();
+        settings["sample_qc"] = "sample_qc.jsonl".into();
+        write_bulk_axes(
+            stage,
+            &run.feature_ids,
+            &samples,
+            fractional,
+            Some(settings),
+        )
+    })
+}
+
+pub(crate) fn sample_qc(name: &str, counter: &Counter) -> serde_json::Value {
+    let s = &counter.stats;
+    serde_json::json!({
+        "sample": name, "total_records": s.total_records, "total_units": s.total_units,
+        "assigned": s.assigned, "assigned_weight": fmt_fixed(counter.total_assigned()),
+        "unassigned": s.total_units.saturating_sub(s.assigned), "ambiguous": s.ambiguous,
+        "no_feature": s.no_feature, "not_aligned": s.not_aligned, "too_low_qual": s.too_low_qual,
+        "filtered": s.filtered, "alignment_not_unique": s.alignment_not_unique,
+        "missing_nh": s.missing_nh, "multimapping": s.multimapping, "secondary": s.secondary,
+        "observed_multimapping": s.observed_multimapping, "unknown_chromosome": s.unknown_chromosome,
+        "rounding_loss_upper_bound": fmt_fixed(i128::from(s.rounding_loss_upper_bound)),
+        "warnings": s.warnings
     })
 }
 
@@ -679,6 +719,7 @@ fn write_bulk_axes(
     feature_ids: &[String],
     samples: &[String],
     fractional: bool,
+    settings: Option<serde_json::Value>,
 ) -> Result<()> {
     write_compressed(&stage.join("features.tsv.gz"), true, |w| {
         for id in feature_ids {
@@ -692,7 +733,7 @@ fn write_bulk_axes(
         }
         Ok(())
     })?;
-    let metadata = serde_json::json!({
+    let mut metadata = serde_json::json!({
         "schema_version": 1,
         "tool_version": crate::VERSION,
         "rows": "features",
@@ -701,6 +742,12 @@ fn write_bulk_axes(
         "matrix_field": if fractional { "real" } else { "integer" },
         "value_units": if fractional { "weighted_assignments" } else { "integer_assignments" }
     });
+    if let Some(serde_json::Value::Object(fields)) = settings {
+        metadata
+            .as_object_mut()
+            .expect("bundle metadata object")
+            .extend(fields);
+    }
     fs::write(
         stage.join("metadata.json"),
         serde_json::to_vec_pretty(&metadata).map_err(|error| Error::Format(error.to_string()))?,
@@ -923,6 +970,8 @@ pub(crate) fn publish_run(
     meta: &SummaryMeta,
     provenance: Option<&crate::kci::BuildProvenance>,
     reference_report: &serde_json::Value,
+    settings: &serde_json::Value,
+    samples: &[serde_json::Value],
     counts: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     fs::create_dir_all(out_dir)?;
@@ -938,7 +987,13 @@ pub(crate) fn publish_run(
     let mut stage = RunStage::create(out_dir)?;
     stage.render(RUN_OUTPUTS[0], counts)?;
     stage.render(RUN_OUTPUTS[1], |w| {
-        write_summary_with_provenance(w, meta, provenance, Some(reference_report))
+        write_summary_with_provenance(
+            w,
+            meta,
+            provenance,
+            Some(reference_report),
+            Some((settings, samples)),
+        )
     })?;
     stage.render(RUN_OUTPUTS[2], |w| {
         write_pipeline_step_json(w, "count", &meta.tool_version, "ok", &meta.output_paths)

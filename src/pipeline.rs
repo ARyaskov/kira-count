@@ -292,6 +292,10 @@ impl ReferenceCheckReport {
 
 /// Result of a counting run: one counter per input, in input order.
 pub struct CountRun {
+    /// Actual annotation selection, including inherited KCI settings.
+    pub feature_type: String,
+    /// Actual grouping key used to construct the feature axis.
+    pub group_by: String,
     /// Interned feature identifiers (counter row order).
     pub feature_ids: Vec<String>,
     /// Annotation records as parsed (empty when loaded from a KCI index).
@@ -308,6 +312,48 @@ pub struct CountRun {
 }
 
 impl CountRun {
+    pub(crate) fn settings(
+        &self,
+        params: &CountParams,
+        options: &CountOptions,
+    ) -> Result<serde_json::Value> {
+        let policy = params.resolve_counting_config()?.resolved_policy();
+        let f = &params.filters;
+        let filters = serde_json::json!({
+            "min_mapq": f.min_mapq, "skip_secondary": f.skip_secondary,
+            "skip_supplementary": f.skip_supplementary, "primary_only": f.primary_only,
+            "skip_duplicate": f.skip_duplicate, "skip_qc_fail": f.skip_qc_fail,
+            "require_proper_pair": f.require_proper_pair, "skip_unmapped_mate": f.skip_unmapped_mate,
+            "min_fragment_len": f.min_fragment_len, "max_fragment_len": f.max_fragment_len,
+            "min_overlap_bases": f.min_overlap_bases, "min_read_overlap_fraction": f.min_read_overlap_fraction,
+            "min_feature_overlap_fraction": f.min_feature_overlap_fraction, "largest_overlap": f.largest_overlap,
+            "discordant": format!("{:?}", f.discordant).to_lowercase(),
+            "missing_nh": format!("{:?}", f.missing_nh).to_lowercase(),
+            "assign_all": f.assign_to_all, "fractional": f.fractional,
+        });
+        Ok(serde_json::json!({
+            "feature_type": self.feature_type, "group_by": self.group_by,
+            "group_values": self.annotation_provenance.as_ref().map(|p| &p.group_values),
+            "annotation_fingerprint": self.fingerprint, "index": params.index, "annotation": params.annotation,
+            "reference": params.reference, "region": params.region, "missing_selected_contigs": self.coverage_gaps,
+            "coverage": if params.region.is_some() || !self.coverage_gaps.is_empty() {"partial"} else {"complete"},
+            "counting_unit": params.unit.name(), "seed": params.seed,
+            "mode": match params.mode {
+                OverlapMode::Union => "union",
+                OverlapMode::IntersectionStrict => "intersection-strict",
+                OverlapMode::IntersectionNonempty => "intersection-nonempty",
+            },
+            "strandedness": format!("{:?}", params.strandedness).to_lowercase(),
+            "order": format!("{:?}", params.order).to_lowercase(),
+            "nonunique": format!("{:?}", params.nonunique).to_lowercase(),
+            "multimapping": format!("{:?}", policy.mapping).to_lowercase(),
+            "assignment": format!("{:?}", policy.assignment).to_lowercase(),
+            "reference_coverage": options.reference.coverage.name(), "strict_reference": options.reference.strict,
+            "reference_verification": options.reference.verification.name(),
+            "threads": params.threads, "memory_limit_bytes": params.memory_limit, "filters": filters
+        }))
+    }
+
     /// Reject a whole-assay export when selected references are not covered.
     pub fn require_complete_coverage(&self) -> Result<()> {
         if let Some((sample, missing)) = self.coverage_gaps.first() {
@@ -400,6 +446,8 @@ pub fn for_each_count_column(
     } = *options;
     let config = params.resolve_counting_config()?;
     let LoadedFeatures {
+        feature_type,
+        group_by,
         records,
         index,
         fingerprint,
@@ -555,6 +603,8 @@ pub fn for_each_count_column(
         );
     }
     Ok(CountRun {
+        feature_type,
+        group_by,
         feature_ids: index.feature_ids.clone(),
         records,
         index,
@@ -892,6 +942,8 @@ fn check_reference(
 }
 
 struct LoadedFeatures {
+    feature_type: String,
+    group_by: String,
     records: Vec<FeatureRecord>,
     index: FeatureIndex,
     fingerprint: String,
@@ -937,6 +989,8 @@ fn load_features(
         }
         let fingerprint = format!("kci-{:016x}", kci_index.content_fingerprint());
         let provenance = kci_index.provenance().cloned();
+        let feature_type = kci_index.feature_type().to_owned();
+        let group_by = kci_index.group_by().to_owned();
         let load_phases = kci_index.load_phases;
         let unions = Instant::now();
         let (index, dictionary, reference_order) = kci_index.into_counting_parts();
@@ -954,6 +1008,8 @@ fn load_features(
             );
         }
         return Ok(LoadedFeatures {
+            feature_type,
+            group_by,
             records: Vec::new(),
             index,
             fingerprint,
@@ -997,6 +1053,8 @@ fn load_features(
     let index = FeatureIndex::build(&records)?;
     let fingerprint = file_fingerprint(annotation_path)?;
     Ok(LoadedFeatures {
+        feature_type: params.feature_type.clone(),
+        group_by: params.group_by.clone(),
         records,
         index,
         provenance: Some(kci::BuildProvenance {

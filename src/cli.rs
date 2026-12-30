@@ -788,7 +788,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         inputs: params.inputs.iter().map(|i| i.path.clone()).collect(),
         annotation_fingerprint: run.fingerprint.clone(),
         profile: "native".to_string(),
-        counting_unit: unit_name(params.unit).to_string(),
+        counting_unit: params.unit.name().to_string(),
         total_records: stats.total_records,
         total_units: stats.total_units,
         assigned: stats.assigned,
@@ -810,6 +810,13 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         &meta,
         run.annotation_provenance.as_ref(),
         &run.reference_report().json(),
+        &run.settings(&params, &args.count_options())?,
+        &params
+            .inputs
+            .iter()
+            .zip(&run.counters)
+            .map(|(input, counter)| crate::output::sample_qc(&input.name, counter))
+            .collect::<Vec<_>>(),
         |buffer| {
             emit_native(
                 buffer,
@@ -1383,14 +1390,6 @@ fn order_from_arg(order: OrderArg) -> InputOrder {
         OrderArg::Name => InputOrder::Name,
         OrderArg::Pos => InputOrder::Pos,
         OrderArg::Unsorted => InputOrder::Unsorted,
-    }
-}
-
-fn unit_name(unit: CountingUnit) -> &'static str {
-    match unit {
-        CountingUnit::Alignment => "alignment",
-        CountingUnit::Read => "read",
-        CountingUnit::Fragment => "fragment",
     }
 }
 

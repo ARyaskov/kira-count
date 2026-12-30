@@ -73,6 +73,17 @@ pub enum Strandedness {
     Reverse,
 }
 
+impl CountingUnit {
+    /// Stable identifier used in run and matrix metadata.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Alignment => "alignment",
+            Self::Read => "read",
+            Self::Fragment => "fragment",
+        }
+    }
+}
+
 /// Policy for alignments with `NH > 1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NonUnique {
