@@ -8,7 +8,6 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use flate2::Compression;
 
 use crate::VERSION;
-use crate::aggregate::Counter;
 use crate::alignment::{LibraryCheck, Reader, ReaderKind};
 use crate::annotation::{
     self, AliasMap, AnnotationFormat, AnnotationLoadOptions, FeatureRecord, GroupValuePolicy,
@@ -24,16 +23,14 @@ use crate::index::FeatureIndex;
 use crate::interval::{Interval, OverlapMode};
 use crate::kci::{self, BuildParams};
 use crate::output::{
-    RUN_OUTPUTS, SummaryMeta, TableFormat, atomic_write, build_featurecounts_rows,
-    publish_featurecounts, publish_run, stream_bulk_bundle, write_featurecounts,
-    write_featurecounts_summary, write_htseq, write_htseq_multi, write_mtx_multi, write_native,
-    write_native_multi,
+    CohortOrder, CountColumns, RUN_OUTPUTS, SummaryMeta, TableFormat, atomic_write,
+    build_featurecounts_rows, collect_count_columns, publish_featurecounts, publish_run,
+    stream_bulk_bundle, write_featurecounts_summary,
 };
 use crate::pairing::InputOrder;
 use crate::pipeline::{
     CountOptions, GroupValueRequirement, ReferenceCheckOptions, ReferenceCoverage,
     annotation_format_name, count_reader, parse_annotation_format,
-    run_count_with_group_requirement, run_count_with_options,
 };
 
 pub use crate::pipeline::{CountInput, CountParams, CountRun, run_count};
@@ -707,31 +704,27 @@ fn cmd_count(
             fractional,
         );
     }
-    let run = run_count_with_group_requirement(&params, &args.count_options(), group)?;
-    let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
-    let counters: Vec<&Counter> = run.counters.iter().collect();
+    let order = if matches!(out_format, OutFormatArg::Mtx | OutFormatArg::MtxGz) {
+        CohortOrder::Matrix
+    } else {
+        CohortOrder::Label
+    };
+    let (run, columns) = collect_count_columns(
+        &params,
+        &args.count_options(),
+        group,
+        fractional,
+        order,
+        false,
+    )?;
+    let write =
+        |buffer: &mut dyn Write| emit_native(buffer, out_format, &run.feature_ids, &columns);
     match output {
-        Some(path) => atomic_write(path, |buffer| {
-            emit_native(
-                buffer,
-                out_format,
-                &run.feature_ids,
-                &samples,
-                &counters,
-                fractional,
-            )
-        })?,
+        Some(path) => atomic_write(path, write)?,
         None => {
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
-            emit_native(
-                &mut lock,
-                out_format,
-                &run.feature_ids,
-                &samples,
-                &counters,
-                fractional,
-            )?;
+            write(&mut lock)?;
             lock.flush()?;
         }
     }
@@ -766,23 +759,23 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     };
     let params = count_params(args, feature_type.as_deref(), globals)?;
     let started = Instant::now();
-    let run = run_count_with_group_requirement(
+    let fractional = params
+        .resolve_counting_config()?
+        .resolved_policy()
+        .fractional();
+    let (run, columns) = collect_count_columns(
         &params,
         &args.count_options(),
         args.group_values.map_or(
             GroupValueRequirement::Inherit,
             GroupValueRequirement::Require,
         ),
+        fractional,
+        CohortOrder::Label,
+        true,
     )?;
     let runtime = started.elapsed();
-    let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
-    let counters: Vec<&Counter> = run.counters.iter().collect();
-    let fractional = params
-        .resolve_counting_config()?
-        .resolved_policy()
-        .fractional();
-
-    let stats = merged_stats(&run.counters);
+    let stats = merged_stats(&columns.stats);
     let meta = SummaryMeta {
         tool_version: VERSION.to_string(),
         inputs: params.inputs.iter().map(|i| i.path.clone()).collect(),
@@ -797,7 +790,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         multimapping: stats.multimapping,
         filtered: stats.filtered,
         missing_nh: stats.missing_nh,
-        assigned_weight: run.counters.iter().map(Counter::total_assigned).sum(),
+        assigned_weight: columns.assigned_weight,
         rounding_loss_upper_bound: stats.rounding_loss_upper_bound,
         output_paths: RUN_OUTPUTS.map(String::from).into(),
         runtime_ms: u64::try_from(runtime.as_millis()).unwrap_or(u64::MAX),
@@ -809,24 +802,10 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         out_dir,
         &meta,
         run.annotation_provenance.as_ref(),
-        &run.reference_report().json(),
+        &run,
         &run.settings(&params, &args.count_options())?,
-        &params
-            .inputs
-            .iter()
-            .zip(&run.counters)
-            .map(|(input, counter)| crate::output::sample_qc(&input.name, counter))
-            .collect::<Vec<_>>(),
-        |buffer| {
-            emit_native(
-                buffer,
-                OutFormatArg::Tsv,
-                &run.feature_ids,
-                &samples,
-                &counters,
-                fractional,
-            )
-        },
+        &columns.qc,
+        |buffer| emit_native(buffer, OutFormatArg::Tsv, &run.feature_ids, &columns),
     )
 }
 
@@ -1072,35 +1051,28 @@ fn cmd_htseq(
         quiet,
         verbose: globals.verbose,
     };
-    let run = run_count_with_options(
+    let fractional = params
+        .resolve_counting_config()?
+        .resolved_policy()
+        .fractional();
+    let (run, columns) = collect_count_columns(
         &params,
         &CountOptions {
             retain_annotation_records: false,
             ..CountOptions::default()
         },
+        GroupValueRequirement::Inherit,
+        fractional,
+        CohortOrder::Label,
+        false,
     )?;
-    let counters: Vec<&Counter> = run.counters.iter().collect();
-    let feature_ids = &run.feature_ids;
-    let fractional = params
-        .resolve_counting_config()?
-        .resolved_policy()
-        .fractional();
+    let write = |buffer: &mut dyn Write| columns.write_htseq(buffer, &run.feature_ids);
     match counts_output {
-        Some(path) => atomic_write(path, |buffer| {
-            if counters.len() == 1 {
-                write_htseq(buffer, feature_ids, counters[0], fractional)
-            } else {
-                write_htseq_multi(buffer, feature_ids, &counters, fractional)
-            }
-        }),
+        Some(path) => atomic_write(path, write),
         None => {
             let stdout = std::io::stdout();
             let mut lock = stdout.lock();
-            if counters.len() == 1 {
-                write_htseq(&mut lock, feature_ids, counters[0], fractional)?;
-            } else {
-                write_htseq_multi(&mut lock, feature_ids, &counters, fractional)?;
-            }
+            write(&mut lock)?;
             lock.flush()?;
             Ok(())
         }
@@ -1229,28 +1201,24 @@ fn cmd_featurecounts(
         quiet: globals.quiet,
         verbose: globals.verbose,
     };
-    let run = run_count(&params)?;
+    let (run, columns) = collect_count_columns(
+        &params,
+        &CountOptions::default(),
+        GroupValueRequirement::Inherit,
+        fractional,
+        CohortOrder::Feature,
+        false,
+    )?;
     let rows = build_featurecounts_rows(&run.index, &run.records)?;
-    let sample_names: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
-    let counters: Vec<&Counter> = run.counters.iter().collect();
-    let stats: Vec<&Stats> = run.counters.iter().map(|c| &c.stats).collect();
+    let stats: Vec<_> = columns.stats.iter().collect();
     let program = format!(
         "kira-count.v{VERSION}; {}",
         std::env::args().skip(1).collect::<Vec<_>>().join(" ")
     );
     publish_featurecounts(
         output,
-        |buffer| {
-            write_featurecounts(
-                buffer,
-                &rows,
-                &sample_names,
-                &counters,
-                fractional,
-                &program,
-            )
-        },
-        |buffer| write_featurecounts_summary(buffer, &sample_names, &stats),
+        |buffer| columns.write_featurecounts(buffer, &rows, &program),
+        |buffer| write_featurecounts_summary(buffer, &columns.names, &stats),
     )
 }
 
@@ -1426,10 +1394,10 @@ fn parse_memory_limit(text: &str) -> Result<u64> {
 
 /// Sums the per-input stats; warnings are sorted and deduplicated so the
 /// summary stays deterministic across thread counts.
-fn merged_stats(counters: &[Counter]) -> Stats {
+fn merged_stats(samples: &[Stats]) -> Stats {
     let mut stats = Stats::default();
-    for counter in counters {
-        stats.merge(&counter.stats);
+    for sample in samples {
+        stats.merge(sample);
     }
     stats.warnings.sort();
     stats.warnings.dedup();
@@ -1443,44 +1411,16 @@ fn emit_native(
     w: &mut dyn Write,
     format: OutFormatArg,
     feature_ids: &[String],
-    sample_names: &[String],
-    counters: &[&Counter],
-    fractional: bool,
+    columns: &CountColumns,
 ) -> Result<()> {
     let body = |w: &mut dyn Write| -> Result<()> {
         match format {
-            OutFormatArg::Mtx | OutFormatArg::MtxGz => {
-                write_mtx_multi(w, feature_ids, sample_names, counters, fractional)
-            }
+            OutFormatArg::Mtx | OutFormatArg::MtxGz => columns.write_matrix(w, feature_ids),
             OutFormatArg::MtxBundle => Err(Error::Config("mtx-bundle requires a directory".into())),
             OutFormatArg::Tsv | OutFormatArg::TsvGz => {
-                if sample_names.len() == 1 {
-                    write_native(w, feature_ids, counters[0], TableFormat::Tsv, fractional)
-                } else {
-                    write_native_multi(
-                        w,
-                        feature_ids,
-                        sample_names,
-                        counters,
-                        TableFormat::Tsv,
-                        fractional,
-                    )
-                }
+                columns.write_native(w, feature_ids, TableFormat::Tsv)
             }
-            OutFormatArg::Csv => {
-                if sample_names.len() == 1 {
-                    write_native(w, feature_ids, counters[0], TableFormat::Csv, fractional)
-                } else {
-                    write_native_multi(
-                        w,
-                        feature_ids,
-                        sample_names,
-                        counters,
-                        TableFormat::Csv,
-                        fractional,
-                    )
-                }
-            }
+            OutFormatArg::Csv => columns.write_native(w, feature_ids, TableFormat::Csv),
         }
     };
     match format {

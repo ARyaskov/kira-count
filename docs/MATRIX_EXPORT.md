@@ -35,3 +35,13 @@ The library offers `write_mex_dir_multi` for an already populated array of
 integer per-barcode counters with exactly one counter per barcode. The legacy
 single-counter writer requires one barcode. MEX export alone does not provide
 single-cell quantification, barcode correction or UMI deduplication.
+
+## Cohort output
+
+Multi-sample CLI tables stage binary columns in a private directory under
+`--tmp-dir` or the system temporary directory. A bounded block transpose
+preserves row order. Allow eight bytes per cell for integer tables or
+sixteen for weighted tables on disk. Plain Matrix Market output stages
+nonzero coordinates. A single sample does not require a transpose spool.
+The collecting library API `run_count` still returns all counters. Use
+`for_each_count_column` when retaining all sample vectors is unnecessary.

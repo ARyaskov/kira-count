@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,6 +19,9 @@ use crate::counting::{SCALE, Stats};
 use crate::error::{Error, Result};
 use crate::index::FeatureIndex;
 use crate::interval::{Interval, Strand, merge_segments};
+use crate::pipeline::{
+    CountOptions, CountParams, CountRun, GroupValueRequirement, for_each_count_column,
+};
 
 /// Delimited text table flavor for native output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,38 +332,40 @@ pub fn write_featurecounts(
     header.extend(sample_names.iter().cloned());
     writeln!(w, "{}", header.join("\t"))?;
     for (index, row) in rows.iter().enumerate() {
-        let join = |values: &[String]| {
-            values
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>()
-                .join(";")
-        };
-        let mut cells = vec![
-            row.geneid.clone(),
-            join(&row.chr),
-            row.start
-                .iter()
-                .map(|v| v.to_string())
-                .collect::<Vec<_>>()
-                .join(";"),
-            row.end
-                .iter()
-                .map(|v| v.to_string())
-                .collect::<Vec<_>>()
-                .join(";"),
-            row.strand
-                .iter()
-                .map(|s| strand_char(*s).to_string())
-                .collect::<Vec<_>>()
-                .join(";"),
-            row.length.to_string(),
-        ];
+        write_featurecounts_fields(w, row)?;
         for counter in counters {
-            cells.push(count_cell(counter, index, fractional));
+            write!(w, "\t{}", count_cell(counter, index, fractional))?;
         }
-        writeln!(w, "{}", cells.join("\t"))?;
+        writeln!(w)?;
     }
+    Ok(())
+}
+
+fn write_featurecounts_fields(w: &mut dyn Write, row: &FeatureCountsRow) -> Result<()> {
+    fn write_joined<T: std::fmt::Display>(
+        w: &mut dyn Write,
+        values: impl IntoIterator<Item = T>,
+    ) -> Result<()> {
+        let mut first = true;
+        for value in values {
+            if !first {
+                write!(w, ";")?;
+            }
+            first = false;
+            write!(w, "{value}")?;
+        }
+        Ok(())
+    }
+
+    write!(w, "{}\t", row.geneid)?;
+    write_joined(w, &row.chr)?;
+    write!(w, "\t")?;
+    write_joined(w, &row.start)?;
+    write!(w, "\t")?;
+    write_joined(w, &row.end)?;
+    write!(w, "\t")?;
+    write_joined(w, row.strand.iter().copied().map(strand_char))?;
+    write!(w, "\t{}", row.length)?;
     Ok(())
 }
 
@@ -462,7 +467,7 @@ fn write_summary_with_provenance(
     w: &mut dyn Write,
     meta: &SummaryMeta,
     provenance: Option<&crate::kci::BuildProvenance>,
-    reference_report: Option<&serde_json::Value>,
+    reference_report: Option<&CountRun>,
     details: Option<(&serde_json::Value, &[serde_json::Value])>,
 ) -> Result<()> {
     let string = |text: &str| serde_json::to_string(text).expect("string escaping cannot fail");
@@ -508,10 +513,12 @@ fn write_summary_with_provenance(
             serde_json::Value::Array(samples.to_vec()).to_string(),
         );
     }
+    write!(w, "{{{}", fields.join(","))?;
     if let Some(report) = reference_report {
-        push("reference_verification", report.to_string());
+        write!(w, ",\"reference_verification\":")?;
+        report.write_reference_report(w)?;
     }
-    writeln!(w, "{{{}}}", fields.join(","))?;
+    writeln!(w, "}}")?;
     Ok(())
 }
 
@@ -639,6 +646,314 @@ fn validate_matrix_axes(
 /// Column label used by the single-counter convenience writer.
 const SAMPLE_COLUMN: &str = "count";
 
+/// Output ordering required by the native and compatibility profiles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CohortOrder {
+    /// Feature IDs are sorted lexicographically for native and HTSeq tables.
+    Label,
+    /// featureCounts rows follow the feature IDs in the index.
+    Feature,
+    /// Matrix Market coordinates need no particular order.
+    Matrix,
+}
+
+enum CohortValues {
+    Single(Box<Counter>),
+    /// One binary file containing complete columns. Transpose in bounded blocks.
+    Table {
+        stage: RunStage,
+        block_bytes: usize,
+    },
+    /// Sparse coordinates avoid a dense spool for Matrix Market export.
+    Coordinates {
+        stage: RunStage,
+        nonzero: u64,
+    },
+}
+
+/// A counted cohort with at most one retained per-feature counter.
+pub(crate) struct CountColumns {
+    values: CohortValues,
+    order: Vec<usize>,
+    pub(crate) names: Vec<String>,
+    fractional: bool,
+    pub(crate) stats: Vec<Stats>,
+    pub(crate) qc: Vec<serde_json::Value>,
+    pub(crate) assigned_weight: i128,
+    special: Vec<[u64; HTSEQ_SPECIAL.len()]>,
+}
+
+pub(crate) fn collect_count_columns(
+    params: &CountParams,
+    options: &CountOptions,
+    group: GroupValueRequirement,
+    fractional: bool,
+    order: CohortOrder,
+    with_qc: bool,
+) -> Result<(CountRun, CountColumns)> {
+    let names: Vec<_> = params.inputs.iter().map(|i| i.name.clone()).collect();
+    let mut stats = Vec::with_capacity(names.len());
+    let mut qc = Vec::new();
+    let mut assigned_weight = 0;
+    let mut special = Vec::with_capacity(names.len());
+    let mut row_order = Vec::new();
+    let mut nonzero = 0;
+    let mut single = None;
+    let scratch = if names.len() > 1 {
+        let dir = params.tmp_dir.clone().unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&dir)?;
+        Some(RunStage::create(&dir)?)
+    } else {
+        None
+    };
+    let mut spool = scratch
+        .as_ref()
+        .map(|stage| fs::File::create_new(stage.path.join("columns")).map(BufWriter::new))
+        .transpose()?;
+    let run = for_each_count_column(params, options, group, |input, index, counter| {
+        if stats.is_empty() {
+            if order == CohortOrder::Matrix {
+                validate_labels(&index.feature_ids, &names)?;
+            }
+            row_order.extend(0..index.n_features());
+            if order == CohortOrder::Label {
+                row_order.sort_unstable_by_key(|&i| &index.feature_ids[i]);
+            }
+        }
+        validate_table_counters(row_order.len(), &[&counter])?;
+        if with_qc {
+            qc.push(sample_qc(&input.name, &counter));
+            assigned_weight += counter.total_assigned();
+        }
+        special.push(HTSEQ_SPECIAL.map(|name| counter.special.get(name).copied().unwrap_or(0)));
+        if let Some(spool) = &mut spool {
+            if order == CohortOrder::Matrix {
+                nonzero += write_coordinates(spool, &counter, stats.len() + 1, fractional)?;
+            } else {
+                for &row in &row_order {
+                    let integer = counter.integer[row];
+                    if fractional {
+                        let part = counter.fractional.get(row).copied().unwrap_or(0);
+                        spool.write_all(&(i128::from(integer) * SCALE + part).to_le_bytes())?;
+                    } else {
+                        spool.write_all(&integer.to_le_bytes())?;
+                    }
+                }
+            }
+            stats.push(counter.stats);
+        } else {
+            stats.push(counter.stats.clone());
+            single = Some(counter);
+        }
+        Ok(())
+    })?;
+    if let Some(mut spool) = spool {
+        spool.flush()?;
+    }
+    let values = match (single, scratch) {
+        (Some(counter), None) => CohortValues::Single(Box::new(counter)),
+        (None, Some(stage)) if order == CohortOrder::Matrix => {
+            CohortValues::Coordinates { stage, nonzero }
+        }
+        (None, Some(stage)) => CohortValues::Table {
+            stage,
+            block_bytes: usize::try_from(params.memory_limit.min(8 << 20)).unwrap_or(8 << 20),
+        },
+        _ => {
+            return Err(Error::Config(
+                "count run did not produce the expected columns".into(),
+            ));
+        }
+    };
+    Ok((
+        run,
+        CountColumns {
+            values,
+            order: row_order,
+            names,
+            fractional,
+            stats,
+            qc,
+            assigned_weight,
+            special,
+        },
+    ))
+}
+
+fn write_coordinates(
+    out: &mut dyn Write,
+    counter: &Counter,
+    column: usize,
+    fractional: bool,
+) -> Result<u64> {
+    let mut nonzero = 0;
+    for (row, &integer) in counter.integer.iter().enumerate() {
+        let part = counter.fractional.get(row).copied().unwrap_or(0);
+        if part < 0 || (!fractional && part != 0) {
+            return Err(Error::Config(
+                "matrix values are incompatible with the requested field type".into(),
+            ));
+        }
+        if integer != 0 || part != 0 {
+            writeln!(
+                out,
+                "{} {} {}",
+                row + 1,
+                column,
+                count_cell(counter, row, fractional)
+            )?;
+            nonzero += 1;
+        }
+    }
+    Ok(nonzero)
+}
+
+fn write_matrix_header(
+    w: &mut dyn Write,
+    features: usize,
+    samples: usize,
+    nonzero: u64,
+    fractional: bool,
+) -> Result<()> {
+    let field = if fractional { "real" } else { "integer" };
+    writeln!(w, "%%MatrixMarket matrix coordinate {field} general")?;
+    writeln!(w, "{features} {samples} {nonzero}")?;
+    Ok(())
+}
+
+impl CountColumns {
+    pub(crate) fn write_matrix(&self, w: &mut dyn Write, features: &[String]) -> Result<()> {
+        match &self.values {
+            CohortValues::Single(counter) => {
+                write_mtx(w, features, &self.names, counter, self.fractional)
+            }
+            CohortValues::Coordinates { stage, nonzero } => {
+                write_matrix_header(
+                    w,
+                    features.len(),
+                    self.names.len(),
+                    *nonzero,
+                    self.fractional,
+                )?;
+                io::copy(&mut fs::File::open(stage.path.join("columns"))?, w)?;
+                Ok(())
+            }
+            CohortValues::Table { .. } => Err(Error::Config(
+                "matrix columns were spooled as a table".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn write_native(
+        &self,
+        w: &mut dyn Write,
+        features: &[String],
+        format: TableFormat,
+    ) -> Result<()> {
+        if let CohortValues::Single(counter) = &self.values {
+            return write_native(w, features, counter, format, self.fractional);
+        }
+        let (separator, label): (char, fn(&str) -> String) = match format {
+            TableFormat::Tsv => ('\t', str::to_owned),
+            TableFormat::Csv => (',', csv_field),
+        };
+        write!(w, "feature")?;
+        for name in &self.names {
+            write!(w, "{separator}{}", label(name))?;
+        }
+        writeln!(w)?;
+        self.write_table_rows(w, separator, |w, row| {
+            write!(w, "{}", label(&features[row]))?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn write_htseq(&self, w: &mut dyn Write, features: &[String]) -> Result<()> {
+        if let CohortValues::Single(counter) = &self.values {
+            return write_htseq(w, features, counter, self.fractional);
+        }
+        self.write_table_rows(w, '\t', |w, row| {
+            write!(w, "{}", features[row])?;
+            Ok(())
+        })?;
+        for (i, name) in HTSEQ_SPECIAL.into_iter().enumerate() {
+            write!(w, "{name}")?;
+            for column in &self.special {
+                write!(w, "\t{}", column[i])?;
+            }
+            writeln!(w)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write_featurecounts(
+        &self,
+        w: &mut dyn Write,
+        rows: &[FeatureCountsRow],
+        program: &str,
+    ) -> Result<()> {
+        if let CohortValues::Single(counter) = &self.values {
+            return write_featurecounts(w, rows, &self.names, &[counter], self.fractional, program);
+        }
+        writeln!(w, "# Program:{program}")?;
+        write!(w, "Geneid\tChr\tStart\tEnd\tStrand\tLength")?;
+        for name in &self.names {
+            write!(w, "\t{name}")?;
+        }
+        writeln!(w)?;
+        self.write_table_rows(w, '\t', |w, row| write_featurecounts_fields(w, &rows[row]))
+    }
+
+    fn write_table_rows(
+        &self,
+        w: &mut dyn Write,
+        separator: char,
+        mut prefix: impl FnMut(&mut dyn Write, usize) -> Result<()>,
+    ) -> Result<()> {
+        let CohortValues::Table { stage, block_bytes } = &self.values else {
+            return Err(Error::Config("table columns were not spooled".into()));
+        };
+        let cell_bytes = if self.fractional { 16 } else { 8 };
+        let row_bytes = cell_bytes * self.names.len();
+        let rows = (block_bytes / row_bytes).max(1).min(self.order.len());
+        if rows == 0 {
+            return Ok(());
+        }
+        let mut file = fs::File::open(stage.path.join("columns"))?;
+        let mut block = vec![0; row_bytes * rows];
+        let mut column = vec![0; cell_bytes * rows];
+        for (chunk, order) in self.order.chunks(rows).enumerate() {
+            let column = &mut column[..order.len() * cell_bytes];
+            for sample in 0..self.names.len() {
+                let offset = (sample as u128 * self.order.len() as u128 + (chunk * rows) as u128)
+                    * cell_bytes as u128;
+                file.seek(SeekFrom::Start(u64::try_from(offset).map_err(|_| {
+                    Error::Config("table spool offset exceeds u64".into())
+                })?))?;
+                file.read_exact(column)?;
+                for (row, value) in column.chunks_exact(cell_bytes).enumerate() {
+                    let destination = row * row_bytes + sample * cell_bytes;
+                    block[destination..destination + cell_bytes].copy_from_slice(value);
+                }
+            }
+            for (&row, data) in order.iter().zip(block.chunks_exact(row_bytes)) {
+                prefix(w, row)?;
+                for value in data.chunks_exact(cell_bytes) {
+                    if self.fractional {
+                        let value = i128::from_le_bytes(value.try_into().expect("16-byte count"));
+                        write!(w, "{separator}{}", fmt_fixed(value))?;
+                    } else {
+                        let value = u64::from_le_bytes(value.try_into().expect("8-byte count"));
+                        write!(w, "{separator}{value}")?;
+                    }
+                }
+                writeln!(w)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Writes a feature-by-sample bundle with the exact matrix axes and value
 /// units. Coverage is marked unknown because raw counters carry no evidence
 /// of how much of the feature space was measured. Use [`write_count_run_bundle`]
@@ -713,22 +1028,7 @@ pub(crate) fn stream_bulk_bundle(
                 }
                 samples.push(input.name.clone());
                 writeln!(qc, "{}", sample_qc(&input.name, &counter))?;
-                for (row, &integer) in counter.integer.iter().enumerate() {
-                    let part = counter.fractional.get(row).copied().unwrap_or_default();
-                    if !fractional && part != 0 {
-                        return Err(Error::Config("non-integral value in integer matrix".into()));
-                    }
-                    if integer != 0 || part != 0 {
-                        writeln!(
-                            out,
-                            "{} {} {}",
-                            row + 1,
-                            samples.len(),
-                            count_cell(&counter, row, fractional)
-                        )?;
-                        nnz += 1;
-                    }
-                }
+                nnz += write_coordinates(&mut out, &counter, samples.len(), fractional)?;
                 Ok(())
             },
         )?;
@@ -736,9 +1036,7 @@ pub(crate) fn stream_bulk_bundle(
         out.flush()?;
         drop(out);
         write_compressed(&stage.join("matrix.mtx.gz"), true, |w| {
-            let field = if fractional { "real" } else { "integer" };
-            writeln!(w, "%%MatrixMarket matrix coordinate {field} general")?;
-            writeln!(w, "{} {} {nnz}", run.feature_ids.len(), samples.len())?;
+            write_matrix_header(w, run.feature_ids.len(), samples.len(), nnz, fractional)?;
             io::copy(&mut fs::File::open(&coords)?, w)?;
             Ok(())
         })?;
@@ -1033,7 +1331,7 @@ pub(crate) fn publish_run(
     out_dir: &Path,
     meta: &SummaryMeta,
     provenance: Option<&crate::kci::BuildProvenance>,
-    reference_report: &serde_json::Value,
+    run: &CountRun,
     settings: &serde_json::Value,
     samples: &[serde_json::Value],
     counts: impl FnOnce(&mut dyn Write) -> Result<()>,
@@ -1051,13 +1349,7 @@ pub(crate) fn publish_run(
     let mut stage = RunStage::create(out_dir)?;
     stage.render(RUN_OUTPUTS[0], counts)?;
     stage.render(RUN_OUTPUTS[1], |w| {
-        write_summary_with_provenance(
-            w,
-            meta,
-            provenance,
-            Some(reference_report),
-            Some((settings, samples)),
-        )
+        write_summary_with_provenance(w, meta, provenance, Some(run), Some((settings, samples)))
     })?;
     stage.render(RUN_OUTPUTS[2], |w| {
         write_pipeline_step_json(w, "count", &meta.tool_version, "ok", &meta.output_paths)
@@ -1110,7 +1402,13 @@ impl RunStage {
         loop {
             let id = NEXT_RUN_STAGE.fetch_add(1, Ordering::Relaxed);
             let path = out_dir.join(format!(".kira-run-{}-{id}", std::process::id()));
-            match fs::create_dir(&path) {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
                 Ok(()) => {
                     return Ok(Self {
                         path,
@@ -1207,6 +1505,46 @@ impl Drop for RunStage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_transpose_reads_multiple_blocks_and_preserves_integer_precision() {
+        let stage = RunStage::create(&std::env::temp_dir()).unwrap();
+        let counts = [u64::MAX, 0, 2, 3, 4, 5];
+        let bytes = counts
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>();
+        fs::write(stage.path.join("columns"), bytes).unwrap();
+        let columns = CountColumns {
+            values: CohortValues::Table {
+                stage,
+                block_bytes: 32,
+            },
+            order: vec![2, 0, 1],
+            names: vec!["first".into(), "second".into()],
+            fractional: false,
+            stats: Vec::new(),
+            qc: Vec::new(),
+            assigned_weight: 0,
+            special: Vec::new(),
+        };
+        let mut out = Vec::new();
+        columns
+            .write_native(
+                &mut out,
+                &["A".into(), "B".into(), "C".into()],
+                TableFormat::Tsv,
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "feature\tfirst\tsecond\nC\t{}\t3\nA\t0\t4\nB\t2\t5\n",
+                u64::MAX
+            )
+            .as_bytes()
+        );
+    }
 
     #[test]
     fn run_publication_restores_the_previous_set_after_a_rename_failure() {

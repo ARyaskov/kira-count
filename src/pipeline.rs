@@ -1,9 +1,11 @@
 //! Library entry point for loading features and counting alignment inputs.
 
+use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use crate::aggregate::Counter;
@@ -217,40 +219,40 @@ pub enum ReferenceSource {
 /// Per-input evidence for the reference checks in a counting run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct AlignmentReferenceReport {
+pub struct AlignmentReferenceReport<Names = Vec<String>> {
     /// Alignment input path (or `-` for stdin).
     pub alignment: String,
     /// Shared contigs with matching lengths and M5 values.
-    pub matched: Vec<String>,
+    pub matched: Names,
     /// Shared contigs without a comparable length or M5 value.
-    pub missing_evidence: Vec<String>,
+    pub missing_evidence: Names,
     /// Contigs only present in the alignment dictionary.
-    pub absent_from_annotation: Vec<String>,
+    pub absent_from_annotation: Names,
     /// Contigs only present in the annotation dictionary.
-    pub absent_from_alignment: Vec<String>,
+    pub absent_from_alignment: Names,
     /// Selected annotation contigs absent from the alignment dictionary.
-    pub missing_selected_contigs: Vec<String>,
+    pub missing_selected_contigs: Names,
     /// Counted units that refer to an unknown contig.
     pub unknown_reference_units: u64,
     /// Each shared contig was verified and at least one has selected features.
     pub identity_confirmed: bool,
 }
 
-impl AlignmentReferenceReport {
+impl<Names: AsRef<[String]>> AlignmentReferenceReport<Names> {
     /// Whether the alignment dictionary lists all contigs with selected features.
     pub fn selected_coverage_complete(&self) -> bool {
-        self.missing_selected_contigs.is_empty()
+        self.missing_selected_contigs.as_ref().is_empty()
     }
 
     fn json(&self) -> serde_json::Value {
         let covered = self.selected_coverage_complete();
         serde_json::json!({
             "alignment": self.alignment,
-            "matched": self.matched,
-            "missing_evidence": self.missing_evidence,
-            "absent_from_annotation": self.absent_from_annotation,
-            "absent_from_alignment": self.absent_from_alignment,
-            "missing_selected_contigs": self.missing_selected_contigs,
+            "matched": self.matched.as_ref(),
+            "missing_evidence": self.missing_evidence.as_ref(),
+            "absent_from_annotation": self.absent_from_annotation.as_ref(),
+            "absent_from_alignment": self.absent_from_alignment.as_ref(),
+            "missing_selected_contigs": self.missing_selected_contigs.as_ref(),
             "unknown_reference_units": self.unknown_reference_units,
             "identity_status": if self.identity_confirmed { "matched" } else { "incomplete" },
             "coverage_status": if covered { "complete" } else { "incomplete" },
@@ -262,7 +264,7 @@ impl AlignmentReferenceReport {
 /// Evidence from dictionary and payload verification when counting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct ReferenceCheckReport {
+pub struct ReferenceCheckReport<Names = Vec<String>> {
     /// Effective verification level, absent when no reference dictionary was supplied.
     pub verification: Option<ReferenceVerification>,
     /// Original annotation or a compiled index.
@@ -272,12 +274,46 @@ pub struct ReferenceCheckReport {
     /// Whether the caller required matching length and M5 for the shared dictionary.
     pub strict_dictionary: bool,
     /// Evidence per alignment input, in input order, when a dictionary was supplied.
-    pub alignments: Vec<AlignmentReferenceReport>,
+    pub alignments: Vec<AlignmentReferenceReport<Names>>,
 }
 
-impl ReferenceCheckReport {
-    pub(crate) fn json(&self) -> serde_json::Value {
-        serde_json::json!({
+type SharedNames = Arc<[String]>;
+
+fn share_names(pool: &mut HashSet<SharedNames>, names: Vec<String>) -> SharedNames {
+    if let Some(existing) = pool.get(names.as_slice()) {
+        return Arc::clone(existing);
+    }
+    let names = Arc::from(names);
+    pool.insert(Arc::clone(&names));
+    names
+}
+
+impl ReferenceCheckReport<SharedNames> {
+    fn to_owned_report(&self) -> ReferenceCheckReport {
+        ReferenceCheckReport {
+            verification: self.verification,
+            source: self.source,
+            coverage: self.coverage,
+            strict_dictionary: self.strict_dictionary,
+            alignments: self
+                .alignments
+                .iter()
+                .map(|a| AlignmentReferenceReport {
+                    alignment: a.alignment.clone(),
+                    matched: a.matched.to_vec(),
+                    missing_evidence: a.missing_evidence.to_vec(),
+                    absent_from_annotation: a.absent_from_annotation.to_vec(),
+                    absent_from_alignment: a.absent_from_alignment.to_vec(),
+                    missing_selected_contigs: a.missing_selected_contigs.to_vec(),
+                    unknown_reference_units: a.unknown_reference_units,
+                    identity_confirmed: a.identity_confirmed,
+                })
+                .collect(),
+        }
+    }
+
+    fn write_json(&self, w: &mut dyn Write) -> Result<()> {
+        let header = serde_json::json!({
             "level": self.verification.map_or("none", ReferenceVerification::name),
             "source": match self.source {
                 ReferenceSource::Annotation => "annotation",
@@ -285,8 +321,17 @@ impl ReferenceCheckReport {
             },
             "strict_dictionary": self.strict_dictionary,
             "coverage": self.coverage.name(),
-            "alignments": self.alignments.iter().map(AlignmentReferenceReport::json).collect::<Vec<_>>(),
         })
+        .to_string();
+        write!(w, "{},\"alignments\":[", header.trim_end_matches('}'))?;
+        for (i, alignment) in self.alignments.iter().enumerate() {
+            if i > 0 {
+                write!(w, ",")?;
+            }
+            serde_json::to_writer(&mut *w, &alignment.json()).map_err(std::io::Error::other)?;
+        }
+        write!(w, "]}}")?;
+        Ok(())
     }
 }
 
@@ -329,8 +374,9 @@ pub struct CountRun {
     /// Content fingerprint of the annotation source.
     pub fingerprint: String,
     pub(crate) annotation_provenance: Option<kci::BuildProvenance>,
-    reference_report: ReferenceCheckReport,
-    coverage_gaps: Vec<(String, Vec<String>)>,
+    reference_evidence: ReferenceCheckReport<SharedNames>,
+    reference_report: OnceLock<ReferenceCheckReport>,
+    coverage_gaps: Vec<(String, SharedNames)>,
     coverage: CountCoverage,
     region: Option<String>,
     pub(crate) samples: Vec<String>,
@@ -360,7 +406,8 @@ impl CountRun {
             "feature_type": self.feature_type, "group_by": self.group_by,
             "group_values": self.annotation_provenance.as_ref().map(|p| &p.group_values),
             "annotation_fingerprint": self.fingerprint, "index": params.index, "annotation": params.annotation,
-            "reference": params.reference, "region": self.region, "missing_selected_contigs": self.coverage_gaps,
+            "reference": params.reference, "region": self.region, "missing_selected_contigs": self.coverage_gaps.iter()
+                .map(|(sample, names)| (sample, names.as_ref())).collect::<Vec<_>>(),
             "coverage": self.coverage.name(),
             "counting_unit": params.unit.name(), "seed": params.seed,
             "mode": match params.mode {
@@ -402,7 +449,12 @@ impl CountRun {
     }
     /// Reference checks performed during this run and the associated evidence.
     pub fn reference_report(&self) -> &ReferenceCheckReport {
-        &self.reference_report
+        self.reference_report
+            .get_or_init(|| self.reference_evidence.to_owned_report())
+    }
+
+    pub(crate) fn write_reference_report(&self, w: &mut dyn Write) -> Result<()> {
+        self.reference_evidence.write_json(w)
     }
 }
 
@@ -516,6 +568,7 @@ pub fn for_each_count_column(
     if params.verbose {
         progress(params, format!("resolved counting config: {config:?}"));
     }
+    let mut names_pool = HashSet::new();
     let mut coverage_gaps = Vec::new();
     let mut unknown_coverage = false;
     let mut reference_inputs = Vec::with_capacity(params.inputs.len());
@@ -571,7 +624,7 @@ pub fn for_each_count_column(
         if names.is_empty() && !index.chromosomes.is_empty() {
             unknown_coverage = true;
         } else if !missing.is_empty() {
-            coverage_gaps.push((input.name.clone(), missing));
+            coverage_gaps.push((input.name.clone(), share_names(&mut names_pool, missing)));
         }
         if let Some(reason) = check.as_ref().and_then(|check| check.warning.as_ref()) {
             progress(params, format!("warning: {reason}"));
@@ -621,11 +674,14 @@ pub fn for_each_count_column(
         if let Some(check) = check {
             reference_inputs.push(AlignmentReferenceReport {
                 alignment: input.path.clone(),
-                matched: check.matched,
-                missing_evidence: check.missing_evidence,
-                absent_from_annotation: check.absent_from_annotation,
-                absent_from_alignment: check.absent_from_alignment,
-                missing_selected_contigs: check.missing_selected_contigs,
+                matched: share_names(&mut names_pool, check.matched),
+                missing_evidence: share_names(&mut names_pool, check.missing_evidence),
+                absent_from_annotation: share_names(&mut names_pool, check.absent_from_annotation),
+                absent_from_alignment: share_names(&mut names_pool, check.absent_from_alignment),
+                missing_selected_contigs: share_names(
+                    &mut names_pool,
+                    check.missing_selected_contigs,
+                ),
                 unknown_reference_units: counter.stats.unknown_chromosome,
                 identity_confirmed: check.warning.is_none(),
             });
@@ -665,7 +721,8 @@ pub fn for_each_count_column(
             .iter()
             .map(|input| input.name.clone())
             .collect(),
-        reference_report: ReferenceCheckReport {
+        reference_report: OnceLock::new(),
+        reference_evidence: ReferenceCheckReport {
             verification: dictionary.is_some().then_some(verify),
             source: if params.index.is_some() {
                 ReferenceSource::Index
