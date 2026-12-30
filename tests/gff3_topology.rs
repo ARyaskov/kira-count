@@ -280,3 +280,89 @@ fn circular_alignment_wraps_in_sam_and_bam_with_direct_and_indexed_annotation() 
     assert!(ok, "{err}");
     assert_eq!(output, "g\t0\n");
 }
+
+#[test]
+fn escaped_sequence_id_resolves_before_aliases_and_directive_bounds_are_enforced() {
+    let tmp = TempDir::new();
+    let gff = tmp.0.join("escaped.gff3");
+    let sam = tmp.0.join("reads.sam");
+    let kci = tmp.0.join("escaped.kci");
+    let aliases = tmp.0.join("aliases.tsv");
+    let directive = "##sequence-region segment%2F1 101 200\n";
+    fs::write(&aliases, "segment/1\tc\nsegment 2\td\n").unwrap();
+    fs::write(
+        &sam,
+        concat!(
+            "@SQ\tSN:c\tLN:500\n@SQ\tSN:d\tLN:500\n",
+            "r\t0\tc\t101\t60\t1M\t*\t0\t0\tA\t*\tNH:i:1\n",
+            "s\t0\td\t201\t60\t1M\t*\t0\t0\tA\t*\tNH:i:1\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &gff,
+        format!(
+            "{directive}{}",
+            concat!(
+                "segment%2f1\ts\texon\t101\t110\t.\t+\t.\tgene_id=g1\n",
+                "##sequence-region segment%202 201 300\n",
+                "segment%202\ts\texon\t201\t210\t.\t+\t.\tgene_id=g2\n",
+            )
+        ),
+    )
+    .unwrap();
+
+    let (ok, direct, err) = run(&[
+        "count",
+        "--unit",
+        "alignment",
+        "--bam",
+        path(&sam),
+        "--annotation",
+        path(&gff),
+        "--alias-map",
+        path(&aliases),
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(direct, "g1\t1\ng2\t1\n");
+    let (ok, _, err) = run(&[
+        "index",
+        "--annotation",
+        path(&gff),
+        "--output",
+        path(&kci),
+        "--alias-map",
+        path(&aliases),
+    ]);
+    assert!(ok, "{err}");
+    let (ok, indexed, err) = run(&[
+        "count",
+        "--unit",
+        "alignment",
+        "--bam",
+        path(&sam),
+        "--index",
+        path(&kci),
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(indexed, direct);
+
+    for (start, end) in [(100, 110), (190, 201)] {
+        fs::write(
+            &gff,
+            format!("{directive}segment%2F1\ts\texon\t{start}\t{end}\t.\t+\t.\tgene_id=g\n"),
+        )
+        .unwrap();
+        let (ok, _, err) = run(&[
+            "index",
+            "--annotation",
+            path(&gff),
+            "--output",
+            path(&tmp.0.join("invalid.kci")),
+        ]);
+        assert!(
+            !ok && err.contains("outside sequence-region 101..200"),
+            "{err}"
+        );
+    }
+}

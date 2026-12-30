@@ -612,7 +612,7 @@ fn parse_gtf_attributes(mut text: &str) -> Result<BTreeMap<String, Vec<String>>>
     Ok(attrs)
 }
 
-/// Percent-decodes a GFF3 attribute component without lossy replacement.
+/// Percent-decodes a GFF3 component without lossy replacement.
 fn percent_decode(text: &str) -> Result<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -630,7 +630,28 @@ fn percent_decode(text: &str) -> Result<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).map_err(|_| Error::Format("invalid UTF-8 in GFF3 attribute".into()))
+    String::from_utf8(out)
+        .map_err(|_| Error::Format("invalid UTF-8 in GFF3 percent encoding".into()))
+}
+
+fn resolve_gff3_seqid(resolver: &mut AliasResolver<'_>, name: &str) -> Result<String> {
+    if name.is_empty() || name.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err(Error::Format("GFF3: invalid sequence identifier".into()));
+    }
+    let canonical = if name.contains('%') {
+        resolver.resolve(&percent_decode(name)?)?
+    } else {
+        resolver.resolve(name)?
+    };
+    if canonical
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(Error::Format(
+            "GFF3: sequence identifier requires a SAM-compatible alias".into(),
+        ));
+    }
+    Ok(canonical)
 }
 
 #[derive(Default)]
@@ -774,6 +795,7 @@ fn parse_gff3(
     let mut all = Vec::new();
     let mut group_values = Vec::new();
     let mut by_id: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut sequence_regions = BTreeMap::<String, Interval>::new();
     let mut lengths = BTreeMap::<String, u64>::new();
     let mut circular = BTreeSet::<String>::new();
     for (line_number, line) in lines.lines().enumerate() {
@@ -782,50 +804,28 @@ fn parse_gff3(
         if line.starts_with("##FASTA") {
             break;
         }
-        if let Some(directive) = line.strip_prefix("##sequence-region ") {
-            let fields: Vec<_> = directive.split_whitespace().collect();
-            if fields.len() != 3 {
+        if let Some(directive) = line.strip_prefix("##sequence-region")
+            && (directive.is_empty() || directive.starts_with(char::is_whitespace))
+        {
+            let mut fields = directive.split_whitespace();
+            let (Some(seqid), Some(start), Some(end), None) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
                 return Err(Error::Format(format!(
                     "GFF3 line {}: invalid sequence-region",
                     line_number + 1
                 )));
-            }
-            let start = fields[1]
-                .parse::<u64>()
-                .ok()
-                .filter(|&value| value > 0)
-                .ok_or_else(|| {
-                    Error::Format(format!(
-                        "GFF3 line {}: invalid sequence start",
-                        line_number + 1
-                    ))
-                })?;
-            let length = fields[2]
-                .parse::<u64>()
-                .ok()
-                .filter(|&value| value > 0)
-                .ok_or_else(|| {
-                    Error::Format(format!(
-                        "GFF3 line {}: invalid sequence length",
-                        line_number + 1
-                    ))
-                })?;
-            if start > length {
-                return Err(Error::Format(format!(
-                    "GFF3 line {}: inverted sequence-region",
-                    line_number + 1
-                )));
-            }
-            if start != 1 {
-                continue;
-            }
-            let name = resolver.resolve(fields[0])?;
-            if lengths
-                .insert(name.clone(), length)
-                .is_some_and(|previous| previous != length)
+            };
+            let context = format!("GFF3 line {} sequence-region", line_number + 1);
+            let (start, end) = one_based_span(start, end, &context)?;
+            let name = resolve_gff3_seqid(&mut resolver, seqid)?;
+            let region = Interval::new(start, end)?;
+            if sequence_regions
+                .insert(name.clone(), region)
+                .is_some_and(|previous| previous != region)
             {
                 return Err(Error::Format(format!(
-                    "GFF3: conflicting sequence lengths for `{name}`"
+                    "GFF3: conflicting sequence-region bounds for `{name}`"
                 )));
             }
             continue;
@@ -854,7 +854,7 @@ fn parse_gff3(
                 attributes.legacy.insert("ID".into(), id.to_owned());
             }
         }
-        let chr = resolver.resolve(fields[0])?;
+        let chr = resolve_gff3_seqid(&mut resolver, fields[0])?;
         if fields[2] == "region"
             && attributes
                 .legacy
@@ -886,6 +886,14 @@ fn parse_gff3(
         });
     }
 
+    // The landmark provides the full length. A sequence-region can describe
+    // a slice, so only use a range starting at the origin as a fallback.
+    for chr in &circular {
+        if let Some(region) = sequence_regions.get(chr).filter(|region| region.start == 0) {
+            lengths.entry(chr.clone()).or_insert(region.end);
+        }
+    }
+
     for record in &mut all {
         if circular.contains(&record.chr) {
             let length = *lengths.get(&record.chr).ok_or_else(|| {
@@ -906,13 +914,14 @@ fn parse_gff3(
                     Interval::new(0, record.end - length)?,
                 ];
             }
-        } else if lengths
-            .get(&record.chr)
-            .is_some_and(|&length| record.end > length)
+        } else if let Some(region) = sequence_regions.get(&record.chr)
+            && (record.start < region.start || record.end > region.end)
         {
             return Err(Error::InvalidCoordinate(format!(
-                "GFF3: feature extends beyond non-circular sequence `{}`",
-                record.chr
+                "GFF3: feature on `{}` is outside sequence-region {}..{}",
+                record.chr,
+                region.start + 1,
+                region.end,
             )));
         }
     }

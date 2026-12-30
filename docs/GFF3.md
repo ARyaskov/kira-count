@@ -25,3 +25,8 @@ A query restricted to a circular reference through a linear BAM index is
 rejected because the index can omit reads starting near the other end.
 Rust callers constructing `Header` literals can use `..Header::default()`
 for an all-linear dictionary.
+
+Sequence identifiers in records and sequence-region directives are percent
+decoded before alias lookup. Use aliases for decoded names containing spaces.
+Linear features must fit the declared bounds, including regions starting
+after position one.
