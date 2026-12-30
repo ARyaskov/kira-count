@@ -92,3 +92,15 @@ fn strict_evidence_is_only_required_for_eligible_mappings() {
     assert!(!count(records, &["--missing-nh", "error"]).status.success());
     assert!(!count(records, &["--multimapping", "loci"]).status.success());
 }
+
+#[test]
+fn supplementary_segments_are_not_independent_loci() {
+    let records = "r\t0\tchr1\t110\t30\t4M4S\t*\t0\t0\tAAAAAAAA\t*\tNH:i:1\nr\t2048\tchr1\t130\t30\t4S4M\t*\t0\t0\tAAAAAAAA\t*\tNH:i:1\n";
+    check(records, &["--multimapping", "loci"], "G1\t1\nG2\t0\n");
+    let bad = count(
+        records,
+        &["--multimapping", "loci", "--supplementary", "score"],
+    );
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("supplementary"));
+}

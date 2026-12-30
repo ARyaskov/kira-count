@@ -100,6 +100,14 @@ impl CountParams {
         if self.region.is_some() && self.unit != CountingUnit::Alignment {
             return Err(Error::Config("--region requires --unit alignment, because a region cannot guarantee that every mate or locus is present".to_string()));
         }
+        if self.filters.multimapping_policy == Some(crate::counting::MultimappingPolicy::Loci)
+            && !self.filters.skip_supplementary
+            && !self.filters.primary_only
+        {
+            return Err(Error::Config(
+                "locus weighting requires supplementary segments to be ignored".into(),
+            ));
+        }
         if self.threads == 0 {
             return Err(Error::Config("--threads must be at least 1".to_string()));
         }
