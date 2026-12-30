@@ -67,6 +67,9 @@ struct Cli {
     /// Maximum live bytes of temporary collation files per sample
     #[arg(long, global = true)]
     max_temporary_bytes: Option<u64>,
+    /// Maximum bytes for the temporary table or Matrix Market spool
+    #[arg(long, global = true)]
+    max_output_temporary_bytes: Option<u64>,
     /// Seed for deterministic multimapping picks
     #[arg(long, global = true, value_name = "N", default_value_t = 0)]
     seed: u64,
@@ -486,6 +489,7 @@ enum OutFormatArg {
 #[derive(Debug)]
 struct Globals {
     collation: crate::pairing::CollationLimits,
+    max_output_temporary_bytes: Option<u64>,
     threads: Option<usize>,
     memory_limit: u64,
     tmp_dir: Option<PathBuf>,
@@ -507,6 +511,7 @@ pub fn entry() -> Result<()> {
             max_bytes_per_template: cli.max_bytes_per_template,
             max_temporary_bytes: cli.max_temporary_bytes,
         },
+        max_output_temporary_bytes: cli.max_output_temporary_bytes,
         threads: cli.threads,
         memory_limit: parse_memory_limit(&cli.memory_limit)?,
         tmp_dir: cli.tmp_dir,
@@ -717,6 +722,7 @@ fn cmd_count(
             &args.count_options(),
             group,
             fractional,
+            globals.max_output_temporary_bytes,
         );
     }
     let order = if matches!(out_format, OutFormatArg::Mtx | OutFormatArg::MtxGz) {
@@ -731,6 +737,7 @@ fn cmd_count(
         fractional,
         order,
         false,
+        globals.max_output_temporary_bytes,
     )?;
     let write =
         |buffer: &mut dyn Write| emit_native(buffer, out_format, &run.feature_ids, &columns);
@@ -788,6 +795,7 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
         fractional,
         CohortOrder::Label,
         true,
+        globals.max_output_temporary_bytes,
     )?;
     let runtime = started.elapsed();
     let stats = merged_stats(&columns.stats);
@@ -1080,6 +1088,7 @@ fn cmd_htseq(
         fractional,
         CohortOrder::Label,
         false,
+        globals.max_output_temporary_bytes,
     )?;
     let write = |buffer: &mut dyn Write| columns.write_htseq(buffer, &run.feature_ids);
     match counts_output {
@@ -1224,6 +1233,7 @@ fn cmd_featurecounts(
         fractional,
         CohortOrder::Feature,
         false,
+        globals.max_output_temporary_bytes,
     )?;
     let rows = build_featurecounts_rows(&run.index, &run.records)?;
     let stats: Vec<_> = columns.stats.iter().collect();

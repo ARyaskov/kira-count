@@ -38,11 +38,20 @@ single-cell quantification, barcode correction or UMI deduplication.
 
 ## Cohort output
 
-Multi-sample CLI tables stage binary columns in a private directory under
-`--tmp-dir` or the system temporary directory. A bounded block transpose
-preserves row order. Allow eight bytes per cell for integer tables or
-sixteen for weighted tables on disk. Plain Matrix Market output stages
-nonzero coordinates. A single sample does not require a transpose spool.
+Multi-sample CLI tables buffer tiles of sample columns and stage them in
+row order for sequential reads during rendering. Allow eight bytes per
+cell for integer tables or sixteen for weighted tables on disk. The dense
+size is known when the annotation is loaded. Matrix Market output stages
+nonzero coordinates with a size that depends on the assigned values.
+Both intermediate files use a private directory under `--tmp-dir` or
+the system temporary directory.
+
+`--max-output-temporary-bytes` sets a byte limit for each CLI invocation's
+output spool. The dense check runs before opening alignments. Sparse
+exports check the serialized byte count during writing. This limit is
+independent of `--max-temporary-bytes` for read collation and excludes
+staged copies of final output files. Single-sample table and standalone
+Matrix Market outputs bypass the spool.
 The collecting library API `run_count` still returns all counters. Use
 `for_each_count_column` when retaining all sample vectors is unnecessary.
 

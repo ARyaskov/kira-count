@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::index::FeatureIndex;
 use crate::interval::{Interval, Strand, merge_segments};
 use crate::pipeline::{
-    CountOptions, CountParams, CountRun, GroupValueRequirement, for_each_count_column,
+    CountOptions, CountParams, CountRun, GroupValueRequirement, for_each_count_column_ready,
 };
 
 /// Delimited text table flavor for native output.
@@ -659,16 +659,175 @@ pub(crate) enum CohortOrder {
 
 enum CohortValues {
     Single(Box<Counter>),
-    /// One binary file containing complete columns. Transpose in bounded blocks.
+    /// One binary file containing consecutive row slabs.
     Table {
         stage: RunStage,
-        block_bytes: usize,
+        slab_rows: usize,
     },
     /// Sparse coordinates avoid a dense spool for Matrix Market export.
     Coordinates {
         stage: RunStage,
         nonzero: u64,
     },
+}
+
+fn output_spool_size(bytes: u64, limit: Option<u64>) -> io::Result<()> {
+    if let Some(limit) = limit
+        && bytes > limit
+    {
+        return Err(io::Error::other(format!(
+            "output spool requires {bytes} bytes, exceeding --max-output-temporary-bytes {limit}"
+        )));
+    }
+    Ok(())
+}
+
+fn dense_spool_bytes(rows: usize, samples: usize, cell: usize) -> Result<usize> {
+    samples
+        .checked_mul(cell)
+        .and_then(|row_bytes| row_bytes.checked_mul(rows))
+        .ok_or_else(|| Error::Config("table spool size overflow".into()))
+}
+
+struct CoordinateSpool {
+    writer: BufWriter<fs::File>,
+    limit: Option<u64>,
+    bytes: u64,
+}
+
+impl CoordinateSpool {
+    fn create(path: &Path, limit: Option<u64>) -> Result<Self> {
+        Ok(Self {
+            writer: BufWriter::new(fs::File::create_new(path)?),
+            limit,
+            bytes: 0,
+        })
+    }
+}
+
+impl Write for CoordinateSpool {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let end = self
+            .bytes
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::other("output spool size overflow"))?;
+        output_spool_size(end, self.limit)?;
+        let written = self.writer.write(buf)?;
+        self.bytes += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+/// Stores column tiles in row-slab order. Each slab keeps adjacent runs of
+/// values from the same sample. Writing several columns at once amortizes
+/// seeks, and the final renderer reads each slab with a sequential read.
+struct TableSpool {
+    writer: BufWriter<fs::File>,
+    slab_rows: usize,
+    tile_columns: usize,
+    column_bytes: usize,
+    samples: usize,
+    next_column: usize,
+    tile: Vec<u8>,
+}
+
+impl TableSpool {
+    fn create(
+        path: &Path,
+        rows: usize,
+        samples: usize,
+        fractional: bool,
+        block_bytes: usize,
+        limit: Option<u64>,
+    ) -> Result<Self> {
+        let cell = if fractional { 16 } else { 8 };
+        let bytes = dense_spool_bytes(rows, samples, cell)?;
+        output_spool_size(bytes as u64, limit)?;
+        let row_bytes = samples * cell;
+        let column_bytes = rows * cell;
+        let slab_rows = (block_bytes / row_bytes).max(1).min(rows.max(1));
+        let tile_columns = (block_bytes / column_bytes.max(1)).max(1).min(samples);
+        Ok(Self {
+            writer: BufWriter::new(fs::File::create_new(path)?),
+            slab_rows,
+            tile_columns,
+            column_bytes,
+            samples,
+            next_column: 0,
+            tile: if tile_columns > 1 {
+                Vec::with_capacity(column_bytes * tile_columns)
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
+    fn append(&mut self, counter: &Counter, order: &[usize], fractional: bool) -> Result<()> {
+        let cell = if fractional { 16 } else { 8 };
+        if self.tile_columns == 1 {
+            // A complete column need not fit the tile memory budget.
+            for (chunk, rows) in order.chunks(self.slab_rows).enumerate() {
+                let start = chunk * self.slab_rows * self.samples;
+                let offset = (start + self.next_column * rows.len()) * cell;
+                self.writer.seek(SeekFrom::Start(offset as u64))?;
+                write_binary_column(&mut self.writer, counter, rows, fractional)?;
+            }
+            self.next_column += 1;
+            return Ok(());
+        }
+
+        write_binary_column(&mut self.tile, counter, order, fractional)?;
+        self.next_column += 1;
+        let full = self.next_column.is_multiple_of(self.tile_columns);
+        if full || self.next_column == self.samples {
+            let columns = if full {
+                self.tile_columns
+            } else {
+                self.next_column % self.tile_columns
+            };
+            let first = self.next_column - columns;
+            for (chunk, rows) in order.chunks(self.slab_rows).enumerate() {
+                let slab_start = chunk * self.slab_rows * cell;
+                let slab_bytes = rows.len() * cell;
+                let offset = slab_start * self.samples + first * slab_bytes;
+                self.writer.seek(SeekFrom::Start(offset as u64))?;
+                for column in self.tile.chunks_exact(self.column_bytes) {
+                    self.writer
+                        .write_all(&column[slab_start..slab_start + slab_bytes])?;
+                }
+            }
+            self.tile.clear();
+        }
+        Ok(())
+    }
+}
+
+fn write_binary_column(
+    file: &mut dyn Write,
+    counter: &Counter,
+    rows: &[usize],
+    fractional: bool,
+) -> Result<()> {
+    for &row in rows {
+        let integer = counter.integer[row];
+        if fractional {
+            let part = counter.fractional.get(row).copied().unwrap_or(0);
+            file.write_all(&(i128::from(integer) * SCALE + part).to_le_bytes())?;
+        } else {
+            file.write_all(&integer.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn output_scratch(directory: Option<&Path>) -> Result<RunStage> {
+    let dir = directory.map_or_else(std::env::temp_dir, Path::to_owned);
+    fs::create_dir_all(&dir)?;
+    RunStage::create(&dir)
 }
 
 /// A counted cohort with at most one retained per-feature counter.
@@ -690,6 +849,7 @@ pub(crate) fn collect_count_columns(
     fractional: bool,
     order: CohortOrder,
     with_qc: bool,
+    spool_limit: Option<u64>,
 ) -> Result<(CountRun, CountColumns)> {
     let names: Vec<_> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let mut stats = Vec::with_capacity(names.len());
@@ -699,66 +859,85 @@ pub(crate) fn collect_count_columns(
     let mut row_order = Vec::new();
     let mut nonzero = 0;
     let mut single = None;
-    let scratch = if names.len() > 1 {
-        let dir = params.tmp_dir.clone().unwrap_or_else(std::env::temp_dir);
-        fs::create_dir_all(&dir)?;
-        Some(RunStage::create(&dir)?)
-    } else {
-        None
-    };
-    let mut spool = scratch
-        .as_ref()
-        .map(|stage| fs::File::create_new(stage.path.join("columns")).map(BufWriter::new))
+    let scratch = (names.len() > 1)
+        .then(|| output_scratch(params.tmp_dir.as_deref()))
         .transpose()?;
-    let run = for_each_count_column(params, options, group, |input, index, counter| {
-        if stats.is_empty() {
-            if order == CohortOrder::Matrix {
-                validate_labels(&index.feature_ids, &names)?;
-            }
-            row_order.extend(0..index.n_features());
-            if order == CohortOrder::Label {
-                row_order.sort_unstable_by_key(|&i| &index.feature_ids[i]);
-            }
-        }
-        validate_table_counters(row_order.len(), &[&counter])?;
-        if with_qc {
-            qc.push(sample_qc(&input.name, &counter));
-            assigned_weight += counter.total_assigned();
-        }
-        special.push(HTSEQ_SPECIAL.map(|name| counter.special.get(name).copied().unwrap_or(0)));
-        if let Some(spool) = &mut spool {
-            if order == CohortOrder::Matrix {
-                nonzero += write_coordinates(spool, &counter, stats.len() + 1, fractional)?;
-            } else {
-                for &row in &row_order {
-                    let integer = counter.integer[row];
-                    if fractional {
-                        let part = counter.fractional.get(row).copied().unwrap_or(0);
-                        spool.write_all(&(i128::from(integer) * SCALE + part).to_le_bytes())?;
-                    } else {
-                        spool.write_all(&integer.to_le_bytes())?;
-                    }
-                }
-            }
-            stats.push(counter.stats);
-        } else {
-            stats.push(counter.stats.clone());
-            single = Some(counter);
+    let mut coords = scratch
+        .as_ref()
+        .filter(|_| order == CohortOrder::Matrix)
+        .map(|stage| CoordinateSpool::create(&stage.path.join("columns"), spool_limit))
+        .transpose()?;
+    let mut table = None;
+    let preflight = |index: &FeatureIndex| {
+        if scratch.is_some() && order != CohortOrder::Matrix {
+            let cell = if fractional { 16 } else { 8 };
+            let bytes = dense_spool_bytes(index.n_features(), names.len(), cell)?;
+            output_spool_size(bytes as u64, spool_limit)?;
         }
         Ok(())
-    })?;
-    if let Some(mut spool) = spool {
+    };
+    let run = for_each_count_column_ready(
+        params,
+        options,
+        group,
+        preflight,
+        |input, index, counter| {
+            if stats.is_empty() {
+                if order == CohortOrder::Matrix {
+                    validate_labels(&index.feature_ids, &names)?;
+                }
+                row_order.extend(0..index.n_features());
+                if order == CohortOrder::Label {
+                    row_order.sort_unstable_by_key(|&i| &index.feature_ids[i]);
+                }
+                if let Some(stage) = &scratch
+                    && order != CohortOrder::Matrix
+                {
+                    table = Some(TableSpool::create(
+                        &stage.path.join("columns"),
+                        row_order.len(),
+                        names.len(),
+                        fractional,
+                        params.memory_limit.min(8 << 20) as usize,
+                        spool_limit,
+                    )?);
+                }
+            }
+            validate_table_counters(row_order.len(), &[&counter])?;
+            if with_qc {
+                qc.push(sample_qc(&input.name, &counter));
+                assigned_weight += counter.total_assigned();
+            }
+            special.push(HTSEQ_SPECIAL.map(|name| counter.special.get(name).copied().unwrap_or(0)));
+            if let Some(spool) = &mut coords {
+                nonzero += write_coordinates(spool, &counter, stats.len() + 1, fractional)?;
+                stats.push(counter.stats);
+            } else if let Some(spool) = &mut table {
+                spool.append(&counter, &row_order, fractional)?;
+                stats.push(counter.stats);
+            } else {
+                stats.push(counter.stats.clone());
+                single = Some(counter);
+            }
+            Ok(())
+        },
+    )?;
+    if let Some(mut spool) = coords {
         spool.flush()?;
     }
+    let slab_rows = match table {
+        Some(mut spool) => {
+            spool.writer.flush()?;
+            spool.slab_rows
+        }
+        None => 0,
+    };
     let values = match (single, scratch) {
         (Some(counter), None) => CohortValues::Single(Box::new(counter)),
         (None, Some(stage)) if order == CohortOrder::Matrix => {
             CohortValues::Coordinates { stage, nonzero }
         }
-        (None, Some(stage)) => CohortValues::Table {
-            stage,
-            block_bytes: usize::try_from(params.memory_limit.min(8 << 20)).unwrap_or(8 << 20),
-        },
+        (None, Some(stage)) => CohortValues::Table { stage, slab_rows },
         _ => {
             return Err(Error::Config(
                 "count run did not produce the expected columns".into(),
@@ -910,35 +1089,24 @@ impl CountColumns {
         separator: char,
         mut prefix: impl FnMut(&mut dyn Write, usize) -> Result<()>,
     ) -> Result<()> {
-        let CohortValues::Table { stage, block_bytes } = &self.values else {
+        let CohortValues::Table { stage, slab_rows } = &self.values else {
             return Err(Error::Config("table columns were not spooled".into()));
         };
         let cell_bytes = if self.fractional { 16 } else { 8 };
         let row_bytes = cell_bytes * self.names.len();
-        let rows = (block_bytes / row_bytes).max(1).min(self.order.len());
-        if rows == 0 {
+        if self.order.is_empty() {
             return Ok(());
         }
         let mut file = fs::File::open(stage.path.join("columns"))?;
-        let mut block = vec![0; row_bytes * rows];
-        let mut column = vec![0; cell_bytes * rows];
-        for (chunk, order) in self.order.chunks(rows).enumerate() {
-            let column = &mut column[..order.len() * cell_bytes];
-            for sample in 0..self.names.len() {
-                let offset = (sample as u128 * self.order.len() as u128 + (chunk * rows) as u128)
-                    * cell_bytes as u128;
-                file.seek(SeekFrom::Start(u64::try_from(offset).map_err(|_| {
-                    Error::Config("table spool offset exceeds u64".into())
-                })?))?;
-                file.read_exact(column)?;
-                for (row, value) in column.chunks_exact(cell_bytes).enumerate() {
-                    let destination = row * row_bytes + sample * cell_bytes;
-                    block[destination..destination + cell_bytes].copy_from_slice(value);
-                }
-            }
-            for (&row, data) in order.iter().zip(block.chunks_exact(row_bytes)) {
+        let mut block = vec![0; row_bytes * slab_rows];
+        for order in self.order.chunks(*slab_rows) {
+            let data = &mut block[..row_bytes * order.len()];
+            file.read_exact(data)?;
+            for (index, &row) in order.iter().enumerate() {
                 prefix(w, row)?;
-                for value in data.chunks_exact(cell_bytes) {
+                for column in data.chunks_exact(order.len() * cell_bytes) {
+                    let start = index * cell_bytes;
+                    let value = &column[start..start + cell_bytes];
                     if self.fractional {
                         let value = i128::from_le_bytes(value.try_into().expect("16-byte count"));
                         write!(w, "{separator}{}", fmt_fixed(value))?;
@@ -1009,11 +1177,13 @@ pub(crate) fn stream_bulk_bundle(
     options: &crate::pipeline::CountOptions,
     group: crate::pipeline::GroupValueRequirement,
     fractional: bool,
+    spool_limit: Option<u64>,
 ) -> Result<()> {
     publish_matrix_bundle(dir, |stage| {
         let mut qc = BufWriter::new(fs::File::create_new(stage.join("sample_qc.jsonl"))?);
-        let coords = stage.join("coordinates.tmp");
-        let mut out = BufWriter::new(fs::File::create_new(&coords)?);
+        let scratch = output_scratch(params.tmp_dir.as_deref())?;
+        let coords = scratch.path.join("coordinates");
+        let mut out = CoordinateSpool::create(&coords, spool_limit)?;
         let mut samples = Vec::with_capacity(params.inputs.len());
         let mut nnz = 0u64;
         let run = crate::pipeline::for_each_count_column(
@@ -1045,7 +1215,7 @@ pub(crate) fn stream_bulk_bundle(
             io::copy(&mut fs::File::open(&coords)?, w)?;
             Ok(())
         })?;
-        fs::remove_file(coords)?;
+        drop(scratch);
         qc.flush()?;
         let mut settings = run.settings(params, options)?;
         settings["source_unit"] = run.count_units(fractional).1.into();
@@ -1511,18 +1681,21 @@ mod tests {
     #[test]
     fn table_transpose_reads_multiple_blocks_and_preserves_integer_precision() {
         let stage = RunStage::create(&std::env::temp_dir()).unwrap();
-        let counts = [u64::MAX, 0, 2, 3, 4, 5];
-        let bytes = counts
-            .into_iter()
-            .flat_map(u64::to_le_bytes)
-            .collect::<Vec<_>>();
-        fs::write(stage.path.join("columns"), bytes).unwrap();
+        let order = vec![2, 0, 1];
+        let mut spool =
+            TableSpool::create(&stage.path.join("columns"), 3, 2, false, 32, Some(48)).unwrap();
+        for counts in [[0, 2, u64::MAX], [4, 5, 3]] {
+            let mut counter = Counter::new(3);
+            counter.integer.copy_from_slice(&counts);
+            spool.append(&counter, &order, false).unwrap();
+        }
+        spool.writer.flush().unwrap();
         let columns = CountColumns {
             values: CohortValues::Table {
                 stage,
-                block_bytes: 32,
+                slab_rows: spool.slab_rows,
             },
-            order: vec![2, 0, 1],
+            order,
             names: vec!["first".into(), "second".into()],
             fractional: false,
             stats: Vec::new(),

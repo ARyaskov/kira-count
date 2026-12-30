@@ -590,6 +590,16 @@ pub fn for_each_count_column(
     params: &CountParams,
     options: &CountOptions,
     group_requirement: GroupValueRequirement,
+    consume: impl FnMut(&CountInput, &FeatureIndex, Counter) -> Result<()>,
+) -> Result<CountRun> {
+    for_each_count_column_ready(params, options, group_requirement, |_| Ok(()), consume)
+}
+
+pub(crate) fn for_each_count_column_ready(
+    params: &CountParams,
+    options: &CountOptions,
+    group_requirement: GroupValueRequirement,
+    ready: impl FnOnce(&FeatureIndex) -> Result<()>,
     mut consume: impl FnMut(&CountInput, &FeatureIndex, Counter) -> Result<()>,
 ) -> Result<CountRun> {
     let CountOptions {
@@ -636,6 +646,7 @@ pub fn for_each_count_column(
         Vec::new()
     };
     let index = Arc::new(index);
+    ready(&index)?;
     if params.verbose {
         progress(params, format!("resolved counting config: {config:?}"));
     }

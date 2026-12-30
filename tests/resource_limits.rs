@@ -134,3 +134,136 @@ fn byte_budget_allows_large_groups_to_make_progress() {
     assert!(result.status.success(), "{result:?}");
     assert_eq!(result.stdout, b"G1\t2\nG2\t2\n");
 }
+
+#[test]
+fn dense_spool_tiles_preserve_counts_and_preflight_exact_size() {
+    let scratch = Scratch::new("dense-spool");
+    let mut args = vec![
+        "count".to_owned(),
+        "--annotation".to_owned(),
+        "genes.gtf".to_owned(),
+        "--unit".to_owned(),
+        "alignment".to_owned(),
+        "--tmp-dir".to_owned(),
+        "tmp".to_owned(),
+        "--memory-limit".to_owned(),
+        "400".to_owned(),
+    ];
+    let mut gtf = String::new();
+    for row in 0..21 {
+        let start = 1 + row * 5;
+        gtf.push_str(&format!(
+            "chr1\ts\texon\t{start}\t{}\t.\t+\t.\tgene_id \"G{row:02}\";\n",
+            start + 3,
+        ));
+    }
+    fs::write(scratch.0.join("genes.gtf"), gtf).unwrap();
+    for sample in 0..5 {
+        args.push("--bam".into());
+        args.push(format!("s{sample}.sam"));
+    }
+    let run = |quota| {
+        Command::new(env!("CARGO_BIN_EXE_kira-count"))
+            .current_dir(&scratch.0)
+            .args(&args)
+            .arg("--max-output-temporary-bytes")
+            .arg(quota)
+            .output()
+            .unwrap()
+    };
+
+    // Alignments are still absent. The dense size check must fail first.
+    let over = run("839");
+    assert!(!over.status.success(), "{over:?}");
+    assert!(
+        String::from_utf8_lossy(&over.stderr).contains("output spool requires 840 bytes"),
+        "{over:?}"
+    );
+    assert!(over.stdout.is_empty());
+    assert_eq!(fs::read_dir(scratch.0.join("tmp")).unwrap().count(), 0);
+
+    let mut expected = String::from("feature\ts0.sam\ts1.sam\ts2.sam\ts3.sam\ts4.sam\n");
+    for row in 0..21 {
+        expected.push_str(&format!("G{row:02}"));
+        for sample in 0..5 {
+            expected.push_str(&format!("\t{}", (row + 2 * sample) % 5));
+        }
+        expected.push('\n');
+    }
+    for sample in 0..5 {
+        let mut sam = String::from("@SQ\tSN:chr1\tLN:110\n");
+        for row in 0..21 {
+            for read in 0..(row + 2 * sample) % 5 {
+                sam.push_str(&format!(
+                    "r{row}_{read}\t0\tchr1\t{}\t60\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n",
+                    1 + row * 5
+                ));
+            }
+        }
+        fs::write(scratch.0.join(format!("s{sample}.sam")), sam).unwrap();
+    }
+    let exact = run("840");
+    assert!(exact.status.success(), "{exact:?}");
+    assert_eq!(exact.stdout, expected.as_bytes());
+    assert_eq!(fs::read_dir(scratch.0.join("tmp")).unwrap().count(), 0);
+}
+
+#[test]
+fn bundle_spool_uses_scratch_directory_and_cleans_up_after_quota_error() {
+    let scratch = Scratch::new("coordinate-spool");
+    fs::write(
+        scratch.0.join("genes.gtf"),
+        "chr1\ts\texon\t1\t10\t.\t+\t.\tgene_id \"G\";\n",
+    )
+    .unwrap();
+    fs::write(
+        scratch.0.join("reads.sam"),
+        concat!(
+            "@SQ\tSN:chr1\tLN:100\n",
+            "a\t0\tchr1\t1\t60\t4M\t*\t0\t0\tAAAA\tIIII\tNH:i:1\n",
+        ),
+    )
+    .unwrap();
+    let run = |dir, quota| {
+        Command::new(env!("CARGO_BIN_EXE_kira-count"))
+            .current_dir(&scratch.0)
+            .args([
+                "count",
+                "--bam",
+                "reads.sam",
+                "--annotation",
+                "genes.gtf",
+                "--unit",
+                "alignment",
+                "--out-format",
+                "mtx-bundle",
+                "--output",
+                "bundle",
+                "--tmp-dir",
+                dir,
+                "--max-output-temporary-bytes",
+                quota,
+            ])
+            .output()
+            .unwrap()
+    };
+    // Alignment mode does not spill grouping data. This failure therefore
+    // exercises acquisition of the bundle's scratch directory.
+    let invalid_directory = run("reads.sam", "6");
+    assert!(!invalid_directory.status.success(), "{invalid_directory:?}");
+    assert!(!scratch.0.join("bundle").exists());
+
+    let over = run("tmp", "5");
+    assert!(!over.status.success(), "{over:?}");
+    assert!(
+        String::from_utf8_lossy(&over.stderr).contains("--max-output-temporary-bytes"),
+        "{over:?}"
+    );
+    assert!(!scratch.0.join("bundle").exists());
+    assert_eq!(fs::read_dir(scratch.0.join("tmp")).unwrap().count(), 0);
+
+    let exact = run("tmp", "6");
+    assert!(exact.status.success(), "{exact:?}");
+    assert!(scratch.0.join("bundle/matrix.mtx.gz").is_file());
+    assert_eq!(fs::read_dir(scratch.0.join("tmp")).unwrap().count(), 0);
+}
