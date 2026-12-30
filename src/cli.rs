@@ -363,7 +363,7 @@ struct CountArgs {
     #[arg(long, value_enum)]
     assignment: Option<FeatureAssignmentPolicy>,
     /// Policy for an alignment with no NH tag.
-    #[arg(long, value_enum, default_value_t = MissingNhPolicy::Include)]
+    #[arg(long, value_enum, default_value_t = MissingNhPolicy::Detect)]
     missing_nh: MissingNhPolicy,
     /// Secondary alignment policy (overrides --skip-secondary).
     #[arg(long, value_enum)]

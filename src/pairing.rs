@@ -548,6 +548,20 @@ pub(crate) fn assemble_units(fragment: Fragment, config: &CountingConfig) -> Res
             .push(record);
     }
     for (_, records) in buckets {
+        // A secondary alignment is direct evidence of multiple mappings,
+        // even when the producer did not report a numerical multiplicity.
+        // Keep the evidence in the template until eligibility is known.
+        if config.filters.missing_nh == MissingNhPolicy::Detect
+            && crate::counting::mapping_rejected(config)
+            && records.iter().any(|r| r.nh.is_none())
+            && records.iter().any(|r| SamFlags(r.flag).secondary())
+        {
+            units.push(Fragment {
+                qname: qname.clone(),
+                records,
+            });
+            continue;
+        }
         let split_loci = config.filters.multimapping_policy.is_some()
             || config.nonunique != NonUnique::None
             || records

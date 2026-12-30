@@ -467,6 +467,15 @@ pub fn run_count_with_group_requirement(
             }
             Err(error) => return Err(error),
         };
+        if counter.stats.observed_multimapping > 0 {
+            progress(
+                params,
+                format!(
+                    "warning: {} units have secondary alignments without complete NH evidence",
+                    counter.stats.observed_multimapping
+                ),
+            );
+        }
         if counter.stats.unknown_chromosome > 0 {
             progress(
                 params,

@@ -111,6 +111,8 @@ pub enum FeatureAssignmentPolicy {
 /// Behavior when an eligible alignment lacks an NH tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum MissingNhPolicy {
+    /// Reject observed alternative mappings under the native unique-only policy.
+    Detect,
     #[default]
     Include,
     Exclude,
@@ -306,6 +308,8 @@ pub struct Stats {
     pub multimapping: u64,
     /// Units with at least one record lacking NH.
     pub missing_nh: u64,
+    /// Units with explicit alternative mapping evidence and missing NH.
+    pub observed_multimapping: u64,
     /// Units with records on references absent from the header.
     pub unknown_chromosome: u64,
     /// Non-fatal diagnostics.
@@ -334,6 +338,7 @@ impl Stats {
         self.overlap_length += other.overlap_length;
         self.multimapping += other.multimapping;
         self.missing_nh += other.missing_nh;
+        self.observed_multimapping += other.observed_multimapping;
         self.unknown_chromosome += other.unknown_chromosome;
         self.warnings.extend(other.warnings.iter().cloned());
     }
@@ -605,10 +610,19 @@ pub(crate) fn assign_with_scratch(
         }
         nh_max = kept.iter().filter_map(|r| r.nh).max();
         any_missing_nh = kept.iter().any(|r| r.nh.is_none());
-        multimapping = nh_max.is_some_and(|n| n > 1);
+        let observed_multiple = any_missing_nh
+            && filters.missing_nh == MissingNhPolicy::Detect
+            && kept.iter().any(|r| SamFlags(r.flag).secondary());
+        multimapping = nh_max.is_some_and(|n| n > 1) || observed_multiple;
         if any_missing_nh {
             stats.missing_nh += 1;
         }
+        if observed_multiple && stats.observed_multimapping == 0 {
+            stats
+                .warnings
+                .push("Secondary alignment observed without complete NH evidence".into());
+        }
+        stats.observed_multimapping += u64::from(observed_multiple);
         if multimapping {
             stats.multimapping += 1;
             // Real featureCounts detects NH>1 alignments before feature
@@ -1152,7 +1166,7 @@ pub(crate) fn cross_reference_pair(records: &[&AlignmentRecord]) -> bool {
         .is_some_and(|first| mapped.any(|other| other != first))
 }
 
-fn mapping_rejected(cfg: &CountingConfig) -> bool {
+pub(crate) fn mapping_rejected(cfg: &CountingConfig) -> bool {
     cfg.filters
         .multimapping_policy
         .map_or(cfg.nonunique == NonUnique::None, |policy| {
