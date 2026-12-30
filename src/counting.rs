@@ -453,6 +453,7 @@ impl CountingConfig {
 pub(crate) struct AssignmentScratch {
     references: Vec<Option<u32>>,
     candidates: Vec<u32>,
+    blocks: Vec<Interval>,
 }
 
 impl AssignmentScratch {
@@ -464,6 +465,7 @@ impl AssignmentScratch {
                 .map(|name| index.chr_id(name))
                 .collect(),
             candidates: Vec::new(),
+            blocks: Vec::new(),
         }
     }
 }
@@ -774,6 +776,15 @@ fn overlap_candidates(
         && !filters.assign_to_all
         && !filters.largest_overlap
         && kept.len() > 1;
+    // Without length-dependent filters the union is just a set of IDs.
+    // Reuse the worker buffers and skip segment merging and length scans.
+    let simple_union = cfg.mode == OverlapMode::Union
+        && !mate_votes
+        && !filters.largest_overlap
+        && filters.min_overlap_bases <= 1
+        && filters.min_feature_overlap_fraction == 0.0
+        && filters.min_read_overlap_fraction == 0.0;
+    scratch.candidates.clear();
     let mut blocks_by_chr: BTreeMap<(u32, bool), Vec<Interval>> = BTreeMap::new();
     let mut unknown_ref = false;
     let mut unannotated_blocks = false;
@@ -809,6 +820,28 @@ fn overlap_candidates(
         // chromosome present in the header but absent from the annotation
         // contributes no features.
         if let Some(chr_id) = scratch.references.get(ref_id as usize).copied().flatten() {
+            if simple_union {
+                if let Err(message) = cigar.aligned_blocks_into(pos, &mut scratch.blocks) {
+                    stats.warnings.push(format!("read `{qname}`: {message}"));
+                    continue;
+                }
+                for block in &scratch.blocks {
+                    index.visit_overlaps(chr_id, block, |fid, _| {
+                        let strand = index.feature_strands[fid as usize];
+                        if cfg.strandedness == Strandedness::Unstranded
+                            || if strand_blocks {
+                                orientation_ok(record, strand, cfg.strandedness)
+                            } else {
+                                kept.iter()
+                                    .all(|r| orientation_ok(r, strand, cfg.strandedness))
+                            }
+                        {
+                            scratch.candidates.push(fid);
+                        }
+                    });
+                }
+                continue;
+            }
             match cigar.aligned_blocks(pos) {
                 // A CIGAR without reference-covering ops (only S/I/H/P)
                 // aligns zero reference bases; an empty entry would later
@@ -842,6 +875,11 @@ fn overlap_candidates(
                 .warnings
                 .push("reference name missing from SAM dictionary or annotation".into());
         }
+    }
+    if simple_union {
+        scratch.candidates.sort_unstable();
+        scratch.candidates.dedup();
+        return scratch.candidates.iter().map(|&fid| (fid, 1)).collect();
     }
     if blocks_by_chr.is_empty()
         || (cfg.mode == OverlapMode::IntersectionStrict && unannotated_blocks)

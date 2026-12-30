@@ -196,6 +196,16 @@ impl Cigar {
     /// the reference position without coverage.
     pub fn aligned_blocks(&self, ref_start: u64) -> Result<Vec<Interval>> {
         let mut blocks = Vec::new();
+        self.aligned_blocks_into(ref_start, &mut blocks)?;
+        Ok(blocks)
+    }
+
+    pub(crate) fn aligned_blocks_into(
+        &self,
+        ref_start: u64,
+        blocks: &mut Vec<Interval>,
+    ) -> Result<()> {
+        blocks.clear();
         let mut open: Option<(u64, u64)> = None;
         let mut pos = ref_start;
         for &(op, length) in &self.0 {
@@ -232,7 +242,7 @@ impl Cigar {
         if let Some(block) = open.take() {
             blocks.push(Interval::new(block.0, block.1)?);
         }
-        Ok(blocks)
+        Ok(())
     }
 
     /// Splice junctions in 0-based half-open coordinates: `donor` is the
@@ -417,4 +427,22 @@ mod tests {
         assert_eq!(cigar.covered_bases().expect("covered"), 10_000);
         cigar.validate().expect("valid");
     }
+}
+
+#[test]
+fn reused_blocks_do_not_leak_across_spliced_reads_or_overflow() {
+    let cigar = Cigar::parse_sam("5M10N3M").unwrap();
+    let mut blocks = Vec::new();
+    cigar.aligned_blocks_into(10, &mut blocks).unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert!(
+        cigar
+            .aligned_blocks_into(u64::MAX - 6, &mut blocks)
+            .is_err()
+    );
+    Cigar::parse_sam("4M")
+        .unwrap()
+        .aligned_blocks_into(100, &mut blocks)
+        .unwrap();
+    assert_eq!(blocks, [Interval::new(100, 104).unwrap()]);
 }
