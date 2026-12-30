@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add observed-locus tags and verified reference identities to collated SAM."""
+"""Add observed-locus tags and verify existing SAM reference identities."""
 
 import argparse
 import hashlib
@@ -146,10 +146,11 @@ def process_group(lines, references):
     return ["\t".join(record["fields"]) + "\n" for record in records]
 
 
-def convert(source, destination, fasta):
+def convert(source, destination, fasta, *, require_m5=False):
     references = fasta_dictionary(fasta)
     seen_refs = set()
     seen_names = set()
+    missing_m5 = 0
     group = []
     current = None
     body_started = False
@@ -175,7 +176,9 @@ def convert(source, destination, fasta):
                     if "M5" in attrs and attrs["M5"].lower() != digest:
                         fail(f"@SQ M5 mismatch for {name}")
                     if "M5" not in attrs:
-                        fields.append(f"M5:{digest}")
+                        if require_m5:
+                            fail(f"missing producer @SQ M5 for {name}")
+                        missing_m5 += 1
                     seen_refs.add(name)
                     line = "\t".join(fields) + "\n"
                 out.write(line)
@@ -197,6 +200,7 @@ def convert(source, destination, fasta):
             fail("SAM and FASTA reference dictionaries differ")
         if group:
             out.writelines(process_group(group, seen_refs))
+    return missing_m5
 
 
 def main():
@@ -206,6 +210,8 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--observed-alignments", required=True, action="store_true",
                         help="acknowledge NH counts emitted alignments, not undiscovered loci")
+    parser.add_argument("--require-m5", action="store_true",
+                        help="require an existing checksum for every SAM reference")
     args = parser.parse_args()
     if args.output.exists() or args.output.is_symlink():
         parser.error("output must not already exist")
@@ -215,8 +221,11 @@ def main():
     try:
         fd, temp = tempfile.mkstemp(prefix=".aligner-profile-", dir=args.output.parent)
         os.close(fd)
-        convert(args.input, temp, args.fasta)
+        missing_m5 = convert(args.input, temp, args.fasta, require_m5=args.require_m5)
         os.link(temp, args.output)
+        if missing_m5:
+            print(f"aligner profile: {missing_m5} reference(s) lack M5 and remain unverified",
+                  file=sys.stderr)
     except (OSError, UnicodeError, ValueError) as error:
         print(f"aligner profile: {error}", file=sys.stderr)
         return 1

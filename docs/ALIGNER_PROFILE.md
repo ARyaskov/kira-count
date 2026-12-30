@@ -1,14 +1,14 @@
 # Optional alignment profile for counting
 
 This adapter prepares name-collated SAM from `kira-ls-aligner` for counting
-policies that need `NH` and `HI`, and verifies the reference sequence identities
-used by CRAM. It does not alter the aligner or change its default output.
+policies that need `NH` and `HI`. It checks any producer-supplied reference
+checksums against the supplied FASTA.
 
 ```sh
 kira_ls_aligner mem --index ref.kiraidx -a ref.fa reads.fastq -o alignments.sam
 python3 scripts/interop/aligner_profile.py \
   --fasta ref.fa --input alignments.sam --output profiled.sam \
-  --observed-alignments
+  --observed-alignments --require-m5
 kira-count count --bam profiled.sam --annotation genes.gtf \
   --unit alignment --multimapping loci
 ```
@@ -24,9 +24,15 @@ records. The adapter fails on a repeated noncontiguous QNAME.
 
 The FASTA and SAM dictionaries must contain the same unique reference names
 and lengths. FASTA sequence bytes are uppercased and whitespace removed before
-MD5 calculation. Existing `M5` values must agree. Missing values are added to
-the corresponding `@SQ` records. The complete QNAME set is retained in memory
-to validate collation, and one template is buffered at a time.
+MD5 calculation. Existing `M5` values must agree and are preserved. The adapter
+reports checksums missing from older SAM files and leaves them absent.
+`--require-m5` rejects any missing checksum. Matching names and lengths alone
+provide dictionary coverage, with no evidence that the original alignments
+used those sequence bases. When the aligner emits M5, it hashes the actual
+indexed bases or the reference used by the in-memory alignment.
+
+The complete QNAME set is retained in memory to validate collation, and one
+template is buffered at a time.
 
 Alternative single-end records receive consecutive `HI` values. For paired
 records, the adapter requires a unique reciprocal reference, position, mate
@@ -47,5 +53,5 @@ Run the dependency-free checks with `python3 -B -m unittest discover -s
 scripts/interop -p 'test_aligner_profile.py'`. An additional integration test
 requires `pysam` and environment variables `KIRA_ALIGNER_BIN` and
 `KIRA_COUNT_BIN` pointing to built executables. It runs the aligner and adapter,
-serializes the result as SAM, BAM and CRAM, and checks the named gene count
-through each input path.
+rejects a same-length FASTA with one changed base, and checks exact placements
+and named gene counts through the SAM, BAM and CRAM paths.
