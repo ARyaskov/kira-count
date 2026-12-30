@@ -533,9 +533,15 @@ fn split_partition(
             first_name.unwrap_or_default()
         )));
     }
+    drop(input);
+    let mut closed = Vec::new();
     for (child, mut writer, bytes, decoded) in writers.into_iter().flatten() {
         writer.flush()?;
-        drop(writer);
+        closed.push((child, bytes, decoded));
+    }
+    // Finish every sibling before opening the next level of partitions.
+    // Descriptor usage stays bounded by a single level.
+    for (child, bytes, decoded) in closed {
         if bytes > max_buffer as u64 || (estimate_decoded && distinct_name && decoded > max_buffer)
         {
             if shift >= 60 {
