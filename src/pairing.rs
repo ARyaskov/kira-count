@@ -599,103 +599,125 @@ pub struct FragmentSource {
     records_emitted: u64,
 }
 
-/// Resolve a missing hit index only within a read group, for opposite ends
-/// whose reference and position fields point back to each other.
+type LocusPosition = (u32, u64);
+type PairedCoordinates = (Option<LocusPosition>, Option<LocusPosition>);
+
+fn paired_coordinates(record: &AlignmentRecord) -> Option<PairedCoordinates> {
+    let flags = SamFlags(record.flag);
+    if !flags.paired() || flags.read1() == flags.read2() {
+        return None;
+    }
+    let here = Some(record.ref_id.zip(record.pos)?);
+    let mate = if flags.mate_unmapped() {
+        None
+    } else {
+        Some(record.mate_ref_id.zip(record.mate_pos)?)
+    };
+    Some(if flags.read1() {
+        (here, mate)
+    } else {
+        (mate, here)
+    })
+}
+
+/// Resolve and validate mate hit indices within the set of eligible evidence.
 fn reconcile_hits(
     records: &mut [AlignmentRecord],
     plan: crate::counting::CountingPlan<'_>,
 ) -> Result<()> {
-    let eligible = |r: &AlignmentRecord| {
+    let paired = |r: &AlignmentRecord| {
         let f = SamFlags(r.flag);
-        f.paired() && !f.mate_unmapped() && f.read1() != f.read2() && plan.needs_locus(r)
+        f.paired() && f.read1() != f.read2() && plan.needs_locus(r)
     };
-    // Older paired libraries may report NH but neither HI nor 0x100.
-    // Use oriented mate coordinates as a local key only when no eligible
-    // record has an explicit index. Strict locus mode requires producer HI.
-    if !plan.strict_loci
-        && records.len() > 1
-        && records
-            .iter()
-            .any(|r| SamFlags(r.flag).paired() && r.nh.is_some_and(|n| n > 1))
-        && records.iter().all(|r| r.hi.is_none())
-    {
+    let explicit_hits = records.iter().any(|r| paired(r) && r.hi.is_some());
+    if !explicit_hits {
+        // Older producers report NH without HI or the secondary flag.
+        // Non-strict profiles may infer keys from oriented mate positions.
+        if plan.strict_loci
+            || records.len() < 2
+            || !records
+                .iter()
+                .any(|r| paired(r) && r.nh.is_some_and(|n| n > 1))
+        {
+            return Ok(());
+        }
+        let reserved: HashSet<_> = records.iter().filter_map(|r| r.hi).collect();
         let mut coordinates = BTreeMap::new();
-        for r in records.iter_mut().filter(|r| plan.needs_locus(r)) {
-            let flags = SamFlags(r.flag);
-            if !flags.paired() || flags.read1() == flags.read2() {
+        let mut candidate = 0u32;
+        for record in records.iter_mut().filter(|r| paired(r)) {
+            let Some(key) = paired_coordinates(record) else {
                 continue;
-            }
-            let here = r.ref_id.zip(r.pos);
-            let mate = if flags.mate_unmapped() {
-                None
-            } else {
-                r.mate_ref_id.zip(r.mate_pos)
             };
-            if here.is_none() || (!flags.mate_unmapped() && mate.is_none()) {
-                continue;
-            }
-            let key = if flags.read1() {
-                (here, mate)
-            } else {
-                (mate, here)
+            let hi = match coordinates.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    loop {
+                        candidate = candidate
+                            .checked_add(1)
+                            .ok_or_else(|| Error::Format("too many candidate loci".into()))?;
+                        if !reserved.contains(&candidate) {
+                            break;
+                        }
+                    }
+                    *entry.insert(candidate)
+                }
             };
-            let next = u32::try_from(coordinates.len() + 1)
-                .map_err(|_| Error::Format("too many candidate loci".into()))?;
-            r.hi = Some(*coordinates.entry(key).or_insert(next));
+            record.hi = Some(hi);
         }
         return Ok(());
     }
-    if let [a, b] = records
-        && eligible(a)
-        && eligible(b)
-        && a.hi.is_some()
-        && b.hi.is_some()
-        && a.hi != b.hi
-        && SamFlags(a.flag).read1() != SamFlags(b.flag).read1()
-        && a.ref_id.is_some()
-        && b.ref_id.is_some()
-        && a.ref_id == b.mate_ref_id
-        && b.ref_id == a.mate_ref_id
-        && a.pos == b.mate_pos
-        && b.pos == a.mate_pos
-    {
-        return Err(Error::Format(format!(
-            "read `{}`: conflicting HI for reciprocal mates",
-            a.qname
-        )));
-    }
-    if !records.iter().any(|r| r.hi.is_some() && eligible(r))
-        || !records.iter().any(|r| r.hi.is_none() && eligible(r))
-    {
-        return Ok(());
-    }
+
+    let eligible = |r: &AlignmentRecord| paired(r) && !SamFlags(r.flag).mate_unmapped();
     let mut hits = HashMap::new();
     let mut tagged = [false; 2];
     for r in records.iter().filter(|r| eligible(r)) {
-        let first = SamFlags(r.flag).read1();
-        tagged[first as usize] |= r.hi.is_some();
-        let key = (first, r.ref_id, r.pos, r.mate_ref_id, r.mate_pos);
-        hits.entry(key)
-            .and_modify(|h| *h = None)
-            .or_insert(Some(r.hi));
+        let end = SamFlags(r.flag).read2() as usize;
+        tagged[end] |= r.hi.is_some();
+        if let Some(positions) = paired_coordinates(r) {
+            hits.entry((end, positions))
+                .and_modify(|h| *h = None)
+                .or_insert(Some(r.hi));
+        }
     }
-    for r in records.iter_mut().filter(|r| r.hi.is_none() && eligible(r)) {
-        let first = SamFlags(r.flag).read1();
-        if !tagged[!first as usize] {
-            continue;
+    let mut by_hi: HashMap<u32, [Option<PairedCoordinates>; 2]> = HashMap::new();
+    for r in records.iter_mut().filter(|r| eligible(r)) {
+        let end = SamFlags(r.flag).read2() as usize;
+        let positions = paired_coordinates(r);
+        let reciprocal = positions
+            .and_then(|positions| hits.get(&(1 - end, positions)))
+            .copied();
+        if let Some(hi) = r.hi {
+            if let Some(Some(Some(other))) = reciprocal
+                && hi != other
+                && positions
+                    .is_some_and(|positions| matches!(hits.get(&(end, positions)), Some(Some(_))))
+            {
+                return Err(Error::Format(format!(
+                    "read `{}`: conflicting HI for reciprocal mates",
+                    r.qname
+                )));
+            }
+        } else if tagged[1 - end] {
+            match reciprocal {
+                Some(Some(hi)) => r.hi = hi,
+                _ => {
+                    return Err(Error::Format(format!(
+                        "read `{}`: incomplete HI without a unique reciprocal mate",
+                        r.qname
+                    )));
+                }
+            }
         }
-        let key = (!first, r.mate_ref_id, r.mate_pos, r.ref_id, r.pos);
-        if r.ref_id.is_none()
-            || r.mate_ref_id.is_none()
-            || r.mate_pos.is_none()
-            || !matches!(hits.get(&key), Some(Some(_)))
-        {
-            return Err(Error::Format(format!(
-                "read `{}`: incomplete HI without a unique reciprocal mate",
-                r.qname
-            )));
+        if let (Some(hi), Some(positions)) = (r.hi, positions) {
+            let mates = by_hi.entry(hi).or_default();
+            if mates[1 - end].is_some_and(|mate| mate != positions) {
+                return Err(Error::Format(format!(
+                    "read `{}`: shared HI {hi} does not identify reciprocal mates",
+                    r.qname
+                )));
+            }
+            mates[end] = Some(positions);
         }
-        r.hi = hits[&key].flatten();
     }
     Ok(())
 }

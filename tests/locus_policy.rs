@@ -239,3 +239,47 @@ fn htseq_classifies_a_pair_touching_an_unannotated_contig_as_no_feature() {
         &format!("G1\t1\nG2\t0\n{HTSEQ_COUNTERS}"),
     );
 }
+
+#[test]
+fn native_pairing_rejects_swapped_hit_indices_in_multiple_loci() {
+    let records = [
+        "r\t99\tchr1\t110\t30\t4M\t=\t130\t24\tAAAA\tIIII\tNH:i:2\tHI:i:1\n",
+        "r\t147\tchr1\t130\t30\t4M\t=\t110\t-24\tAAAA\tIIII\tNH:i:2\tHI:i:2\n",
+        "r\t355\tchr1\t910\t30\t4M\t=\t930\t24\tAAAA\tIIII\tNH:i:2\tHI:i:2\n",
+        "r\t403\tchr1\t930\t30\t4M\t=\t910\t-24\tAAAA\tIIII\tNH:i:2\tHI:i:1\n",
+    ];
+    let malformed = format!("{HEADER}{}", records.concat());
+    rejects(
+        count(&malformed, &["--multimapping", "loci"]),
+        "conflicting HI",
+    );
+    let valid = format!(
+        "{HEADER}{}{}{}{}",
+        records[3].replace("HI:i:1", "HI:i:2"),
+        records[2],
+        records[0],
+        records[1].replace("HI:i:2", "HI:i:1")
+    );
+    counts(
+        count(&valid, &["--multimapping", "loci"]),
+        "G1\t0.5\nG2\t0.5\n",
+    );
+}
+
+#[test]
+fn filtered_hit_indices_do_not_block_coordinate_based_inference() {
+    let records = format!(
+        "{HEADER}r\t99\tchr1\t110\t30\t4M\t=\t130\t24\tAAAA\tIIII\tNH:i:2\n\
+         r\t147\tchr1\t130\t30\t4M\t=\t110\t-24\tAAAA\tIIII\tNH:i:2\n\
+         r\t99\tchr1\t910\t30\t4M\t=\t930\t24\tAAAA\tIIII\tNH:i:2\n\
+         r\t147\tchr1\t930\t30\t4M\t=\t910\t-24\tAAAA\tIIII\tNH:i:2\n\
+         r\t355\tchr1\t1510\t30\t4M\t=\t1530\t24\tAAAA\tIIII\tNH:i:2\tHI:i:1\n"
+    );
+    counts(
+        count(
+            &records,
+            &["--multimapping", "fractional", "--skip-secondary"],
+        ),
+        "G1\t0.5\nG2\t0.5\n",
+    );
+}
