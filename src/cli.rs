@@ -700,7 +700,10 @@ fn cmd_count(
     )?;
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
-    let fractional = output_fractional(&params.filters, params.nonunique);
+    let fractional = params
+        .resolve_counting_config()?
+        .resolved_policy()
+        .fractional();
     if out_format == OutFormatArg::MtxBundle {
         run.require_complete_coverage()?;
         return write_bulk_bundle(
@@ -778,7 +781,10 @@ fn cmd_run(args: &CountArgs, out_dir: &Path, count: Option<&str>, globals: &Glob
     let runtime = started.elapsed();
     let samples: Vec<String> = params.inputs.iter().map(|i| i.name.clone()).collect();
     let counters: Vec<&Counter> = run.counters.iter().collect();
-    let fractional = output_fractional(&params.filters, params.nonunique);
+    let fractional = params
+        .resolve_counting_config()?
+        .resolved_policy()
+        .fractional();
 
     let stats = merged_stats(&run.counters);
     let meta = SummaryMeta {
@@ -1072,7 +1078,10 @@ fn cmd_htseq(
     )?;
     let counters: Vec<&Counter> = run.counters.iter().collect();
     let feature_ids = &run.feature_ids;
-    let fractional = output_fractional(&params.filters, params.nonunique);
+    let fractional = params
+        .resolve_counting_config()?
+        .resolved_policy()
+        .fractional();
     match counts_output {
         Some(path) => atomic_write(path, |buffer| {
             if counters.len() == 1 {
@@ -1371,23 +1380,6 @@ fn nonunique_from_arg(nonunique: NonUniqueArg) -> NonUnique {
         NonUniqueArg::Fraction => NonUnique::Fraction,
         NonUniqueArg::Random => NonUnique::Random,
     }
-}
-
-/// Output shows fractional weights when explicitly requested
-/// (`--fractional`/`--fraction`) or when `--nonunique fraction` produced
-/// fractional contributions, and the fractional vector must reach the
-/// writers, not only the integer one. Weights (verified against a live
-/// HTSeq 2.0.5 run): HTSeq `--nonunique fraction` gives `1/n` per distinct
-/// feature without dividing by NH; the featureCounts `--fraction` filter
-/// (`filters.fractional`) keeps `1/(n*nh)`.
-fn output_fractional(filters: &Filters, nonunique: NonUnique) -> bool {
-    filters.fractional
-        || nonunique == NonUnique::Fraction
-        || filters.assignment_policy == Some(FeatureAssignmentPolicy::Fractional)
-        || matches!(
-            filters.multimapping_policy,
-            Some(MultimappingPolicy::Fractional | MultimappingPolicy::Loci)
-        )
 }
 
 fn order_from_arg(order: OrderArg) -> InputOrder {

@@ -360,7 +360,64 @@ pub fn assign(
     assign_with_scratch(fragment, index, header, cfg, stats, &mut scratch)
 }
 
+/// Effective, independent decisions used by assignment and output writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedPolicy {
+    /// Treatment of distinct mapping loci.
+    pub mapping: MultimappingPolicy,
+    /// Treatment of distinct overlapping features.
+    pub assignment: FeatureAssignmentPolicy,
+    report_ambiguous: bool,
+    ambiguous_status: bool,
+    random_multimapper: bool,
+}
+
+impl ResolvedPolicy {
+    /// Whether a count can carry a non-integral weight.
+    pub fn fractional(self) -> bool {
+        matches!(
+            self.mapping,
+            MultimappingPolicy::Fractional | MultimappingPolicy::Loci
+        ) || self.assignment == FeatureAssignmentPolicy::Fractional
+    }
+}
+
 impl CountingConfig {
+    /// Resolve legacy flags once per decision. Explicit policies take precedence.
+    pub fn resolved_policy(&self) -> ResolvedPolicy {
+        let f = &self.filters;
+        let legacy = f.assignment_policy.is_none() && f.multimapping_policy.is_none();
+        let mapping = f.multimapping_policy.unwrap_or(match self.nonunique {
+            NonUnique::None => MultimappingPolicy::None,
+            NonUnique::All if legacy && f.fractional => MultimappingPolicy::Fractional,
+            _ => MultimappingPolicy::All,
+        });
+        let assignment = f.assignment_policy.unwrap_or_else(|| {
+            if f.assign_to_all {
+                if f.fractional || self.nonunique == NonUnique::Fraction {
+                    FeatureAssignmentPolicy::Fractional
+                } else {
+                    FeatureAssignmentPolicy::All
+                }
+            } else {
+                match self.nonunique {
+                    NonUnique::None => FeatureAssignmentPolicy::None,
+                    NonUnique::All if legacy && f.fractional => FeatureAssignmentPolicy::Fractional,
+                    NonUnique::All => FeatureAssignmentPolicy::All,
+                    NonUnique::Fraction => FeatureAssignmentPolicy::Fractional,
+                    NonUnique::Random => FeatureAssignmentPolicy::Random,
+                }
+            }
+        });
+        ResolvedPolicy {
+            mapping,
+            assignment,
+            report_ambiguous: !f.featurecounts_profile && (!legacy || !f.assign_to_all),
+            ambiguous_status: legacy || self.htseq_accounting,
+            random_multimapper: legacy && self.nonunique == NonUnique::Random,
+        }
+    }
+
     /// Only eligible mappings need enough evidence to distinguish loci.
     pub(crate) fn needs_locus(&self, record: &AlignmentRecord) -> bool {
         let f = SamFlags(record.flag);
@@ -561,33 +618,6 @@ pub(crate) fn assign_with_scratch(
         };
     }
 
-    if filters.featurecounts_profile
-        && filters.skip_duplicate
-        && kept.iter().any(|r| SamFlags(r.flag).duplicate())
-    {
-        stats.filtered += 1;
-        stats.duplicate += 1;
-        return Assignment {
-            status: AssignmentStatus::Filtered,
-            contributions: Vec::new(),
-            multimapped: false,
-        };
-    }
-    if filters.featurecounts_profile
-        && cfg.unit == CountingUnit::Fragment
-        && filters.skip_unmapped_mate
-        && (kept.iter().any(|r| SamFlags(r.flag).mate_unmapped())
-            || !kept.iter().any(|r| SamFlags(r.flag).read1())
-            || !kept.iter().any(|r| SamFlags(r.flag).read2()))
-    {
-        stats.singleton += 1;
-        stats.filtered += 1;
-        return Assignment {
-            status: AssignmentStatus::Filtered,
-            contributions: Vec::new(),
-            multimapped: false,
-        };
-    }
     // 3/4. MAPQ and NH multiplicity. The htseq profile follows executed
     // HTSeq 2.0.5 order: NH>1 is accounted in `__alignment_not_unique`
     // BEFORE the MAPQ check (NH=2 with MAPQ 5 lands in
@@ -628,14 +658,7 @@ pub(crate) fn assign_with_scratch(
             };
         }
     } else {
-        if filters.featurecounts_profile {
-            if !kept
-                .iter()
-                .any(|r| r.mapq.is_none_or(|q| q >= filters.min_mapq))
-            {
-                kept.clear();
-            }
-        } else {
+        if !filters.featurecounts_profile {
             kept.retain(|r| r.mapq.is_none_or(|q| q >= filters.min_mapq));
         }
         if kept.is_empty() {
@@ -688,56 +711,14 @@ pub(crate) fn assign_with_scratch(
     }
     let nh_effective = i128::from(nh_max.unwrap_or(1).max(1));
 
-    // 5. pairing and fragment-length filters.
-    if filters.require_proper_pair {
-        kept.retain(|r| SamFlags(r.flag).proper_pair());
-    }
-    if filters.skip_unmapped_mate {
-        kept.retain(|r| !SamFlags(r.flag).mate_unmapped());
-    }
-    if (filters.min_fragment_len.is_some() || filters.max_fragment_len.is_some())
-        && filters.featurecounts_profile
-    {
-        let len = kept
-            .iter()
-            .map(|record| u64::from(record.tlen.unsigned_abs()))
-            .max()
-            .unwrap_or(0);
-        if filters.min_fragment_len.is_some_and(|m| len < m)
-            || filters.max_fragment_len.is_some_and(|m| len > m)
-        {
-            stats.fragment_length += 1;
-            stats.filtered += 1;
-            return Assignment {
-                status: AssignmentStatus::Filtered,
-                contributions: Vec::new(),
-                multimapped: false,
-            };
-        }
-    } else if filters.min_fragment_len.is_some() || filters.max_fragment_len.is_some() {
-        kept.retain(|r| {
-            if r.tlen == 0 {
-                return true;
-            }
-            let len = u64::from(r.tlen.unsigned_abs());
-            filters.min_fragment_len.is_none_or(|m| len >= m)
-                && filters.max_fragment_len.is_none_or(|m| len <= m)
-        });
-    }
-    if kept.is_empty() {
-        stats.filtered += 1;
-        return Assignment {
-            status: AssignmentStatus::Filtered,
-            contributions: Vec::new(),
-            multimapped: false,
-        };
-    }
-
     // Multimappers scored past this point still record
     // `__alignment_not_unique` (see [`Assignment::multimapped`]); the
     // NH accounting itself already happened before the MAPQ check.
     let htseq_multimapped = cfg.htseq_accounting && multimapping;
-    if filters.discordant == DiscordantPolicy::Exclude && cross_reference_pair(&kept) {
+    if !filters.featurecounts_profile
+        && filters.discordant == DiscordantPolicy::Exclude
+        && cross_reference_pair(&kept)
+    {
         stats.filtered += 1;
         stats.chimera += 1;
         return Assignment {
@@ -1056,7 +1037,6 @@ fn weight_candidates(
     qname: &str,
     multiplicity: Multiplicity,
 ) -> Assignment {
-    let filters = &cfg.filters;
     let Multiplicity {
         nh: nh_effective,
         multimapping,
@@ -1064,156 +1044,49 @@ fn weight_candidates(
     } = multiplicity;
     // 9. distinct meta-features only (fids already deduplicated).
 
-    // 10. NonUnique policy.
-    let n_features = candidates.len() as i128;
-    if multimapping && mapping_rejected(cfg) {
-        stats.alignment_not_unique += 1;
-        return Assignment {
-            status: AssignmentStatus::AlignmentNotUnique,
-            contributions: Vec::new(),
-            multimapped: false,
-        };
-    }
-    if filters.multimapping_policy.is_some() || filters.assignment_policy.is_some() {
-        let assignment = filters.assignment_policy.unwrap_or({
-            if filters.assign_to_all {
-                if filters.fractional {
-                    FeatureAssignmentPolicy::Fractional
-                } else {
-                    FeatureAssignmentPolicy::All
-                }
-            } else {
-                match cfg.nonunique {
-                    NonUnique::None => FeatureAssignmentPolicy::None,
-                    NonUnique::All => FeatureAssignmentPolicy::All,
-                    NonUnique::Fraction => FeatureAssignmentPolicy::Fractional,
-                    NonUnique::Random => FeatureAssignmentPolicy::Random,
-                }
-            }
-        });
-        let ambiguous = n_features > 1;
-        if ambiguous
-            && (!filters.featurecounts_profile || assignment == FeatureAssignmentPolicy::None)
-        {
-            stats.ambiguous += 1;
-        }
-        let mapping_divisor = if matches!(
-            filters.multimapping_policy,
-            Some(MultimappingPolicy::Fractional | MultimappingPolicy::Loci)
-        ) {
-            nh_effective
+    let policy = cfg.resolved_policy();
+    let ambiguous = candidates.len() > 1;
+    let report = ambiguous
+        && (policy.assignment == FeatureAssignmentPolicy::None || policy.report_ambiguous);
+    stats.ambiguous += u64::from(report);
+    let mapping_divisor = if matches!(
+        policy.mapping,
+        MultimappingPolicy::Fractional | MultimappingPolicy::Loci
+    ) {
+        nh_effective
+    } else {
+        1
+    };
+    let assignment = if multimapping && policy.random_multimapper {
+        FeatureAssignmentPolicy::Random
+    } else {
+        policy.assignment
+    };
+    let divisor = mapping_divisor
+        * if assignment == FeatureAssignmentPolicy::Fractional {
+            candidates.len() as i128
         } else {
             1
         };
-        let contributions = match assignment {
-            FeatureAssignmentPolicy::None if ambiguous => Vec::new(),
-            FeatureAssignmentPolicy::Random => {
-                let picked = random_pick(qname, cfg.seed, candidates.len());
-                if SCALE % mapping_divisor != 0 {
-                    stats.rounding_loss_upper_bound += 1;
-                }
-                vec![(candidates[picked].0, SCALE / mapping_divisor)]
-            }
-            other => {
-                let divisor = mapping_divisor
-                    * if other == FeatureAssignmentPolicy::Fractional {
-                        n_features
-                    } else {
-                        1
-                    };
-                if SCALE % divisor != 0 {
-                    stats.rounding_loss_upper_bound += candidates.len() as u64;
-                }
-                candidates
-                    .iter()
-                    .map(|(fid, _)| (*fid, SCALE / divisor))
-                    .collect()
-            }
-        };
-        let status = if contributions.is_empty() {
-            AssignmentStatus::Ambiguous
-        } else {
-            stats.assigned += u64::from(contributions.iter().any(|(_, weight)| *weight > 0));
-            AssignmentStatus::Assigned
-        };
-        return Assignment {
-            status,
-            contributions,
-            multimapped: htseq_multimapped,
-        };
-    }
-    // HTSeq 2.0.5 `_update_feature_set_counts` counts a multi-feature
-    // overlap in every overlapping feature (`fraction`: 1/len(fs) each)
-    // and still records `__ambiguous`; `--nonunique random` also keeps
-    // the unit scored (it picks one candidate below) and still records
-    // `__ambiguous`. The bare-ambiguous early return only applies to the
-    // other policies.
-    let share_between_features = n_features > 1
-        && !filters.assign_to_all
-        && matches!(
-            cfg.nonunique,
-            NonUnique::Fraction | NonUnique::All | NonUnique::Random
-        );
-    if n_features > 1 && !filters.assign_to_all && !share_between_features {
-        stats.ambiguous += 1;
-        return Assignment {
-            status: AssignmentStatus::Ambiguous,
-            contributions: Vec::new(),
-            multimapped: htseq_multimapped,
-        };
-    }
-    let fractional_mode = filters.fractional
-        || (multimapping && cfg.nonunique == NonUnique::Fraction)
-        || (share_between_features && cfg.nonunique == NonUnique::Fraction);
-    let weight = if fractional_mode && cfg.nonunique == NonUnique::Fraction {
-        // HTSeq 2.0.5 `--nonunique fraction` divides only by the number of
-        // distinct features (`1/len(fs)`), never by the alignment count.
-        SCALE / n_features
-    } else if fractional_mode {
-        // featureCounts `--fraction`: split by features and alignment
-        // multiplicity.
-        SCALE / (n_features * nh_effective)
-    } else {
-        SCALE
+    let weight = SCALE / divisor;
+    let contributions: Vec<_> = match assignment {
+        FeatureAssignmentPolicy::None if ambiguous => Vec::new(),
+        FeatureAssignmentPolicy::Random => {
+            let picked = random_pick(qname, cfg.seed, candidates.len());
+            vec![(candidates[picked].0, weight)]
+        }
+        _ => candidates.iter().map(|(fid, _)| (*fid, weight)).collect(),
     };
-    // `--nonunique random` (HTSeq 2.0.5): the unit counts exactly once —
-    // scored deterministically to ONE candidate from (seed, QNAME) — for
-    // both NH>1 multimappers and multi-feature overlaps. With `-O`
-    // (assign_to_all) a unique-NH multi-feature overlap keeps the
-    // featureCounts all-features contract; only a multimapper still
-    // resolves to one hit.
-    let contributions = if cfg.nonunique == NonUnique::Random
-        && (multimapping || (n_features > 1 && !filters.assign_to_all))
-    {
-        let picked = random_pick(qname, cfg.seed, candidates.len());
-        vec![(candidates[picked].0, SCALE)]
-    } else {
-        candidates.iter().map(|(fid, _)| (*fid, weight)).collect()
-    };
-    if fractional_mode
-        && cfg.nonunique != NonUnique::Random
-        && SCALE
-            % if cfg.nonunique == NonUnique::Fraction {
-                n_features
-            } else {
-                n_features * nh_effective
-            }
-            != 0
-    {
+    if SCALE % divisor != 0 {
         stats.rounding_loss_upper_bound += contributions.len() as u64;
     }
-    if share_between_features {
-        stats.ambiguous += 1;
-        stats.assigned += u64::from(contributions.iter().any(|(_, weight)| *weight > 0));
-        return Assignment {
-            status: AssignmentStatus::Ambiguous,
-            contributions,
-            multimapped: htseq_multimapped,
-        };
-    }
-    stats.assigned += u64::from(contributions.iter().any(|(_, weight)| *weight > 0));
+    stats.assigned += u64::from(!contributions.is_empty() && weight > 0);
     Assignment {
-        status: AssignmentStatus::Assigned,
+        status: if contributions.is_empty() || (report && policy.ambiguous_status) {
+            AssignmentStatus::Ambiguous
+        } else {
+            AssignmentStatus::Assigned
+        },
         contributions,
         multimapped: htseq_multimapped,
     }
@@ -1235,11 +1108,7 @@ pub(crate) fn cross_reference_pair(records: &[&AlignmentRecord]) -> bool {
 }
 
 pub(crate) fn mapping_rejected(cfg: &CountingConfig) -> bool {
-    cfg.filters
-        .multimapping_policy
-        .map_or(cfg.nonunique == NonUnique::None, |policy| {
-            policy == MultimappingPolicy::None
-        })
+    cfg.resolved_policy().mapping == MultimappingPolicy::None
 }
 
 /// Whether one record's strand is consistent with a feature under a
