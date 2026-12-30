@@ -10,17 +10,21 @@ alone when the input contains no sequence metadata.
 
 The `?` strand is treated as unknown, like `.`. The annotation parser stops at
 `##FASTA` and does not validate the appended sequence data. Parent relationships
-and selected feature identifiers are retained during parsing, while a KCI keeps
-the normalized geometry and group identities.
+and selected feature identifiers are retained during parsing. A KCI keeps
+the normalized geometry, group identities and any explicit topology.
 
 Parsing GFF3 currently retains the complete parent graph in memory. The working
 memory budget does not cap text annotation parsing or the process RSS.
 
 ## Alignment topology
 
-For a whole-file scan, mark each circular alignment reference with
-`TP:circular` and a positive `LN` in its SAM sequence dictionary. The reader
-projects covered CIGAR blocks onto the circle before overlap resolution.
+The reader reconciles circular topology from the alignment dictionary,
+GFF3 landmarks and KREF metadata before projecting CIGAR blocks. A full
+landmark defines the length. A `sequence-region` may describe a shorter slice
+within that length. An absent `TP` inherits known annotation topology, whereas
+a contradictory explicit `TP` or `LN` is rejected. When the annotation carries
+no evidence, supply `TP:circular` and a positive `LN` in the alignment
+dictionary. Rebuild older KCI indexes to include their source topology.
 A query restricted to a circular reference through a linear BAM index is
 rejected because the index can omit reads starting near the other end.
 Rust callers constructing `Header` literals can use `..Header::default()`

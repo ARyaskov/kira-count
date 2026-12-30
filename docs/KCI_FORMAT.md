@@ -43,7 +43,7 @@ annotation. Files carry the extension `.kci`.
 | Offset | Size | Field | Value / meaning |
 |---|---|---|---|
 | 0 | 4 | magic | `4B "KCI\0"` (`KCI\0` = 0x4B 0x43 0x49 0x00) |
-| 4 | 4 | version | u32, 1 through 4 |
+| 4 | 4 | version | u32, 1 through 5 |
 | 8 | 4 | endian_mark | u32, `0x01020304` |
 | 12 | 8 | flags | u64, reserved, **must be 0** in v1 |
 | 20 | 8 | content_fingerprint | u64, FNV-1a 64 (see below) |
@@ -157,6 +157,16 @@ value in the dictionary. Tag 10 contributes to the content fingerprint,
 while tag 9 also contributes to the parameters fingerprint. Older files
 do not contain FASTA order evidence.
 
+KCI v5 adds tag 11 when the source declares reference topology. The
+section has a positive `u32` entry count followed by a sorted sequence of
+unique length-prefixed contig names and a `u64` circular length for each.
+A zero length means an explicitly linear contig. An omitted contig has
+unknown topology. A known circular length must agree with any sequence
+length in tag 8 and bound the normalized intervals for that contig. Tag 9
+is required. Tags 8 and 10 remain optional, and tag 10 still requires
+tag 8. Tag 11 contributes to the content fingerprint. Versions 1 to 4
+remain readable and carry no annotation topology.
+
 ## Fingerprints
 
 Both are FNV-1a 64: `hash = 0xcbf29ce484222325`, per byte
@@ -207,7 +217,7 @@ atomically (temp file + rename).
 2. Magic equals `KCI\0`.
 3. Endian mark: `0x04030201` → explicit byte-swapped rejection; anything
    else ≠ `0x01020304` → unknown endianness.
-4. Version equals 1; flags equal 0.
+4. The version must be supported and flags must equal 0.
 5. `section_count ≤ 64` and header + directory fits the file.
 6. Per directory entry: both reserved fields zero, tag known, tag not
    duplicated, offset 8-byte aligned, `offset + length` in bounds.

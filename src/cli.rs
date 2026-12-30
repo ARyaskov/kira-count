@@ -644,6 +644,7 @@ fn cmd_index(
         records,
         dictionary,
         reference_order,
+        topologies,
     } = annotation::parse_for_index(
         annotation,
         resolved,
@@ -675,6 +676,7 @@ fn cmd_index(
         dictionary,
         Some(provenance),
         reference_order,
+        topologies,
     )
 }
 

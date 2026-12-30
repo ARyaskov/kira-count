@@ -17,7 +17,7 @@
 //! ```text
 //! header (40 bytes):
 //!   offset  0  magic "KCI\0"                ([MAGIC])
-//!   offset  4  version u32                  (1, 2, 3 or 4)
+//!   offset  4  version u32                  (1 through 5)
 //!   offset  8  endian_mark u32              ([ENDIAN_MARK])
 //!   offset 12  flags u64                    (reserved, must be 0)
 //!   offset 20  content_fingerprint u64      (FNV-1a 64, see below)
@@ -68,6 +68,9 @@
 //!   length-prefixed alias-resolved sequence names in source FASTA order.
 //!   A complete dictionary with sequence identities is required.
 //!   Each source dictionary name occurs exactly once.
+//! * `reference_topology` (tag 11, version 5): positive `u32` count, then
+//!   sorted length-prefixed contig names with a `u64` circular length.
+//!   A zero length records an explicitly linear contig.
 //!
 //! # Fingerprints
 //!
@@ -89,7 +92,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::alignment::SequenceIdentity;
-use crate::annotation::{FeatureRecord, ReferenceDictionary, valid_m5};
+use crate::annotation::{
+    FeatureRecord, ReferenceDictionary, ReferenceTopologies, ReferenceTopology, valid_m5,
+};
 use crate::error::{Error, Result};
 use crate::index::{FeatureIndex, IndexData, IndexEntries};
 use crate::interval::{Interval, Strand};
@@ -104,6 +109,8 @@ pub const IDENTITY_FORMAT_VERSION: u32 = 2;
 pub const PROVENANCE_FORMAT_VERSION: u32 = 3;
 /// Format version for indexes that preserve the source FASTA order.
 pub const ORDERED_FORMAT_VERSION: u32 = 4;
+/// Format version for indexes that preserve explicit reference topology.
+pub const TOPOLOGY_FORMAT_VERSION: u32 = 5;
 /// Little-endianness mark; a byte-swapped file shows the reversed value and
 /// is rejected with a clear error instead of being misparsed.
 pub const ENDIAN_MARK: u32 = 0x0102_0304;
@@ -128,6 +135,8 @@ pub const SEC_REFERENCE_DICTIONARY: u32 = 8;
 pub const SEC_BUILD_PROVENANCE: u32 = 9;
 /// Section tag: sequence names in source FASTA order.
 pub const SEC_REFERENCE_ORDER: u32 = 10;
+/// Section tag: annotation topology and circular length.
+pub const SEC_REFERENCE_TOPOLOGY: u32 = 11;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BuildProvenance {
@@ -507,6 +516,7 @@ struct Content {
     dictionary: Option<ReferenceDictionary>,
     provenance: Option<BuildProvenance>,
     reference_order: Option<Vec<String>>,
+    topologies: ReferenceTopologies,
 }
 
 /// Human-readable name of a section tag.
@@ -522,6 +532,7 @@ fn section_name(tag: u32) -> &'static str {
         SEC_REFERENCE_DICTIONARY => "reference_dictionary",
         SEC_BUILD_PROVENANCE => "build_provenance",
         SEC_REFERENCE_ORDER => "reference_order",
+        SEC_REFERENCE_TOPOLOGY => "reference_topology",
         _ => "unknown",
     }
 }
@@ -611,6 +622,19 @@ fn encode_payload(tag: u32, content: &Content, out: &mut impl Write) -> Result<(
             push_u32(out, count)?;
             for name in order {
                 push_string(out, name)?;
+            }
+        }
+        SEC_REFERENCE_TOPOLOGY => {
+            let count = u32::try_from(content.topologies.len())
+                .map_err(|_| Error::Unsupported("too many KCI reference sequences".into()))?;
+            push_u32(out, count)?;
+            for (name, topology) in &content.topologies {
+                push_string(out, name)?;
+                let length = match topology {
+                    ReferenceTopology::Linear => 0,
+                    ReferenceTopology::Circular(length) => *length,
+                };
+                push_u64(out, length)?;
             }
         }
         SEC_BUILD_PROVENANCE => {
@@ -787,6 +811,7 @@ fn decode_into(
                     SequenceIdentity {
                         length: (length > 0).then_some(length),
                         md5: (!md5.is_empty()).then_some(md5),
+                        circular: None,
                     },
                 );
             }
@@ -810,6 +835,28 @@ fn decode_into(
             drop(sorted_names);
             reader.release(count * size_of::<&str>());
             content.reference_order = Some(order);
+        }
+        SEC_REFERENCE_TOPOLOGY => {
+            let count = reader.bounded_count(4 + 8)?;
+            if count == 0 {
+                return Err("empty topology section".into());
+            }
+            reader.reserve(count as u64, map_entry_bytes::<String, ReferenceTopology>())?;
+            for _ in 0..count {
+                let name = reader.string()?;
+                if content
+                    .topologies
+                    .last_key_value()
+                    .is_some_and(|(previous, _)| previous >= &name)
+                {
+                    return Err("topology sequence names must be sorted and unique".into());
+                }
+                let topology = match reader.u64()? {
+                    0 => ReferenceTopology::Linear,
+                    length => ReferenceTopology::Circular(length),
+                };
+                content.topologies.insert(name, topology);
+            }
         }
         SEC_BUILD_PROVENANCE => {
             content.provenance = Some(BuildProvenance::decode(&mut reader)?);
@@ -880,10 +927,29 @@ fn validate_metadata(content: &Content) -> std::result::Result<(), String> {
             return Err("reference order must cover the complete sequence dictionary".into());
         }
     }
+    for (name, topology) in &content.topologies {
+        if name.is_empty() || name.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+            return Err("invalid topology sequence name".into());
+        }
+        if let &ReferenceTopology::Circular(length) = topology
+            && (length == 0
+                || content
+                    .dictionary
+                    .as_ref()
+                    .and_then(|dict| dict.get(name))
+                    .and_then(|entry| entry.length)
+                    .is_some_and(|expected| expected != length))
+        {
+            return Err(format!("invalid circular length for {name}"));
+        }
+    }
     Ok(())
 }
 
 fn chromosome_length(content: &Content, chr: &str) -> std::result::Result<Option<u64>, String> {
+    if let Some(&ReferenceTopology::Circular(length)) = content.topologies.get(chr) {
+        return Ok(Some(length));
+    }
     content.dictionary.as_ref().map_or(Ok(None), |dictionary| {
         dictionary
             .get(chr)
@@ -1169,6 +1235,7 @@ fn read_header(bytes: &[u8]) -> std::result::Result<Header, String> {
             | IDENTITY_FORMAT_VERSION
             | PROVENANCE_FORMAT_VERSION
             | ORDERED_FORMAT_VERSION
+            | TOPOLOGY_FORMAT_VERSION
     ) {
         return Err(format!("unsupported KCI version {version}"));
     }
@@ -1228,8 +1295,15 @@ fn read_directory_for(
             header.version >= IDENTITY_FORMAT_VERSION && tag == SEC_REFERENCE_DICTIONARY;
         let provenance_section =
             header.version >= PROVENANCE_FORMAT_VERSION && tag == SEC_BUILD_PROVENANCE;
-        let order_section = header.version == ORDERED_FORMAT_VERSION && tag == SEC_REFERENCE_ORDER;
-        if !BASE_TAGS.contains(&tag) && !identity_section && !provenance_section && !order_section {
+        let order_section = header.version >= ORDERED_FORMAT_VERSION && tag == SEC_REFERENCE_ORDER;
+        let topology_section =
+            header.version >= TOPOLOGY_FORMAT_VERSION && tag == SEC_REFERENCE_TOPOLOGY;
+        if !BASE_TAGS.contains(&tag)
+            && !identity_section
+            && !provenance_section
+            && !order_section
+            && !topology_section
+        {
             return Err(format!("unknown section tag {tag}"));
         }
         if map.contains_key(&tag) {
@@ -1278,6 +1352,9 @@ fn read_directory_for(
     {
         return Err("KCI v4 requires a reference dictionary and source FASTA order".into());
     }
+    if header.version == TOPOLOGY_FORMAT_VERSION && !map.contains_key(&SEC_REFERENCE_TOPOLOGY) {
+        return Err("KCI v5 requires a reference topology section".into());
+    }
     let mut ranges: Vec<_> = map
         .values()
         .map(|sec| (sec.offset, sec.offset + sec.length))
@@ -1325,6 +1402,7 @@ fn decode_content(
             SEC_REFERENCE_DICTIONARY,
             SEC_BUILD_PROVENANCE,
             SEC_REFERENCE_ORDER,
+            SEC_REFERENCE_TOPOLOGY,
         ]
         .into_iter()
         .filter(|tag| sections.contains_key(tag)),
@@ -1367,7 +1445,15 @@ fn build_with_provenance(
     provenance: Option<BuildProvenance>,
 ) -> Result<Vec<u8>> {
     let mut bytes = Cursor::new(Vec::new());
-    write_index_to(&mut bytes, records, params, dictionary, provenance, None)?;
+    write_index_to(
+        &mut bytes,
+        records,
+        params,
+        dictionary,
+        provenance,
+        None,
+        ReferenceTopologies::new(),
+    )?;
     Ok(bytes.into_inner())
 }
 
@@ -1497,6 +1583,7 @@ fn write_index_to(
     dictionary: Option<ReferenceDictionary>,
     provenance: Option<BuildProvenance>,
     reference_order: Option<Vec<String>>,
+    topologies: ReferenceTopologies,
 ) -> Result<()> {
     if params.bin_size == 0 {
         return Err(Error::Config("KCI bin_size must be positive".to_string()));
@@ -1505,10 +1592,10 @@ fn write_index_to(
     content.provenance = provenance;
     content.dictionary = dictionary;
     content.reference_order = reference_order;
+    content.topologies = topologies;
     let mut tags = BASE_TAGS.to_vec();
     let mut version = FORMAT_VERSION;
     if content.dictionary.is_some() {
-        validate_content(&content).map_err(Error::Format)?;
         tags.push(SEC_REFERENCE_DICTIONARY);
         version = IDENTITY_FORMAT_VERSION;
     }
@@ -1524,6 +1611,19 @@ fn write_index_to(
         }
         tags.push(SEC_REFERENCE_ORDER);
         version = ORDERED_FORMAT_VERSION;
+    }
+
+    if !content.topologies.is_empty() {
+        if content.provenance.is_none() {
+            return Err(Error::Config(
+                "KCI topology requires build provenance".into(),
+            ));
+        }
+        tags.push(SEC_REFERENCE_TOPOLOGY);
+        version = TOPOLOGY_FORMAT_VERSION;
+    }
+    if content.dictionary.is_some() || !content.topologies.is_empty() {
+        validate_content(&content).map_err(Error::Format)?;
     }
 
     let mut fingerprint = FNV_OFFSET;
@@ -1583,7 +1683,15 @@ fn write_index_to(
 /// [`crate::output::atomic_write`]: a failed run leaves no complete-looking
 /// output behind.
 pub fn write_index(path: &Path, records: &[FeatureRecord], params: &BuildParams) -> Result<()> {
-    write_index_with_provenance(path, records, params, None, None, None)
+    write_index_with_provenance(
+        path,
+        records,
+        params,
+        None,
+        None,
+        None,
+        ReferenceTopologies::new(),
+    )
 }
 
 pub(crate) fn write_index_with_provenance(
@@ -1593,6 +1701,7 @@ pub(crate) fn write_index_with_provenance(
     dictionary: Option<ReferenceDictionary>,
     provenance: Option<BuildProvenance>,
     reference_order: Option<Vec<String>>,
+    topologies: ReferenceTopologies,
 ) -> Result<()> {
     crate::output::atomic_write_file(path, |buffer| {
         write_index_to(
@@ -1602,6 +1711,7 @@ pub(crate) fn write_index_with_provenance(
             dictionary,
             provenance,
             reference_order,
+            topologies,
         )
     })
 }
@@ -2273,12 +2383,14 @@ impl KciIndex {
         FeatureIndex,
         Option<ReferenceDictionary>,
         Option<Vec<String>>,
+        ReferenceTopologies,
     ) {
         (
             FeatureIndex::from_normalized(self.content.index)
                 .with_bins(self.content.bin_size, self.content.bins),
             self.content.dictionary,
             self.content.reference_order,
+            self.content.topologies,
         )
     }
 
@@ -2604,6 +2716,7 @@ mod tests {
                     SequenceIdentity {
                         length: Some(1000),
                         md5: Some(md5.into()),
+                        circular: None,
                     },
                 ),
                 ("chr2".into(), SequenceIdentity::default()),
@@ -2622,7 +2735,7 @@ mod tests {
         let index = load(&v2).unwrap();
         let different = load(&build_kref("11111111111111111111111111111111")).unwrap();
         assert_ne!(index.content_fingerprint(), different.content_fingerprint());
-        let (index, dictionary, reference_order) = index.into_counting_parts();
+        let (index, dictionary, reference_order, _) = index.into_counting_parts();
         assert!(reference_order.is_none());
         let dictionary = dictionary.unwrap();
         assert_eq!(
@@ -2656,6 +2769,7 @@ mod tests {
                 SequenceIdentity {
                     length: Some(1_000),
                     md5: Some("00000000000000000000000000000000".into()),
+                    circular: None,
                 },
             ),
             (
@@ -2663,6 +2777,7 @@ mod tests {
                 SequenceIdentity {
                     length: Some(1_000),
                     md5: Some("11111111111111111111111111111111".into()),
+                    circular: None,
                 },
             ),
         ]);
@@ -2680,6 +2795,7 @@ mod tests {
                 Some(dictionary.clone()),
                 Some(provenance.clone()),
                 order,
+                ReferenceTopologies::new(),
             )
             .map(|()| out.into_inner())
         };

@@ -737,3 +737,44 @@ fn biological_owner_contract_matches_text_and_indexed_kref() {
         }
     }
 }
+
+#[test]
+fn kref_circular_landmark_guides_alignment_projection() {
+    let root = TestDirectory::new("kref-circular");
+    let kref = root.0.join("genes.kref");
+    let kci = root.0.join("genes.kci");
+    let sam = root.0.join("reads.sam");
+    let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+    builder
+        .add_annotation(
+            &b"##gff-version 3\nc\ts\tregion\t1\t100\t.\t+\t.\tID=c;Is_circular=true\nc\ts\texon\t1\t3\t.\t+\t.\tgene_id=g\n"[..],
+            Format::Gff3,
+        )
+        .unwrap();
+    builder.finish(&kref).unwrap();
+    fs::write(
+        &sam,
+        "@SQ\tSN:c\tLN:100\nr\t0\tc\t98\t60\t6M\t*\t0\t0\tAAAAAA\t*\n",
+    )
+    .unwrap();
+    let binary = env!("CARGO_BIN_EXE_kira-count");
+    let index = Command::new(binary)
+        .args(["index", "--annotation"])
+        .arg(&kref)
+        .arg("--output")
+        .arg(&kci)
+        .output()
+        .unwrap();
+    assert!(index.status.success(), "{index:?}");
+    for (flag, source) in [("--annotation", &kref), ("--index", &kci)] {
+        let counts = Command::new(binary)
+            .args(["count", "--unit", "alignment", "--bam"])
+            .arg(&sam)
+            .arg(flag)
+            .arg(source)
+            .output()
+            .unwrap();
+        assert!(counts.status.success(), "{counts:?}");
+        assert_eq!(counts.stdout, b"g\t1\n");
+    }
+}

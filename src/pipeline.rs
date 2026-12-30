@@ -12,7 +12,7 @@ use crate::aggregate::Counter;
 use crate::alignment::{Header, LibraryCheck, Reader};
 use crate::annotation::{
     self, AliasMap, AnnotationFormat, AnnotationLoadOptions, FeatureRecord, GroupValuePolicy,
-    ReferenceDictionary, valid_m5,
+    ReferenceDictionary, ReferenceTopologies, valid_m5,
 };
 use crate::counting::{
     AssignmentScratch, CountingConfig, CountingUnit, Filters, Fragment, NonUnique, Stats,
@@ -624,6 +624,7 @@ pub(crate) fn for_each_count_column_ready(
         dictionary,
         provenance,
         reference_order,
+        topologies,
     } = load_features(params, group_requirement, verify, coverage)?;
     if strict_reference && dictionary.is_none() {
         return Err(Error::Config(
@@ -668,7 +669,7 @@ pub(crate) fn for_each_count_column_ready(
         );
         let decoder_workers = (params.threads / 3).clamp(1, 4);
         let open_input = || {
-            let reader = Reader::open_with_options(
+            let mut reader = Reader::open_with_options(
                 Some(Path::new(&input.path)),
                 params.alignment_format.as_deref(),
                 true,
@@ -694,6 +695,7 @@ pub(crate) fn for_each_count_column_ready(
             {
                 return Err(Error::Config(reason.clone()));
             }
+            reader.check_topology(&topologies, &index.chromosomes)?;
             Ok((reader, check))
         };
         let (reader, check) = open_input()?;
@@ -1282,6 +1284,7 @@ struct LoadedFeatures {
     dictionary: Option<ReferenceDictionary>,
     provenance: Option<kci::BuildProvenance>,
     reference_order: Option<Vec<String>>,
+    topologies: ReferenceTopologies,
 }
 
 /// Loads annotation features from `--annotation` or `--index`.
@@ -1326,7 +1329,7 @@ fn load_features(
         let annotation_format = kci_index.format().to_owned();
         let load_phases = kci_index.load_phases;
         let unions = Instant::now();
-        let (index, dictionary, reference_order) = kci_index.into_counting_parts();
+        let (index, dictionary, reference_order, topologies) = kci_index.into_counting_parts();
         if params.verbose
             && let Some(phases) = load_phases
         {
@@ -1350,6 +1353,7 @@ fn load_features(
             dictionary,
             provenance,
             reference_order,
+            topologies,
         });
     }
     let Some(annotation_path) = &params.annotation else {
@@ -1374,6 +1378,7 @@ fn load_features(
         records,
         dictionary,
         reference_order,
+        topologies,
     } = annotation::parse_with_dictionary(
         annotation_path,
         format,
@@ -1400,6 +1405,7 @@ fn load_features(
         fingerprint,
         dictionary,
         reference_order,
+        topologies,
     })
 }
 

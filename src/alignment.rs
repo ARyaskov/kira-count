@@ -30,7 +30,7 @@ use noodles_sam::header::record::value::map::reference_sequence::tag::{
     MD5_CHECKSUM, MOLECULE_TOPOLOGY,
 };
 
-use crate::annotation::sam_pos_to_zero_based;
+use crate::annotation::{ReferenceTopologies, ReferenceTopology, sam_pos_to_zero_based};
 use crate::cigar::Cigar;
 use crate::error::{Error, Result};
 
@@ -63,6 +63,7 @@ impl Header {
 pub(crate) struct SequenceIdentity {
     pub length: Option<u64>,
     pub md5: Option<String>,
+    pub circular: Option<bool>,
 }
 
 fn alignment_dictionary(header: &noodles_sam::Header) -> (Header, Vec<SequenceIdentity>) {
@@ -74,11 +75,15 @@ fn alignment_dictionary(header: &noodles_sam::Header) -> (Header, Vec<SequenceId
     let mut sequences = Vec::with_capacity(references.len());
     for (id, (name, entry)) in references.iter().enumerate() {
         let length = entry.length().get() as u64;
-        if entry
+        let circular = entry
             .other_fields()
             .get(&MOLECULE_TOPOLOGY)
-            .is_some_and(|value| value.as_slice() == b"circular")
-        {
+            .and_then(|value| match value.as_slice() {
+                b"circular" => Some(true),
+                b"linear" => Some(false),
+                _ => None,
+            });
+        if circular == Some(true) {
             header.circular_lengths.insert(id as u32, length);
         }
         header
@@ -86,6 +91,7 @@ fn alignment_dictionary(header: &noodles_sam::Header) -> (Header, Vec<SequenceId
             .push(String::from_utf8_lossy(name).into_owned());
         sequences.push(SequenceIdentity {
             length: Some(length),
+            circular,
             md5: entry
                 .other_fields()
                 .get(&MD5_CHECKSUM)
@@ -595,6 +601,55 @@ impl Reader {
             .zip(&self.sequences)
     }
 
+    /// Reconcile explicit annotation topology before any record is read.
+    /// Headerless SAM uses the same inferred dictionary as the counter.
+    pub(crate) fn check_topology(
+        &mut self,
+        topologies: &ReferenceTopologies,
+        inferred_names: &[String],
+    ) -> Result<()> {
+        if topologies.is_empty() {
+            return Ok(());
+        }
+        let names = if self.kind == ReaderKind::Sam && self.header.ref_names.is_empty() {
+            inferred_names
+        } else {
+            &self.header.ref_names
+        };
+        for (id, name) in names.iter().enumerate() {
+            let Some(topology) = topologies.get(name) else {
+                continue;
+            };
+            let identity = self.sequences.get(id);
+            let annotation_is_circular = matches!(topology, ReferenceTopology::Circular(_));
+            if identity
+                .and_then(|entry| entry.circular)
+                .is_some_and(|actual| actual != annotation_is_circular)
+            {
+                return Err(Error::Format(format!(
+                    "annotation and @SQ TP disagree for reference `{name}`"
+                )));
+            }
+            if let &ReferenceTopology::Circular(length) = topology {
+                if let Some(actual) = identity.and_then(|entry| entry.length)
+                    && actual != length
+                {
+                    return Err(Error::Format(format!(
+                        "annotation circular length {length} disagrees with @SQ length {actual} for reference `{name}`"
+                    )));
+                }
+                let id = id as u32;
+                if matches!(&self.inner, Inner::IndexedBam(source) if source.ref_id == id) {
+                    return Err(Error::Unsupported(format!(
+                        "indexed region queries do not support circular reference `{name}`; use a whole-file scan"
+                    )));
+                }
+                self.header.circular_lengths.insert(id, length);
+            }
+        }
+        Ok(())
+    }
+
     /// SAM may omit its dictionary (for example, samtools view without -h).
     /// Never reinterpret a BAM id or replace an existing SAM dictionary.
     pub(crate) fn supply_sam_dictionary(&mut self, names: &[String]) {
@@ -1102,7 +1157,11 @@ fn sam_sq(line: &str) -> Result<Option<SamReference>> {
     };
     Ok(name.map(|name| SamReference {
         name,
-        identity: SequenceIdentity { length, md5 },
+        identity: SequenceIdentity {
+            length,
+            md5,
+            circular,
+        },
         circular_length,
     }))
 }

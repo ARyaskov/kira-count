@@ -277,8 +277,10 @@ fn circular_alignment_wraps_in_sam_and_bam_with_direct_and_indexed_annotation() 
         "--annotation",
         path(&gff),
     ]);
-    assert!(ok, "{err}");
-    assert_eq!(output, "g\t0\n");
+    assert!(
+        !ok && output.is_empty() && err.contains("@SQ TP disagree"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -496,4 +498,105 @@ fn multipart_gff3_parent_sets_ignore_order_and_duplicate_edges() {
         assert!(!ok && out.is_empty(), "{out} {err}");
         assert!(err.contains(expected), "{err}");
     }
+}
+
+#[test]
+fn annotation_topology_is_preserved_and_compared_with_alignment_header() {
+    use noodles_sam::alignment::io::Write as _;
+
+    let tmp = TempDir::new();
+    let gff = tmp.0.join("origin.gff3");
+    let kci = tmp.0.join("origin.kci");
+    let reads = "a\t0\tc\t98\t60\t6M\t*\t0\t0\tAAAAAA\t*\tNH:i:1\n";
+    let annotation = concat!(
+        "##gff-version 3\n##sequence-region c 1 80\n",
+        "c\ts\tregion\t1\t100\t.\t+\t.\tID=c;Is_circular=true\n",
+        "c\ts\texon\t1\t3\t.\t+\t.\tgene_id=g\n",
+    );
+    // The directive is shorter than the full landmark because it describes a slice.
+    fs::write(&gff, annotation).unwrap();
+    let (ok, _, err) = run(&["index", "--annotation", path(&gff), "--output", path(&kci)]);
+    assert!(ok, "{err}");
+    let contents = fs::read(&kci).unwrap();
+    assert_eq!(
+        &contents[4..8],
+        &kira_count::kci::TOPOLOGY_FORMAT_VERSION.to_le_bytes()
+    );
+    assert!(
+        kira_count::kci::validate(&contents)
+            .unwrap()
+            .issues
+            .is_empty()
+    );
+
+    for (label, header, expected) in [
+        ("no-tp", "@SQ\tSN:c\tLN:100\n", Ok("g\t1\n")),
+        ("circular", "@SQ\tSN:c\tLN:100\tTP:circular\n", Ok("g\t1\n")),
+        (
+            "wrong-length",
+            "@SQ\tSN:c\tLN:110\tTP:circular\n",
+            Err("circular length 100"),
+        ),
+        (
+            "linear",
+            "@SQ\tSN:c\tLN:100\tTP:linear\n",
+            Err("@SQ TP disagree"),
+        ),
+    ] {
+        let sam = tmp.0.join(format!("{label}.sam"));
+        let bam = tmp.0.join(format!("{label}.bam"));
+        let records = format!("{header}{reads}");
+        fs::write(&sam, &records).unwrap();
+        let mut reader = noodles_sam::io::Reader::new(records.as_bytes());
+        let source_header = reader.read_header().unwrap();
+        let mut writer = noodles_bam::io::Writer::new(fs::File::create(&bam).unwrap());
+        writer.write_header(&source_header).unwrap();
+        let mut record = noodles_sam::alignment::RecordBuf::default();
+        reader.read_record_buf(&source_header, &mut record).unwrap();
+        writer
+            .write_alignment_record(&source_header, &record)
+            .unwrap();
+        writer.try_finish().unwrap();
+
+        for input in [&sam, &bam] {
+            for (flag, source) in [("--annotation", &gff), ("--index", &kci)] {
+                let (ok, out, err) = run(&[
+                    "count",
+                    "--unit",
+                    "alignment",
+                    "--bam",
+                    path(input),
+                    flag,
+                    path(source),
+                ]);
+                match expected {
+                    Ok(counts) => assert!(ok && out == counts, "{label} {out} {err}"),
+                    Err(error) => assert!(
+                        !ok && out.is_empty() && err.contains(error),
+                        "{label} {out} {err}"
+                    ),
+                }
+            }
+        }
+    }
+    let sam = tmp.0.join("headerless.sam");
+    fs::write(&sam, reads).unwrap();
+    let (ok, out, err) = run(&[
+        "count",
+        "--unit",
+        "alignment",
+        "--bam",
+        path(&sam),
+        "--index",
+        path(&kci),
+    ]);
+    assert!(ok && out == "g\t1\n", "{out} {err}");
+
+    fs::write(&gff, annotation.replace("c 1 80", "c 1 110")).unwrap();
+    let (ok, _, err) = run(&["index", "--annotation", path(&gff), "--output", path(&kci)]);
+    assert!(
+        !ok && err.contains("sequence-region exceeds the circular landmark"),
+        "{err}"
+    );
+    assert_eq!(fs::read(kci).unwrap(), contents);
 }

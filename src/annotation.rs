@@ -324,6 +324,14 @@ pub fn parse_with_group_policy(
 
 pub(crate) type ReferenceDictionary = BTreeMap<String, SequenceIdentity>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReferenceTopology {
+    Linear,
+    Circular(u64),
+}
+
+pub(crate) type ReferenceTopologies = BTreeMap<String, ReferenceTopology>;
+
 /// Extent of verification performed on the KREF annotation payload.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
 pub enum ReferenceVerification {
@@ -378,6 +386,15 @@ impl AnnotationLoadOptions {
         }
     }
 
+    fn require_text_verification(&self) -> Result<()> {
+        if self.verify != ReferenceVerification::Dictionary {
+            return Err(Error::Config(
+                "sequence or semantic verification requires a KREF annotation".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn with_reference_order(self, _capture_order: bool) -> Self {
         #[cfg(feature = "kref")]
         {
@@ -402,6 +419,7 @@ pub(crate) struct ParsedAnnotation {
     /// Present for KREF, even if it contains annotations only.
     pub dictionary: Option<ReferenceDictionary>,
     pub reference_order: Option<Vec<String>>,
+    pub topologies: ReferenceTopologies,
 }
 
 pub(crate) fn parse_with_dictionary(
@@ -445,26 +463,26 @@ fn parse_annotation(
     options: AnnotationLoadOptions,
 ) -> Result<ParsedAnnotation> {
     validate_group_policy(format, group_by, policy)?;
-    let (records, dictionary, reference_order) = match format {
+    let parsed = match format {
         #[cfg(feature = "kref")]
-        AnnotationFormat::Kref => {
-            let (records, dictionary, reference_order) =
-                parse_kref(path, feature_type, group_by, alias, policy, options)?;
-            (records, Some(dictionary), reference_order)
+        AnnotationFormat::Kref => parse_kref(path, feature_type, group_by, alias, policy, options)?,
+        AnnotationFormat::Gff3 => {
+            options.require_text_verification()?;
+            let (records, topologies) =
+                parse_gff3(read_lines(path)?, feature_type, group_by, alias, policy)?;
+            ParsedAnnotation {
+                records,
+                topologies,
+                dictionary: None,
+                reference_order: None,
+            }
         }
         format => {
-            if matches!(
-                options.verify,
-                ReferenceVerification::Sequences | ReferenceVerification::Semantic
-            ) {
-                return Err(Error::Config(
-                    "sequence or semantic verification requires a KREF annotation".into(),
-                ));
-            }
+            options.require_text_verification()?;
             let lines = read_lines(path)?;
             let records = match format {
                 AnnotationFormat::Gtf => parse_gtf(lines, feature_type, group_by, alias, policy),
-                AnnotationFormat::Gff3 => parse_gff3(lines, feature_type, group_by, alias, policy),
+                AnnotationFormat::Gff3 => unreachable!("GFF3 handled above"),
                 AnnotationFormat::Saf => parse_saf(lines, alias),
                 AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
                     parse_bed(lines, format, feature_type, alias)
@@ -472,9 +490,15 @@ fn parse_annotation(
                 #[cfg(feature = "kref")]
                 AnnotationFormat::Kref => unreachable!("KREF handled above"),
             }?;
-            (records, None, None)
+            ParsedAnnotation {
+                records,
+                dictionary: None,
+                reference_order: None,
+                topologies: ReferenceTopologies::new(),
+            }
         }
     };
+    let records = &parsed.records;
     if records.is_empty() {
         return Err(Error::Format(format!(
             "annotation contains no selected features of type `{feature_type}`"
@@ -488,11 +512,7 @@ fn parse_annotation(
             "annotation contains an empty feature ID or chromosome".into(),
         ));
     }
-    Ok(ParsedAnnotation {
-        records,
-        dictionary,
-        reference_order,
-    })
+    Ok(parsed)
 }
 
 /// Opens a possibly gzip-compressed text file with buffered line reading.
@@ -790,14 +810,14 @@ fn parse_gff3(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
-) -> Result<Vec<FeatureRecord>> {
+) -> Result<(Vec<FeatureRecord>, ReferenceTopologies)> {
     let mut resolver = AliasResolver::new(alias);
     let mut all = Vec::new();
     let mut group_values = Vec::new();
     let mut by_id: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut sequence_regions = BTreeMap::<String, Interval>::new();
     let mut lengths = BTreeMap::<String, u64>::new();
-    let mut circular = BTreeSet::<String>::new();
+    let mut topology_markers = BTreeMap::<String, bool>::new();
     for (line_number, line) in lines.lines().enumerate() {
         let line = line?;
         let line = line.trim_end_matches(['\r', '\n']);
@@ -856,13 +876,27 @@ fn parse_gff3(
         }
         let chr = resolve_gff3_seqid(&mut resolver, fields[0])?;
         if fields[2] == "region"
-            && attributes
-                .legacy
-                .get("Is_circular")
-                .is_some_and(|v| v == "true")
+            && let Some(value) = attributes.legacy.get("Is_circular")
         {
-            circular.insert(chr.clone());
-            if start == 0
+            let circular = match value.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => {
+                    return Err(Error::Format(format!(
+                        "{context}: invalid Is_circular value"
+                    )));
+                }
+            };
+            if topology_markers
+                .insert(chr.clone(), circular)
+                .is_some_and(|previous| previous != circular)
+            {
+                return Err(Error::Format(format!(
+                    "GFF3: conflicting topology for `{chr}`"
+                )));
+            }
+            if circular
+                && start == 0
                 && lengths
                     .insert(chr.clone(), end)
                     .is_some_and(|previous| previous != end)
@@ -888,22 +922,32 @@ fn parse_gff3(
         });
     }
 
-    // The landmark provides the full length. A sequence-region can describe
-    // a slice, so only use a range starting at the origin as a fallback.
-    for chr in &circular {
-        if let Some(region) = sequence_regions.get(chr).filter(|region| region.start == 0) {
-            lengths.entry(chr.clone()).or_insert(region.end);
-        }
+    let mut topologies = ReferenceTopologies::new();
+    for (chr, circular) in topology_markers {
+        let topology = if circular {
+            let region = sequence_regions.get(&chr);
+            // A sequence-region can describe a slice of a full landmark.
+            let length = lengths
+                .get(&chr)
+                .copied()
+                .or_else(|| region.filter(|r| r.start == 0).map(|r| r.end))
+                .ok_or_else(|| {
+                    Error::Format(format!("GFF3: circular sequence `{chr}` has no length"))
+                })?;
+            if region.is_some_and(|r| r.end > length) {
+                return Err(Error::InvalidCoordinate(format!(
+                    "GFF3: sequence-region exceeds the circular landmark for `{chr}` (length {length})"
+                )));
+            }
+            ReferenceTopology::Circular(length)
+        } else {
+            ReferenceTopology::Linear
+        };
+        topologies.insert(chr, topology);
     }
 
     for record in &mut all {
-        if circular.contains(&record.chr) {
-            let length = *lengths.get(&record.chr).ok_or_else(|| {
-                Error::Format(format!(
-                    "GFF3: circular sequence `{}` has no length",
-                    record.chr
-                ))
-            })?;
+        if let Some(&ReferenceTopology::Circular(length)) = topologies.get(&record.chr) {
             if record.start >= length || record.end - record.start > length {
                 return Err(Error::InvalidCoordinate(format!(
                     "GFF3: feature on circular sequence `{}` exceeds one revolution",
@@ -981,7 +1025,7 @@ fn parse_gff3(
         }
         records.push(record);
     }
-    Ok(records)
+    Ok((records, topologies))
 }
 
 struct GffGraph<'a> {
@@ -1423,7 +1467,7 @@ fn parse_kref(
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
     options: AnnotationLoadOptions,
-) -> Result<(Vec<FeatureRecord>, ReferenceDictionary, Option<Vec<String>>)> {
+) -> Result<ParsedAnnotation> {
     use kira_reference::annotation::Strand as RefStrand;
     let verify = options.verify;
     let db = kira_reference::ReferenceDb::open_auto_in(
@@ -1528,7 +1572,30 @@ fn parse_kref(
         db.verify_sequence_identities_for(&original_names)
             .map_err(kref_error)?;
     }
-    Ok((records, dictionary, reference_order))
+    let mut topologies = ReferenceTopologies::new();
+    for entry in db.contigs() {
+        let (name, _) = entry.map_err(kref_error)?;
+        if let Some(length) =
+            kira_reference::circular::contig_length(&db, name).map_err(kref_error)?
+        {
+            let canonical = alias.and_then(|map| map.get(name)).unwrap_or(name);
+            let known = dictionary
+                .get(canonical)
+                .and_then(|identity| identity.length);
+            if known.is_some_and(|known| known != length) {
+                return Err(Error::Format(format!(
+                    "KREF: circular length for `{canonical}` conflicts with its sequence dictionary"
+                )));
+            }
+            topologies.insert(canonical.to_owned(), ReferenceTopology::Circular(length));
+        }
+    }
+    Ok(ParsedAnnotation {
+        records,
+        dictionary: Some(dictionary),
+        reference_order,
+        topologies,
+    })
 }
 
 #[cfg(feature = "kref")]
@@ -1546,7 +1613,14 @@ fn kref_dictionary(
         let canonical = resolver.resolve(source_name)?;
         if names.insert(source_name, canonical.clone()).is_some()
             || dictionary
-                .insert(canonical.clone(), SequenceIdentity { length, md5: None })
+                .insert(
+                    canonical.clone(),
+                    SequenceIdentity {
+                        length,
+                        md5: None,
+                        circular: None,
+                    },
+                )
                 .is_some()
         {
             return Err(Error::Format(format!(
