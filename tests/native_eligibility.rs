@@ -44,3 +44,19 @@ fn distinguish_missing_evidence_from_observed_secondary_hits() {
             .contains("without complete NH")
     );
 }
+
+#[test]
+fn headerless_mate_on_unannotated_reference_preserves_strict_coverage() {
+    let pair = "x\t65\tchr1\t110\t30\t4M\tchr2\t10\t0\tAAAA\tIIII\nx\t129\tchr2\t10\t30\t4M\tchr1\t110\t0\tAAAA\tIIII\n";
+    for header in ["", "@SQ\tSN:chr2\tLN:1000\n@SQ\tSN:chr1\tLN:2000\n"] {
+        let records = format!("{header}{pair}");
+        check(
+            &records,
+            &["--mode", "intersection-strict"],
+            "G1\t0\nG2\t0\n",
+        );
+        for mode in ["union", "intersection-nonempty"] {
+            check(&records, &["--mode", mode], "G1\t1\nG2\t0\n");
+        }
+    }
+}

@@ -767,6 +767,10 @@ fn overlap_candidates(
                 continue;
             }
             unknown_ref = true;
+            unannotated_blocks |= record
+                .cigar
+                .as_ref()
+                .is_some_and(|cigar| cigar.covered_bases().is_ok_and(|n| n > 0));
             continue;
         }
         let (Some(cigar), Some(ref_id), Some(pos)) =
