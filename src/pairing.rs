@@ -700,11 +700,105 @@ fn reconcile_hits(
     Ok(())
 }
 
+// HTSeq uses reciprocal positions independent of HI. Position-order pairing
+// additionally matches opposite template lengths when both ends are mapped.
+type MatePosition = Option<(Option<u32>, Option<u64>)>;
+type HtseqMateKey = (bool, MatePosition, MatePosition, i64);
+
+fn htseq_mate_keys(
+    record: &AlignmentRecord,
+    order: InputOrder,
+) -> Result<(HtseqMateKey, HtseqMateKey)> {
+    let flags = SamFlags(record.flag);
+    if flags.read1() == flags.read2() {
+        return Err(Error::Format(format!(
+            "read `{}`: HTSeq paired records require exactly one end flag",
+            record.qname
+        )));
+    }
+    let mapped = !flags.unmapped();
+    let mate_mapped = !flags.mate_unmapped();
+    let positional = order != InputOrder::Name;
+    let position = mapped.then_some({
+        if positional || mate_mapped {
+            (record.ref_id, record.pos)
+        } else {
+            (None, None)
+        }
+    });
+    let mate = mate_mapped.then_some({
+        if positional || mapped {
+            (record.mate_ref_id, record.mate_pos)
+        } else {
+            (None, None)
+        }
+    });
+    let tlen = if positional && mapped && mate_mapped {
+        i64::from(record.tlen)
+    } else {
+        0
+    };
+    Ok((
+        (flags.read1(), position, mate, tlen),
+        (!flags.read1(), mate, position, -tlen),
+    ))
+}
+
+fn assemble_htseq_pairs(
+    qname: &str,
+    mut records: Vec<AlignmentRecord>,
+    plan: crate::counting::CountingPlan<'_>,
+    order: InputOrder,
+    units: &mut Vec<Fragment>,
+) -> Result<()> {
+    let filters = &plan.config.filters;
+    if filters.skip_secondary && filters.skip_supplementary {
+        // HTSeq omits these before matching only when both ignore flags apply.
+        records.retain(|r| {
+            let flags = SamFlags(r.flag);
+            !flags.secondary() && !flags.supplementary()
+        });
+    }
+    let emit = |records| Fragment {
+        qname: qname.to_owned(),
+        records,
+    };
+    if let [a, b] = records.as_slice()
+        && htseq_mate_keys(a, order)?.0 == htseq_mate_keys(b, order)?.1
+    {
+        if !SamFlags(a.flag).read1() {
+            records.swap(0, 1);
+        }
+        units.push(emit(records));
+        return Ok(());
+    }
+
+    let mut pending: HashMap<_, VecDeque<usize>> = HashMap::new();
+    let mut unmatched: Vec<Option<AlignmentRecord>> = Vec::new();
+    for record in records {
+        let (own, wanted) = htseq_mate_keys(&record, order)?;
+        if let Some(mate) = pending.get_mut(&wanted).and_then(VecDeque::pop_front) {
+            let mate = unmatched[mate].take().expect("unmatched mate");
+            units.push(emit(if own.0 {
+                vec![record, mate]
+            } else {
+                vec![mate, record]
+            }));
+        } else {
+            pending.entry(own).or_default().push_back(unmatched.len());
+            unmatched.push(Some(record));
+        }
+    }
+    units.extend(unmatched.into_iter().flatten().map(|r| emit(vec![r])));
+    Ok(())
+}
+
 /// Expand a QNAME bucket into independently countable units. A read group
 /// scopes the template, and paired ends remain distinct in native read mode.
 pub(crate) fn assemble_units(
     fragment: Fragment,
     plan: crate::counting::CountingPlan<'_>,
+    order: InputOrder,
 ) -> Result<Vec<Fragment>> {
     let config = plan.config;
     if plan.require_nh || plan.validate_mapping_denominator {
@@ -727,21 +821,8 @@ pub(crate) fn assemble_units(
             }
         }
     }
-    if plan.strict_loci {
-        for record in &fragment.records {
-            if plan.needs_locus(record)
-                && !(config.unit == CountingUnit::Fragment && SamFlags(record.flag).paired())
-                && record.nh.is_some_and(|nh| nh > 1)
-                && record.hi.is_none_or(|hi| hi == 0)
-            {
-                return Err(Error::Format(format!(
-                    "read `{}`: a positive HI tag is required for multiple loci",
-                    record.qname
-                )));
-            }
-        }
-    }
     if config.unit == CountingUnit::Alignment {
+        require_hit_indices(&fragment.records, plan, &fragment.qname)?;
         validate_discordance(&fragment, plan)?;
         return Ok(vec![fragment]);
     }
@@ -763,182 +844,209 @@ pub(crate) fn assemble_units(
             });
             continue;
         }
-        let end = if config.unit == CountingUnit::Read && !config.htseq_accounting {
-            (flags.read1(), flags.read2())
-        } else {
-            (false, false)
-        };
-        buckets
-            .entry((record.rg.clone(), end))
-            .or_default()
-            .push(record);
+        buckets.entry(record.rg.clone()).or_default().push(record);
     }
     for (_, mut records) in buckets {
-        if config.unit == CountingUnit::Fragment {
+        if config.htseq_accounting {
+            assemble_htseq_pairs(&qname, records, plan, order, &mut units)?;
+            continue;
+        }
+        let has_mates = records.iter().any(|r| SamFlags(r.flag).paired());
+        if has_mates {
             reconcile_hits(&mut records, plan)?;
-            if plan.strict_loci
-                && records.iter().any(|r| {
-                    plan.needs_locus(r)
-                        && r.nh.is_some_and(|n| n > 1)
-                        && r.hi.is_none_or(|hi| hi == 0)
-                })
-            {
-                return Err(Error::Format(format!(
-                    "read `{qname}`: a positive HI tag is required for multiple loci"
-                )));
+        }
+        require_hit_indices(&records, plan, &qname)?;
+        if has_mates && config.unit == CountingUnit::Read {
+            // Resolve mate evidence while both ends are present before
+            // applying the per-read weighting and assignment policy.
+            let mut ends: BTreeMap<_, Vec<_>> = BTreeMap::new();
+            for record in records {
+                let flags = SamFlags(record.flag);
+                ends.entry((flags.read1(), flags.read2()))
+                    .or_default()
+                    .push(record);
             }
-        }
-        // NH is a denominator per template. A filtered input may contain fewer
-        // than NH hits, but it must never contribute more than NH weights.
-        if plan.validate_mapping_denominator {
-            let is_paired = records.iter().any(|record| SamFlags(record.flag).paired());
-            let mut denominator = None;
-            let mut ends = [0u32; 2];
-            let mut seen = HashSet::new();
-            for r in records.iter().filter(|r| plan.needs_locus(r)) {
-                let Some(nh) = r.nh.or_else(|| {
-                    (!is_paired && config.filters.missing_nh == MissingNhPolicy::Include)
-                        .then_some(1)
-                }) else {
-                    continue;
-                };
-                let end = SamFlags(r.flag).read2() as usize;
-                ends[end] += 1;
-                if denominator.replace(nh).is_some_and(|n| n != nh)
-                    || ends[end] > nh
-                    || r.hi.is_some_and(|hi| !seen.insert((end, hi)))
-                {
-                    return Err(Error::Format(format!(
-                        "read `{qname}`: inconsistent NH or repeated locus in a weighted mapping mode"
-                    )));
-                }
+            for (_, end) in ends {
+                append_native_loci(end, &qname, plan, &mut units)?;
             }
-        }
-        // A secondary alignment is direct evidence of multiple mappings,
-        // even when the producer did not report a numerical multiplicity.
-        // Keep the evidence in the template until eligibility is known.
-        if config.filters.missing_nh == MissingNhPolicy::Detect
-            && plan.rejects_multimapping()
-            && records.iter().any(|r| r.nh.is_none())
-            && records.iter().any(|r| SamFlags(r.flag).secondary())
-        {
-            units.push(Fragment {
-                qname: qname.clone(),
-                records,
-            });
-            continue;
-        }
-        let split_loci = config.filters.multimapping_policy.is_some()
-            || config.nonunique != NonUnique::None
-            || records
-                .iter()
-                .any(|record| record.hi.is_some() || SamFlags(record.flag).secondary());
-        if !split_loci {
-            units.push(Fragment {
-                qname: qname.clone(),
-                records,
-            });
-            continue;
-        }
-        let is_paired = records.iter().any(|record| SamFlags(record.flag).paired());
-        if !is_paired
-            && !plan.strict_loci
-            && records
-                .iter()
-                .any(|record| record.nh.is_some_and(|nh| nh > 1))
-        {
-            // Each reported single-end alignment is a separate locus.
-            units.extend(records.into_iter().map(|record| Fragment {
-                qname: qname.clone(),
-                records: vec![record],
-            }));
-            continue;
-        }
-        let mut loci: BTreeMap<(Option<u32>, bool), Vec<AlignmentRecord>> = BTreeMap::new();
-        let explicit_loci = plan.strict_loci;
-        for record in records {
-            let flags = SamFlags(record.flag);
-            if explicit_loci && flags.supplementary() {
-                // Supplementary segments are not independent alignment loci.
-                // Keep an excluded record separate for filter accounting.
-                units.push(Fragment {
-                    qname: qname.clone(),
-                    records: vec![record],
-                });
-                continue;
-            }
-            let key = (record.hi, record.hi.is_none() && flags.secondary());
-            let group = loci.entry(key).or_default();
-            // featureCounts collapses repeated orphan positions for NH>1.
-            let repeated_orphan = config.filters.featurecounts_profile
-                && flags.mate_unmapped()
-                && record.nh.is_some_and(|n| n > 1)
-                && group.iter().all(|r| {
-                    SamFlags(r.flag).mate_unmapped()
-                        && r.pos == record.pos
-                        && r.ref_id == record.ref_id
-                });
-            if (is_paired || explicit_loci)
-                && !repeated_orphan
-                && plan.needs_locus(&record)
-                && group.iter().any(|other| {
-                    let eligible = plan.needs_locus(other);
-                    let other = SamFlags(other.flag);
-                    eligible && other.read1() == flags.read1() && other.read2() == flags.read2()
-                })
-            {
-                return Err(Error::Format(format!(
-                    "read `{qname}`: multiple alignments share one end without an unambiguous locus"
-                )));
-            }
-            group.push(record);
-        }
-        if plan.validate_mapping_denominator {
-            let mut denominator = None;
-            let mut known_loci = 0usize;
-            let mut fallback_loci = 0usize;
-            for group in loci.values() {
-                let mut eligible = group.iter().filter(|r| plan.needs_locus(r)).peekable();
-                if eligible.peek().is_none() {
-                    continue;
-                }
-                let mut nh = None;
-                let mut missing_nh = false;
-                for r in eligible {
-                    nh = nh.or(r.nh);
-                    missing_nh |= r.nh.is_none();
-                }
-                if missing_nh && config.filters.missing_nh == MissingNhPolicy::Exclude {
-                    continue;
-                }
-                if let Some(nh) = nh {
-                    denominator = Some(nh);
-                    known_loci += 1;
-                } else {
-                    fallback_loci += 1;
-                }
-            }
-            // Include allows one unit-weight locus without NH evidence.
-            if fallback_loci > 1
-                || (fallback_loci == 1 && known_loci != 0)
-                || denominator.is_some_and(|nh| known_loci > nh as usize)
-            {
-                return Err(Error::Format(format!(
-                    "read `{qname}`: more eligible loci than NH"
-                )));
-            }
-        }
-        for (_, records) in loci {
-            units.push(Fragment {
-                qname: qname.clone(),
-                records,
-            });
+        } else {
+            append_native_loci(records, &qname, plan, &mut units)?;
         }
     }
     for unit in &units {
         validate_discordance(unit, plan)?;
     }
     Ok(units)
+}
+
+fn require_hit_indices(
+    records: &[AlignmentRecord],
+    plan: crate::counting::CountingPlan<'_>,
+    qname: &str,
+) -> Result<()> {
+    if plan.strict_loci
+        && records.iter().any(|r| {
+            plan.needs_locus(r) && r.nh.is_some_and(|n| n > 1) && r.hi.is_none_or(|hi| hi == 0)
+        })
+    {
+        return Err(Error::Format(format!(
+            "read `{qname}`: a positive HI tag is required for multiple loci"
+        )));
+    }
+    Ok(())
+}
+
+fn append_native_loci(
+    records: Vec<AlignmentRecord>,
+    qname: &str,
+    plan: crate::counting::CountingPlan<'_>,
+    units: &mut Vec<Fragment>,
+) -> Result<()> {
+    let config = plan.config;
+    // NH is a denominator per template. A filtered input may contain fewer
+    // than NH hits, but it must never contribute more than NH weights.
+    if plan.validate_mapping_denominator {
+        let is_paired = records.iter().any(|record| SamFlags(record.flag).paired());
+        let mut denominator = None;
+        let mut ends = [0u32; 2];
+        let mut seen = HashSet::new();
+        for r in records.iter().filter(|r| plan.needs_locus(r)) {
+            let Some(nh) = r.nh.or_else(|| {
+                (!is_paired && config.filters.missing_nh == MissingNhPolicy::Include).then_some(1)
+            }) else {
+                continue;
+            };
+            let end = SamFlags(r.flag).read2() as usize;
+            ends[end] += 1;
+            if denominator.replace(nh).is_some_and(|n| n != nh)
+                || ends[end] > nh
+                || r.hi.is_some_and(|hi| !seen.insert((end, hi)))
+            {
+                return Err(Error::Format(format!(
+                    "read `{qname}`: inconsistent NH or repeated locus in a weighted mapping mode"
+                )));
+            }
+        }
+    }
+    // A secondary alignment is direct evidence of multiple mappings,
+    // even when the producer did not report a numerical multiplicity.
+    // Keep the evidence in the template until eligibility is known.
+    if config.filters.missing_nh == MissingNhPolicy::Detect
+        && plan.rejects_multimapping()
+        && records.iter().any(|r| r.nh.is_none())
+        && records.iter().any(|r| SamFlags(r.flag).secondary())
+    {
+        units.push(Fragment {
+            qname: qname.to_owned(),
+            records,
+        });
+        return Ok(());
+    }
+    let split_loci = config.filters.multimapping_policy.is_some()
+        || config.nonunique != NonUnique::None
+        || records
+            .iter()
+            .any(|record| record.hi.is_some() || SamFlags(record.flag).secondary());
+    if !split_loci {
+        units.push(Fragment {
+            qname: qname.to_owned(),
+            records,
+        });
+        return Ok(());
+    }
+    let is_paired = records.iter().any(|record| SamFlags(record.flag).paired());
+    if !is_paired
+        && !plan.strict_loci
+        && records
+            .iter()
+            .any(|record| record.nh.is_some_and(|nh| nh > 1))
+    {
+        // Each reported single-end alignment is a separate locus.
+        units.extend(records.into_iter().map(|record| Fragment {
+            qname: qname.to_owned(),
+            records: vec![record],
+        }));
+        return Ok(());
+    }
+    let mut loci: BTreeMap<(Option<u32>, bool), Vec<AlignmentRecord>> = BTreeMap::new();
+    let explicit_loci = plan.strict_loci;
+    for record in records {
+        let flags = SamFlags(record.flag);
+        if explicit_loci && flags.supplementary() {
+            // Supplementary segments are not independent alignment loci.
+            // Keep an excluded record separate for filter accounting.
+            units.push(Fragment {
+                qname: qname.to_owned(),
+                records: vec![record],
+            });
+            continue;
+        }
+        let key = (record.hi, record.hi.is_none() && flags.secondary());
+        let group = loci.entry(key).or_default();
+        // featureCounts collapses repeated orphan positions for NH>1.
+        let repeated_orphan = config.filters.featurecounts_profile
+            && flags.mate_unmapped()
+            && record.nh.is_some_and(|n| n > 1)
+            && group.iter().all(|r| {
+                SamFlags(r.flag).mate_unmapped() && r.pos == record.pos && r.ref_id == record.ref_id
+            });
+        if (is_paired || explicit_loci)
+            && !repeated_orphan
+            && plan.needs_locus(&record)
+            && group.iter().any(|other| {
+                let eligible = plan.needs_locus(other);
+                let other = SamFlags(other.flag);
+                eligible && other.read1() == flags.read1() && other.read2() == flags.read2()
+            })
+        {
+            return Err(Error::Format(format!(
+                "read `{qname}`: multiple alignments share one end without an unambiguous locus"
+            )));
+        }
+        group.push(record);
+    }
+    if plan.validate_mapping_denominator {
+        let mut denominator = None;
+        let mut known_loci = 0usize;
+        let mut fallback_loci = 0usize;
+        for group in loci.values() {
+            let mut eligible = group.iter().filter(|r| plan.needs_locus(r)).peekable();
+            if eligible.peek().is_none() {
+                continue;
+            }
+            let mut nh = None;
+            let mut missing_nh = false;
+            for r in eligible {
+                nh = nh.or(r.nh);
+                missing_nh |= r.nh.is_none();
+            }
+            if missing_nh && config.filters.missing_nh == MissingNhPolicy::Exclude {
+                continue;
+            }
+            if let Some(nh) = nh {
+                denominator = Some(nh);
+                known_loci += 1;
+            } else {
+                fallback_loci += 1;
+            }
+        }
+        // Include allows one unit-weight locus without NH evidence.
+        if fallback_loci > 1
+            || (fallback_loci == 1 && known_loci != 0)
+            || denominator.is_some_and(|nh| known_loci > nh as usize)
+        {
+            return Err(Error::Format(format!(
+                "read `{qname}`: more eligible loci than NH"
+            )));
+        }
+    }
+    for (_, records) in loci {
+        units.push(Fragment {
+            qname: qname.to_owned(),
+            records,
+        });
+    }
+    Ok(())
 }
 
 fn validate_discordance(unit: &Fragment, plan: crate::counting::CountingPlan<'_>) -> Result<()> {

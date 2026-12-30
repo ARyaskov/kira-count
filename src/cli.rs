@@ -1022,9 +1022,8 @@ fn cmd_htseq(
     };
     let strandedness = htseq_stranded(stranded)?;
     let mode = htseq_mode(mode)?;
-    // Grouping is by QNAME in the pipeline, so single-end reads and pairs
-    // both form exactly one counting unit per QNAME group; the unit field
-    // records the HTSeq contract without changing that behavior.
+    // The HTSeq profile constructs units from record flags and reciprocal
+    // mate coordinates, including when the input contains single-end reads.
     let mut config = htseq_config(false);
     config.filters.collation = globals.collation;
     config.filters.min_mapq = minaqual;

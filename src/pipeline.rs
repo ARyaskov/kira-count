@@ -860,7 +860,15 @@ pub(crate) fn count_reader(
                 })
             })
         });
-        return count_units(units, &header, index, config, counting_threads, batch_bytes);
+        return count_units(
+            units,
+            &header,
+            index,
+            config,
+            counting_threads,
+            batch_bytes,
+            params.order,
+        );
     }
 
     let mut source = pairing::fragment_source_with_limits(
@@ -882,6 +890,7 @@ pub(crate) fn count_reader(
         config,
         counting_threads,
         batch_bytes,
+        params.order,
     )?;
     for note in &source.notes()[initial_notes..] {
         progress(params, format!("pairing: {note}"));
@@ -931,6 +940,7 @@ fn count_units(
     config: &CountingConfig,
     threads: usize,
     batch_bytes: usize,
+    order: InputOrder,
 ) -> Result<Counter> {
     let plan = crate::counting::CountingPlan::new(config);
     let mut templates = 0;
@@ -1004,7 +1014,7 @@ fn count_units(
                 templates += groups;
                 read_ends += ends;
             }
-            let units = match pairing::assemble_units(fragment, plan) {
+            let units = match pairing::assemble_units(fragment, plan, order) {
                 Ok(units) => units,
                 Err(error) => {
                     producer_error = Some(error);

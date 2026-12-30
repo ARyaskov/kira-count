@@ -124,3 +124,92 @@ fn explicitly_included_missing_nh_cannot_add_an_unbudgeted_weight() {
         "G1\t0.5\nG2\t0\n",
     );
 }
+
+const HTSEQ_COUNTERS: &str = concat!(
+    "__no_feature\t0\n",
+    "__ambiguous\t0\n",
+    "__too_low_aQual\t0\n",
+    "__not_aligned\t0\n",
+    "__alignment_not_unique\t0\n",
+);
+
+fn htseq(records: &str, order: &str, options: &[&str]) -> Output {
+    let mut args = vec!["htseq", "-f", "sam", "-s", "no", "-r", order];
+    args.extend_from_slice(options);
+    args.extend(["-", GTF]);
+    invoke(&args, records)
+}
+
+#[test]
+fn htseq_pairs_reciprocal_mates_independently_of_hi() {
+    let first = "r\t99\tchr1\t110\t30\t4M\t=\t130\t24\tAAAA\tIIII\tNH:i:1";
+    let mate = "r\t147\tchr1\t130\t30\t4M\t=\t110\t-24\tAAAA\tIIII\tNH:i:1";
+    for (hi1, hi2) in [("", ""), ("\tHI:i:1", ""), ("\tHI:i:1", "\tHI:i:2")] {
+        for order in ["name", "pos"] {
+            let sam = format!("{HEADER}{first}{hi1}\n{mate}{hi2}\n");
+            counts(
+                htseq(&sam, order, &[]),
+                &format!("G1\t1\nG2\t0\n{HTSEQ_COUNTERS}"),
+            );
+        }
+    }
+    let incompatible_tlen = format!("{HEADER}{first}\n{}\n", mate.replace("-24", "-20"));
+    counts(
+        htseq(&incompatible_tlen, "name", &[]),
+        &format!("G1\t1\nG2\t0\n{HTSEQ_COUNTERS}"),
+    );
+    counts(
+        htseq(&incompatible_tlen, "pos", &[]),
+        &format!("G1\t2\nG2\t0\n{HTSEQ_COUNTERS}"),
+    );
+}
+
+#[test]
+fn htseq_scores_three_reciprocal_loci_without_hi_in_either_order() {
+    let first = |pos, next, flag| {
+        format!("r\t{flag}\tchr1\t{pos}\t30\t4M\t=\t{next}\t24\tAAAA\tIIII\tNH:i:3\n")
+    };
+    let second = |pos, next, flag| {
+        format!("r\t{flag}\tchr1\t{pos}\t30\t4M\t=\t{next}\t-24\tAAAA\tIIII\tNH:i:3\n")
+    };
+    let mut records = [
+        first(110, 130, 99),
+        first(510, 530, 355),
+        first(910, 930, 355),
+        second(130, 110, 147),
+        second(530, 510, 403),
+        second(930, 910, 403),
+    ];
+    let expected = format!(
+        "G1\t2\nG2\t1\n{}",
+        HTSEQ_COUNTERS.replace("__alignment_not_unique\t0", "__alignment_not_unique\t3")
+    );
+    for order in ["name", "pos"] {
+        for _ in 0..2 {
+            let sam = format!("{HEADER}{}", records.concat());
+            counts(
+                htseq(
+                    &sam,
+                    order,
+                    &["--secondary-alignments", "score", "--nonunique", "all"],
+                ),
+                &expected,
+            );
+            records.reverse();
+        }
+    }
+}
+
+#[test]
+fn native_reads_take_mate_hit_indices_before_splitting_ends() {
+    let records = format!(
+        "{HEADER}r\t99\tchr1\t110\t30\t4M\t=\t130\t24\tAAAA\tIIII\tNH:i:2\tHI:i:1\n\
+         r\t147\tchr1\t130\t30\t4M\t=\t110\t-24\tAAAA\tIIII\tNH:i:2\n"
+    );
+    for (unit, expected) in [("read", "G1\t1\nG2\t0\n"), ("fragment", "G1\t0.5\nG2\t0\n")] {
+        counts(
+            count(&records, &["--unit", unit, "--multimapping", "loci"]),
+            expected,
+        );
+    }
+}

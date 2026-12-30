@@ -648,6 +648,22 @@ pub(crate) fn assign_with_scratch(
         }
     }
 
+    if cfg.htseq_accounting
+        && fragment.records.iter().any(|r| {
+            let f = SamFlags(r.flag);
+            f.paired()
+                && ((filters.skip_secondary && f.secondary())
+                    || (filters.skip_supplementary && f.supplementary()))
+        })
+    {
+        stats.filtered += 1;
+        return Assignment {
+            status: AssignmentStatus::Filtered,
+            contributions: Vec::new(),
+            multimapped: false,
+        };
+    }
+
     // 2. flag filters (qc_fail, duplicate, secondary, supplementary).
     // Secondary exclusions are counted per record (featureCounts
     // `Unassigned_Secondary`).
@@ -736,7 +752,8 @@ pub(crate) fn assign_with_scratch(
                 };
             }
         }
-        if kept
+        if fragment
+            .records
             .iter()
             .any(|r| r.mapq.is_some_and(|q| q < filters.min_mapq))
         {
