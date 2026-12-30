@@ -1,10 +1,10 @@
-# Local KREF support
+# KREF support
 
-The standalone Cargo manifest builds without a checkout of kira-reference.
-For the optional KREF v1 adapter, use the integration manifest prepared by
-`integrations/prepare.py` from the kira-reference repository. Run Cargo with
-`--features kref` against that manifest. The integration build uses the Rust
-minimum declared in `package.metadata.kref`.
+Build with Rust 1.100.1 or later and `cargo build --locked --features kref`
+to use kira-reference 0.1.0 from crates.io. The default features are unchanged.
+
+This checkout uses kira-bam 0.6.4 from `../kira-bam`.
+Cargo needs the sibling checkout even when the optional feature is disabled.
 
 When counting against a KREF annotation or a KREF-derived KCI, the alignment's
 @SQ lengths and M5 checksums are compared with the shared reference dictionary.

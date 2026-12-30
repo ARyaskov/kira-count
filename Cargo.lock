@@ -77,6 +77,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "bit-set"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -432,14 +438,13 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "kira-bam"
-version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4b4675da7f6d05d3ebbb8d489999bd0f8f948615f890ef2f13cab36b928f661"
+version = "0.6.4"
 dependencies = [
  "anyhow",
  "bstr",
  "clap",
  "flate2",
+ "kira-reference",
  "memmap2",
  "noodles-bam",
  "noodles-bgzf",
@@ -457,12 +462,13 @@ dependencies = [
 
 [[package]]
 name = "kira-count"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "crc32fast",
  "flate2",
  "kira-bam",
+ "kira-reference",
  "kira-scio",
  "memmap2",
  "noodles-bam",
@@ -473,6 +479,24 @@ dependencies = [
  "proptest",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "kira-reference"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ad18f95ffd34a589404a3babc290bfca4807648c79cec800e3d34b34cc8d74c5"
+dependencies = [
+ "base64",
+ "clap",
+ "crc32fast",
+ "flate2",
+ "md-5",
+ "memmap2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]
