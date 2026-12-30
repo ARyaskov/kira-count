@@ -363,6 +363,8 @@ pub struct CountRun {
     pub feature_type: String,
     /// Actual grouping key used to construct the feature axis.
     pub group_by: String,
+    annotation_format: String,
+    counting_unit: CountingUnit,
     /// Interned feature identifiers (counter row order).
     pub feature_ids: Vec<String>,
     /// Annotation records as parsed (empty when loaded from a KCI index).
@@ -383,6 +385,37 @@ pub struct CountRun {
 }
 
 impl CountRun {
+    /// Biological entity represented by a row when the grouping identifies one.
+    pub fn row_entity(&self) -> Option<&str> {
+        match (self.annotation_format.as_str(), self.group_by.as_str()) {
+            ("gtf" | "gff3" | "kref", "gene_id") => Some("gene"),
+            ("gtf" | "gff3" | "kref", "transcript_id") => Some("transcript"),
+            ("gff3", "ID") => Some(&self.feature_type),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn count_units(&self, fractional: bool) -> (&'static str, &'static str) {
+        let counted = self.counting_unit.name();
+        (
+            counted,
+            if fractional {
+                "weighted-count"
+            } else {
+                counted
+            },
+        )
+    }
+
+    pub(crate) fn feature_metadata(&self) -> serde_json::Value {
+        serde_json::json!({
+            "feature_type": self.feature_type,
+            "annotation_feature_type": self.feature_type,
+            "group_by": self.group_by,
+            "row_entity": self.row_entity(),
+        })
+    }
+
     pub(crate) fn settings(
         &self,
         params: &CountParams,
@@ -402,14 +435,13 @@ impl CountRun {
             "missing_nh": format!("{:?}", f.missing_nh).to_lowercase(),
             "assign_all": f.assign_to_all, "fractional": f.fractional,
         });
-        Ok(serde_json::json!({
-            "feature_type": self.feature_type, "group_by": self.group_by,
+        let fields = serde_json::json!({
             "group_values": self.annotation_provenance.as_ref().map(|p| &p.group_values),
             "annotation_fingerprint": self.fingerprint, "index": params.index, "annotation": params.annotation,
             "reference": params.reference, "region": self.region, "missing_selected_contigs": self.coverage_gaps.iter()
                 .map(|(sample, names)| (sample, names.as_ref())).collect::<Vec<_>>(),
             "coverage": self.coverage.name(),
-            "counting_unit": params.unit.name(), "seed": params.seed,
+            "counting_unit": self.counting_unit.name(), "seed": params.seed,
             "mode": match params.mode {
                 OverlapMode::Union => "union",
                 OverlapMode::IntersectionStrict => "intersection-strict",
@@ -423,7 +455,14 @@ impl CountRun {
             "reference_coverage": options.reference.coverage.name(), "strict_reference": options.reference.strict,
             "reference_verification": options.reference.verification.name(),
             "threads": params.threads, "memory_limit_bytes": params.memory_limit, "filters": filters
-        }))
+        });
+        let mut metadata = self.feature_metadata();
+        if let (Some(metadata), serde_json::Value::Object(fields)) =
+            (metadata.as_object_mut(), fields)
+        {
+            metadata.extend(fields);
+        }
+        Ok(metadata)
     }
 
     /// Whether this result covers the entire selected feature space.
@@ -536,6 +575,7 @@ pub fn for_each_count_column(
     let LoadedFeatures {
         feature_type,
         group_by,
+        annotation_format,
         records,
         index,
         fingerprint,
@@ -707,6 +747,8 @@ pub fn for_each_count_column(
     Ok(CountRun {
         feature_type,
         group_by,
+        annotation_format,
+        counting_unit: config.unit,
         feature_ids: index.feature_ids.clone(),
         records,
         index,
@@ -1054,6 +1096,7 @@ fn check_reference(
 struct LoadedFeatures {
     feature_type: String,
     group_by: String,
+    annotation_format: String,
     records: Vec<FeatureRecord>,
     index: FeatureIndex,
     fingerprint: String,
@@ -1101,6 +1144,7 @@ fn load_features(
         let provenance = kci_index.provenance().cloned();
         let feature_type = kci_index.feature_type().to_owned();
         let group_by = kci_index.group_by().to_owned();
+        let annotation_format = kci_index.format().to_owned();
         let load_phases = kci_index.load_phases;
         let unions = Instant::now();
         let (index, dictionary, reference_order) = kci_index.into_counting_parts();
@@ -1120,6 +1164,7 @@ fn load_features(
         return Ok(LoadedFeatures {
             feature_type,
             group_by,
+            annotation_format,
             records: Vec::new(),
             index,
             fingerprint,
@@ -1165,6 +1210,7 @@ fn load_features(
     Ok(LoadedFeatures {
         feature_type: params.feature_type.clone(),
         group_by: params.group_by.clone(),
+        annotation_format: annotation_format_name(format).into(),
         records,
         index,
         provenance: Some(kci::BuildProvenance {

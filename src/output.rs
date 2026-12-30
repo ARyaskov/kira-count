@@ -983,6 +983,11 @@ pub fn write_count_run_bundle(
     run.require_complete_coverage()?;
     let counters: Vec<_> = run.counters.iter().collect();
     validate_matrix_axes(&run.feature_ids, &run.samples, &counters, fractional)?;
+    let mut metadata = run.feature_metadata();
+    let (counting_unit, source_unit) = run.count_units(fractional);
+    metadata["counting_unit"] = counting_unit.into();
+    metadata["source_unit"] = source_unit.into();
+    metadata["coverage"] = run.coverage().name().into();
     publish_matrix_bundle(dir, |stage| {
         write_compressed(&stage.join("matrix.mtx.gz"), true, |w| {
             write_mtx_multi(w, &run.feature_ids, &run.samples, &counters, fractional)
@@ -992,7 +997,7 @@ pub fn write_count_run_bundle(
             &run.feature_ids,
             &run.samples,
             fractional,
-            Some(serde_json::json!({ "coverage": run.coverage().name() })),
+            Some(metadata),
         )
     })
 }
@@ -1043,12 +1048,7 @@ pub(crate) fn stream_bulk_bundle(
         fs::remove_file(coords)?;
         qc.flush()?;
         let mut settings = run.settings(params, options)?;
-        settings["source_unit"] = (if fractional {
-            "weighted-count"
-        } else {
-            params.unit.name()
-        })
-        .into();
+        settings["source_unit"] = run.count_units(fractional).1.into();
         settings["sample_qc"] = "sample_qc.jsonl".into();
         write_bulk_axes(
             stage,

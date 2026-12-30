@@ -45,3 +45,14 @@ sixteen for weighted tables on disk. Plain Matrix Market output stages
 nonzero coordinates. A single sample does not require a transpose spool.
 The collecting library API `run_count` still returns all counters. Use
 `for_each_count_column` when retaining all sample vectors is unnecessary.
+
+## Row identity
+
+`annotation_feature_type` records the selected annotation entries.
+`group_by` records the grouping attribute. For example, exon entries grouped
+by gene_id produce `row_entity=gene`. Grouping by transcript_id produces
+transcript rows. Custom groups can have a null row entity. Schema 1 retains
+the original feature_type field. The matching kira-matrix reader preserves
+these distinctions and provides `read_complete` to require explicit coverage.
+Legacy input without a coverage declaration keeps its unknown observation
+counts when regrouped.
