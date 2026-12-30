@@ -8,7 +8,8 @@
 //! For [`InputOrder::Pos`] and [`InputOrder::Unsorted`], small inputs stay
 //! in memory. Larger inputs spill length-prefixed records to hash partitions.
 //! Oversized partitions split recursively, keeping a QNAME together.
-//! The budget applies to encoded data. Decoded records require additional memory.
+//! Partitioning accounts for encoded bytes and an estimate of decoded memory.
+//! Allocator overhead and an indivisible group require additional memory.
 //!
 //! For [`InputOrder::Name`], one group is buffered and the names of
 //! visited groups are retained within an operational budget. A name
@@ -385,12 +386,13 @@ fn split_partition(
     path: &Path,
     shift: u32,
     max_buffer: usize,
+    estimate_decoded: bool,
     spill: &mut TempSpill,
     leaves: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let mut input = std::io::BufReader::new(File::open(path)?);
-    let mut writers: Vec<Option<(PathBuf, BufWriter<File>, u64)>> =
-        (0..PARTITIONS).map(|_| None).collect();
+    type PartitionWriter = (PathBuf, BufWriter<File>, u64, usize);
+    let mut writers: Vec<Option<PartitionWriter>> = (0..PARTITIONS).map(|_| None).collect();
     let mut payload = Vec::new();
     let mut first_name: Option<String> = None;
     let mut distinct_name = false;
@@ -430,35 +432,54 @@ fn split_partition(
             ));
             let file = File::create_new(&child)?;
             spill.paths.push((part, child.clone()));
-            *slot = Some((child, BufWriter::new(file), 0));
+            *slot = Some((child, BufWriter::new(file), 0, 0));
         }
-        let (_, writer, bytes) = slot.as_mut().expect("writer created");
+        let (_, writer, bytes, decoded) = slot.as_mut().expect("writer created");
         writer.write_all(&len_buf)?;
         writer.write_all(&payload)?;
         *bytes += u64::from(len) + 4;
+        *decoded = decoded.saturating_add(decoded_frame_estimate(len as usize + 4));
     }
-    if !distinct_name {
+    if !distinct_name && (!estimate_decoded || fs::metadata(path)?.len() > max_buffer as u64) {
         return Err(Error::Config(format!(
             "QNAME `{}` exceeds --memory-limit ({max_buffer} bytes); increase the limit (spill location: --tmp-dir)",
             first_name.unwrap_or_default()
         )));
     }
-    for (child, mut writer, bytes) in writers.into_iter().flatten() {
+    for (child, mut writer, bytes, decoded) in writers.into_iter().flatten() {
         writer.flush()?;
         drop(writer);
-        if bytes > max_buffer as u64 {
+        if bytes > max_buffer as u64 || (estimate_decoded && distinct_name && decoded > max_buffer)
+        {
             if shift >= 60 {
                 return Err(Error::Config(format!(
                     "hash partition collision exceeded --memory-limit ({max_buffer} bytes); increase the limit"
                 )));
             }
-            split_partition(&child, shift + 6, max_buffer, spill, leaves)?;
+            split_partition(
+                &child,
+                shift + 6,
+                max_buffer,
+                estimate_decoded,
+                spill,
+                leaves,
+            )?;
             fs::remove_file(child)?;
         } else {
             leaves.push(child);
         }
     }
     Ok(())
+}
+
+// Conservative accounting for decoded records, duplicated names and per-group
+// containers. Allocation slack and exceptionally large single groups are separate.
+fn decoded_frame_estimate(frame_bytes: usize) -> usize {
+    frame_bytes.saturating_mul(2).saturating_add(
+        size_of::<AlignmentRecord>()
+            .saturating_mul(2)
+            .saturating_add(256),
+    )
 }
 
 /// Fragment source over one alignment reader.
@@ -740,10 +761,17 @@ impl FragmentSource {
                 }
             };
             self.records_in += 1;
-            let same = self
-                .current
-                .as_ref()
-                .is_some_and(|frag| frag.qname == record.qname);
+            if record.qname == "*" && SamFlags(record.flag).paired() {
+                return Err(Error::Format(
+                    "paired alignment has no QNAME; fragment grouping requires a template name"
+                        .to_string(),
+                ));
+            }
+            let same = record.qname != "*"
+                && self
+                    .current
+                    .as_ref()
+                    .is_some_and(|frag| frag.qname == record.qname);
             if same {
                 self.current
                     .as_mut()
@@ -751,7 +779,9 @@ impl FragmentSource {
                     .records
                     .push(record);
             } else {
-                self.remember_group_name(&record.qname)?;
+                if record.qname != "*" {
+                    self.remember_group_name(&record.qname)?;
+                }
                 let next = Fragment {
                     qname: record.qname.clone(),
                     records: vec![record],
@@ -814,10 +844,16 @@ impl FragmentSource {
             self.records_emitted += 1;
             map.entry(record.qname.clone()).or_default().push(record);
         }
-        let mut names: Vec<String> = map.keys().cloned().collect();
-        names.sort();
-        for name in names {
-            let mut records = map.remove(&name).expect("key from this map");
+        let mut groups: Vec<_> = map.into_iter().collect();
+        groups.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        for (mut name, mut records) in groups {
+            // Anonymous unpaired records use a private grouping key while on disk.
+            if name.starts_with('\0') {
+                name = "*".to_owned();
+                for record in &mut records {
+                    record.qname = "*".to_owned();
+                }
+            }
             records.sort_by(|a, b| {
                 (a.ref_id, a.pos, a.flag, a.mapq, a.tlen, a.nh)
                     .cmp(&(b.ref_id, b.pos, b.flag, b.mapq, b.tlen, b.nh))
@@ -841,6 +877,8 @@ impl FragmentSource {
         };
         let mut writers: Vec<Option<BufWriter<File>>> = (0..PARTITIONS).map(|_| None).collect();
         let mut partition_bytes = vec![0u64; PARTITIONS];
+        let mut partition_decoded = vec![0usize; PARTITIONS];
+        let mut pending_decoded = 0usize;
         let mut frame = Vec::new();
         // Keep the first bounded batch in memory. Spill files and a
         // directory are only created if a subsequent frame exceeds it.
@@ -859,15 +897,34 @@ impl FragmentSource {
                 let writer = writer_slot.as_mut().expect("partition writer just created");
                 writer.write_all(frame)?;
                 partition_bytes[partition] += frame.len() as u64;
+                partition_decoded[partition] = partition_decoded[partition]
+                    .saturating_add(decoded_frame_estimate(frame.len()));
                 Ok(())
             };
 
-        while let Some(record) = self.reader.next_record(&mut self.scratch)? {
+        while let Some(mut record) = self.reader.next_record(&mut self.scratch)? {
             self.records_in += 1;
+            if record.qname == "*" {
+                if SamFlags(record.flag).paired() {
+                    return Err(Error::Format(
+                        "paired alignment has no QNAME; fragment grouping requires a template name"
+                            .to_string(),
+                    ));
+                }
+                // NUL is not permitted in SAM QNAMEs, so this cannot collide
+                // with an input name. Restore the public name after grouping.
+                record.qname = format!("\0{}", self.records_in);
+            }
             let partition = (fnv1a(record.qname.as_bytes()) as usize) % PARTITIONS;
             frame.clear();
             encode_record(&record, &mut frame)?;
-            if spill_dir.is_none() && pending.len().saturating_add(frame.len()) <= self.max_buffer {
+            let decoded = decoded_frame_estimate(frame.len());
+            if spill_dir.is_none()
+                && pending.len().saturating_add(frame.len()) <= self.max_buffer
+                && (pending.is_empty()
+                    || pending_decoded.saturating_add(decoded) <= self.max_buffer)
+            {
+                pending_decoded = pending_decoded.saturating_add(decoded);
                 pending.extend_from_slice(&frame);
                 pending_partitions.push(partition);
                 continue;
@@ -928,8 +985,10 @@ impl FragmentSource {
         let initial_paths = spill.paths.clone();
         let mut leaves = Vec::new();
         for (partition, path) in initial_paths {
-            if partition_bytes[partition] > self.max_buffer as u64 {
-                split_partition(&path, 6, self.max_buffer, &mut spill, &mut leaves)?;
+            if partition_bytes[partition] > self.max_buffer as u64
+                || partition_decoded[partition] > self.max_buffer
+            {
+                split_partition(&path, 6, self.max_buffer, true, &mut spill, &mut leaves)?;
                 fs::remove_file(&path)?;
             } else {
                 leaves.push(path);
