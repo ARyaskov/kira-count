@@ -31,8 +31,16 @@ provide dictionary coverage, with no evidence that the original alignments
 used those sequence bases. When the aligner emits M5, it hashes the actual
 indexed bases or the reference used by the in-memory alignment.
 
-The complete QNAME set is retained in memory to validate collation, and one
-template is buffered at a time.
+The wrapper requires kira-count on PATH or an explicit --kira-bin path.
+It checks the FASTA header and invokes the Rust tag_observed_loci routine via
+the tag-loci subcommand. It needs a seekable SAM file. For a SAM stream whose
+reference was already checked, use kira-count tag-loci --observed-alignments
+with stdin and stdout. Discard stdout on any error, including a late collation
+failure. Name validation uses disk partitions under --tmp-dir, subject to
+--max-temporary-bytes. The wrapper defaults to a 64 MiB working budget.
+--max-records-per-template and --max-bytes-per-template bound each QNAME.
+Within each group, different RG values are processed independently. Compatible
+one-based HI permutations are preserved, including values present on one mate.
 
 Alternative single-end records receive consecutive `HI` values. For paired
 records, the adapter requires a unique reciprocal reference, position, mate
@@ -49,7 +57,7 @@ The adapter writes a temporary file in the destination directory and publishes
 it only after validation. It refuses an existing output path and does not replace
 either input. The filesystem must support creating a hard link in that directory.
 
-Run the dependency-free checks with `python3 -B -m unittest discover -s
+Run the adapter checks with `python3 -B -m unittest discover -s
 scripts/interop -p 'test_aligner_profile.py'`. An additional integration test
 requires `pysam` and environment variables `KIRA_ALIGNER_BIN` and
 `KIRA_COUNT_BIN` pointing to built executables. It runs the aligner and adapter,

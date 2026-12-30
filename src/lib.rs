@@ -24,6 +24,7 @@ pub mod kci;
 pub mod output;
 pub mod pairing;
 pub mod pipeline;
+pub mod profile;
 pub mod simd;
 
 /// Crate version, taken from the package manifest at compile time.

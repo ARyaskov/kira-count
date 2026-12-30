@@ -368,7 +368,13 @@ pub struct CollationLimits {
 }
 
 impl CollationLimits {
-    fn check(self, name: &str, records: usize, bytes: usize, budget: usize) -> Result<()> {
+    pub(crate) fn check(
+        self,
+        name: &str,
+        records: usize,
+        bytes: usize,
+        budget: usize,
+    ) -> Result<()> {
         let record_limit = self.max_records_per_template.unwrap_or(1_000_000);
         let byte_limit = self.max_bytes_per_template.unwrap_or(budget.max(1 << 20));
         if records > record_limit || bytes > byte_limit {
@@ -380,7 +386,7 @@ impl CollationLimits {
     }
 }
 
-fn record_bytes(record: &AlignmentRecord) -> usize {
+pub(crate) fn record_bytes(record: &AlignmentRecord) -> usize {
     let tag_bytes: usize = [&record.rg, &record.cb, &record.ub]
         .into_iter()
         .flatten()
@@ -1165,7 +1171,7 @@ pub fn fragment_source_with_limits(
 // Store names in hash partitions once in-memory repeat validation reaches
 // its working budget. A final bounded pass checks exact names before success.
 #[derive(Debug)]
-struct NameValidator {
+pub(crate) struct NameValidator {
     // Close open files before the temporary paths are removed on drop.
     writers: Vec<Option<BufWriter<File>>>,
     spill: TempSpill,
@@ -1175,7 +1181,7 @@ struct NameValidator {
 }
 
 impl NameValidator {
-    fn new(tmp_dir: Option<&Path>, limit: Option<u64>) -> Result<Self> {
+    pub(crate) fn new(tmp_dir: Option<&Path>, limit: Option<u64>) -> Result<Self> {
         let tag = NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let directory = match tmp_dir {
@@ -1198,7 +1204,7 @@ impl NameValidator {
         })
     }
 
-    fn insert(&mut self, name: &str) -> Result<()> {
+    pub(crate) fn insert(&mut self, name: &str) -> Result<()> {
         let partition = (fnv1a(name.as_bytes()) as usize) % PARTITIONS;
         let writer = &mut self.writers[partition];
         if writer.is_none() {
@@ -1225,7 +1231,7 @@ impl NameValidator {
         Ok(())
     }
 
-    fn validate(mut self, max_buffer: usize) -> Result<String> {
+    pub(crate) fn validate(mut self, max_buffer: usize) -> Result<String> {
         for writer in self.writers.iter_mut().flatten() {
             writer.flush()?;
         }

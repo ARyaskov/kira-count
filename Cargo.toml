@@ -34,6 +34,7 @@ include = [
     "/src/output.rs",
     "/src/pairing.rs",
     "/src/pipeline.rs",
+    "/src/profile.rs",
     "/src/simd.rs",
 ]
 

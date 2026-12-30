@@ -79,6 +79,12 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Add NH/HI for emitted alignments from name-collated SAM on stdin.
+    TagLoci {
+        /// Acknowledge that undiscovered loci are outside the reported NH.
+        #[arg(long, required = true)]
+        observed_alignments: bool,
+    },
     /// Build a KCI annotation index from an annotation file.
     Index {
         /// Annotation file (GTF, GFF3, BED, SAF, or KREF with the kref Cargo feature)
@@ -520,6 +526,13 @@ pub fn entry() -> Result<()> {
         verbose: cli.verbose,
     };
     match cli.command {
+        Command::TagLoci { .. } => crate::profile::tag_observed_loci(
+            std::io::stdin().lock(),
+            std::io::BufWriter::new(std::io::stdout().lock()),
+            usize::try_from(globals.memory_limit).unwrap_or(usize::MAX),
+            globals.tmp_dir.as_deref(),
+            globals.collation,
+        ),
         Command::Index {
             annotation,
             output,

@@ -99,6 +99,34 @@ class AlignerProfileTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.out.exists())
 
+    def test_read_groups_preserve_hit_indices_in_arbitrary_order(self):
+        primary = "r\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII"
+        secondary = "r\t256\tchr1\t21\t60\t4M\t*\t0\t0\tACGT\tIIII"
+        result = self.run_adapter(primary + "\tRG:Z:a\n" + primary + "\tRG:Z:b\n"
+                                  + secondary + "\tRG:Z:a\tHI:i:1\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = self.out.read_text().splitlines()[2:]
+        self.assertTrue(rows[0].endswith("NH:i:2\tHI:i:2"))
+        self.assertTrue(rows[1].endswith("NH:i:1\tHI:i:1"))
+        self.assertTrue(rows[2].endswith("HI:i:1\tNH:i:2"))
+
+    def test_late_collation_and_resource_failures_are_atomic(self):
+        scratch = self.root / "scratch"
+        scratch.mkdir()
+        row = "{}\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n"
+        body = "".join(row.format(i) for i in range(10000))
+        for data, options in [
+            (body + row.format(0), ["--memory-limit", "1M"]),
+            (body, ["--max-temporary-bytes", "64"]),
+            (body, ["--max-bytes-per-template", "64"]),
+            (row.format(0) * 2, ["--max-records-per-template", "1"]),
+            (row.format(0).rstrip() + "\tHI:i:0\n", []),
+        ]:
+            result = self.run_adapter(data, self.header, "--tmp-dir", str(scratch), *options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.out.exists())
+            self.assertEqual(list(scratch.iterdir()), [])
+
     def test_output_cannot_be_overwritten(self):
         self.out.write_text("keep")
         result = self.run_adapter("r\t0\tchr1\t1\t60\t4M\t*\t0\t0\tACGT\tIIII\n")

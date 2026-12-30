@@ -1203,7 +1203,7 @@ fn sam_sq(line: &str) -> Result<Option<SamReference>> {
 
 /// Parses one SAM alignment line, returning the record and any reference
 /// names absent from the header.
-fn parse_sam_line(
+pub(crate) fn parse_sam_line(
     line: &str,
     ref_index: &HashMap<String, u32>,
 ) -> Result<(AlignmentRecord, Vec<String>)> {
