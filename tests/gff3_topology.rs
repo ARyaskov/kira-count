@@ -141,3 +141,49 @@ fn invalid_circular_geometry_is_rejected() {
     ]);
     assert!(!ok && err.contains("one revolution"), "{err}");
 }
+
+#[test]
+fn unknown_strand_and_fasta_are_accepted_by_direct_and_index_paths() {
+    let tmp = TempDir::new();
+    let gff = tmp.0.join("feature.gff3");
+    let sam = tmp.0.join("reads.sam");
+    let kci = tmp.0.join("feature.kci");
+    fs::write(
+        &gff,
+        concat!(
+            "##gff-version 3\n",
+            "c\ts\texon\t2\t5\t.\t?\t.\tgene_id=g\n",
+            "##FASTA\n>c\nAAAAAAAAAA\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &sam,
+        "@SQ\tSN:c\tLN:10\nr\t0\tc\t3\t60\t2M\t*\t0\t0\tAA\t*\tNH:i:1\n",
+    )
+    .unwrap();
+    let (ok, direct, err) = run(&[
+        "count",
+        "--unit",
+        "alignment",
+        "--bam",
+        path(&sam),
+        "--annotation",
+        path(&gff),
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(direct, "g\t1\n");
+    let (ok, _, err) = run(&["index", "--annotation", path(&gff), "--output", path(&kci)]);
+    assert!(ok, "{err}");
+    let (ok, indexed, err) = run(&[
+        "count",
+        "--unit",
+        "alignment",
+        "--bam",
+        path(&sam),
+        "--index",
+        path(&kci),
+    ]);
+    assert!(ok, "{err}");
+    assert_eq!(indexed, direct);
+}

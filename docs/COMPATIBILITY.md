@@ -16,6 +16,9 @@ python scripts/differential/reference_suite.py --kira-bin target/debug/kira-coun
 ```
 
 - featureCounts 2.1.1 checks labeled count vectors and all 14 summary rows.
+  The comparator also checks merged length and the multiset of linked exon
+  tuples (Chr, Start, End, Strand). Equal coordinates retain their multiplicity.
+  The order of exons within a gene may differ.
   Fractional tables allow an absolute difference of 0.005 because the reference
   prints two decimals. Other featureCounts comparisons require exact counts.
 - HTSeq-count 2.0.5 checks all genes and all five special counters. The tolerance
@@ -61,7 +64,7 @@ python scripts/differential/reference_suite.py --kira-bin target/debug/kira-coun
 | `-s yes` / `no` / `reverse` | mapped to forward / unstranded / reverse | CLI | `-s yes` (forward) is the profile default — *different* from featureCounts |
 | `-a 10` (min alignment quality) | `min_mapq = 10` in the `htseq` profile | EXACT semantic | 255 (unavailable) passes the quality filter, matching HTSeq 2.0.5 |
 | `-t exon`, `-i gene_id` | `--feature-type exon`, `--group-by gene_id` defaults | CLI | |
-| `-r pos` / `name` | Same flags and `name` default as HTSeq 2.0.5 | PARTIAL | `-r name` validates contiguous QNAME groups within the memory budget and retries an improperly grouped file with external collation. Stdin requires `-r pos` if the groups are noncontiguous or the validator cannot fit them. |
+| `-r pos` / `name` | Same flags and `name` default as HTSeq 2.0.5 | PARTIAL | `-r name` validates contiguous QNAME groups within the memory budget and retries an improperly grouped file with external collation. Stdin requires `-r pos` if the groups are noncontiguous. Exact validation spills names to disk when necessary. |
 | alignment files first, annotation LAST positional | same positional convention | CLI | |
 | `--nonunique none/all/fraction` | `none` / `all` / `fraction`, same meaning | EXACT semantic | plus an extra deterministic seeded pick mode not in HTSeq |
 | HTSeq default: don't count multimappers | `NonUnique::None` is the `htseq` profile default | EXACT semantic | a missing `NH` tag is never treated as a confirmed unique alignment |
@@ -74,6 +77,14 @@ python scripts/differential/reference_suite.py --kira-bin target/debug/kira-coun
 | HTSeq Python-ecosystem features (multiple feature types per pass, `--mode` fallbacks) | UNSUPPORTED | | single-pass multi-feature counting is deferred |
 
 ## featureCounts 2.1.1 (`kira-count featurecounts`)
+
+The checked executable rejects a purely single-end file under `-p`. In a
+mixed library it keeps unpaired reads even with `-s 1`. The `-B` option
+counts them as singletons. The Kira extension `--exclude-unpaired` counts
+them under Read_Type. In default fragment assignment, a feature supported by
+both mates wins over one seen by only one mate. The `-O` and `--largestOverlap`
+options use their own selection rules. Competing exclusions are tested
+separately for alignment and fragment counting.
 
 | featureCounts feature | kira-count | Category | Notes |
 |---|---|---|---|

@@ -61,6 +61,29 @@ fn count_cell(counter: &Counter, index: usize, fractional: bool) -> String {
     }
 }
 
+fn validate_table_counters(rows: usize, counters: &[&Counter]) -> Result<()> {
+    for counter in counters {
+        if counter.n_features != rows
+            || counter.integer.len() != rows
+            || (!counter.fractional.is_empty() && counter.fractional.len() != rows)
+        {
+            return Err(Error::Config(
+                "table counter length differs from feature axis".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_table_columns(names: &[String], columns: usize) -> Result<()> {
+    if names.len() != columns {
+        return Err(Error::Config(
+            "table requires one value column per sample name".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Writes the native per-feature table: rows sorted by feature id, one
 /// count column. With `fractional` the count is the exact fixed-point
 /// total; otherwise only the integer vector is printed.
@@ -71,6 +94,7 @@ pub fn write_native(
     fmt: TableFormat,
     fractional: bool,
 ) -> Result<()> {
+    validate_table_counters(feature_ids.len(), &[counter])?;
     let mut order: Vec<usize> = (0..feature_ids.len()).collect();
     order.sort_unstable_by(|&a, &b| feature_ids[a].cmp(&feature_ids[b]));
     for i in order {
@@ -95,6 +119,7 @@ pub fn write_htseq(
     counter: &Counter,
     fractional: bool,
 ) -> Result<()> {
+    validate_table_counters(feature_ids.len(), &[counter])?;
     let mut order: Vec<usize> = (0..feature_ids.len()).collect();
     order.sort_unstable_by(|&a, &b| feature_ids[a].cmp(&feature_ids[b]));
     for i in order {
@@ -123,6 +148,8 @@ pub fn write_native_multi(
     fmt: TableFormat,
     fractional: bool,
 ) -> Result<()> {
+    validate_table_columns(sample_names, counters.len())?;
+    validate_table_counters(feature_ids.len(), counters)?;
     let join = |cells: &[String]| match fmt {
         TableFormat::Tsv => cells.join("\t"),
         TableFormat::Csv => cells
@@ -156,6 +183,7 @@ pub fn write_htseq_multi(
     counters: &[&Counter],
     fractional: bool,
 ) -> Result<()> {
+    validate_table_counters(feature_ids.len(), counters)?;
     let mut order: Vec<usize> = (0..feature_ids.len()).collect();
     order.sort_unstable_by(|&a, &b| feature_ids[a].cmp(&feature_ids[b]));
     for i in order {
@@ -274,8 +302,7 @@ pub fn build_featurecounts_rows(
 /// line, the `Geneid Chr Start End Strand Length <samples>` header and one
 /// row per gene in [`build_featurecounts_rows`] order. Multi-value columns
 /// are joined with `;` and sample columns follow `sample_names` (the input
-/// order). Rows and counters are indexed in parallel; a counter shorter
-/// than `rows` yields 0 for the missing entries.
+/// order). Rows and counters are indexed in parallel and must have equal lengths.
 pub fn write_featurecounts(
     w: &mut dyn Write,
     rows: &[FeatureCountsRow],
@@ -284,6 +311,16 @@ pub fn write_featurecounts(
     fractional: bool,
     program_line: &str,
 ) -> Result<()> {
+    validate_table_columns(sample_names, counters.len())?;
+    validate_table_counters(rows.len(), counters)?;
+    for row in rows {
+        let n = row.chr.len();
+        if n != row.start.len() || n != row.end.len() || n != row.strand.len() {
+            return Err(Error::Config(
+                "featureCounts row metadata lengths differ".into(),
+            ));
+        }
+    }
     writeln!(w, "# Program:{program_line}")?;
     let mut header: Vec<String> = ["Geneid", "Chr", "Start", "End", "Strand", "Length"]
         .into_iter()
@@ -338,6 +375,7 @@ pub fn write_featurecounts_summary(
     sample_names: &[String],
     stats: &[&Stats],
 ) -> Result<()> {
+    validate_table_columns(sample_names, stats.len())?;
     let mut header = vec!["Status".to_string()];
     header.extend(sample_names.iter().cloned());
     writeln!(w, "{}", header.join("\t"))?;
@@ -1314,7 +1352,9 @@ mod tests {
         assert_eq!(rows[0].strand, vec![Strand::Forward, Strand::Forward]);
         assert_eq!(rows[0].length, 300);
 
-        let counter = counter();
+        let mut counter = Counter::new(1);
+        counter.add(&assigned(&[(0, SCALE)]));
+        counter.add(&assigned(&[(0, SCALE)]));
         let samples = vec!["S1".to_string()];
         let counters = vec![&counter];
         assert_eq!(
@@ -1332,6 +1372,36 @@ mod tests {
                 "G\tchr1;chr1\t100;150\t199;399\t+;+\t300\t2\n"
             )
         );
+    }
+
+    #[test]
+    fn table_writers_reject_axis_mismatch_before_writing() {
+        let ids = vec!["g1".to_string(), "g2".to_string()];
+        let short = Counter::new(1);
+        let mut output = Vec::new();
+        assert!(write_native(&mut output, &ids, &short, TableFormat::Tsv, false).is_err());
+        assert!(output.is_empty());
+        assert!(write_htseq(&mut output, &ids, &short, false).is_err());
+        assert!(write_htseq_multi(&mut output, &ids, &[&short], false).is_err());
+        let correct = Counter::new(2);
+        assert!(
+            write_native_multi(&mut output, &ids, &[], &[&correct], TableFormat::Tsv, false)
+                .is_err()
+        );
+        assert!(write_featurecounts_summary(&mut output, &[], &[&correct.stats]).is_err());
+        let row = FeatureCountsRow {
+            geneid: "g".into(),
+            chr: vec!["c".into()],
+            start: vec![1],
+            end: vec![2],
+            strand: vec![],
+            length: 2,
+        };
+        assert!(
+            write_featurecounts(&mut output, &[row], &["s".into()], &[&short], false, "test")
+                .is_err()
+        );
+        assert!(output.is_empty());
     }
 
     /// Executed featureCounts 2.1.1 grounding (modes.gtf / GM): a

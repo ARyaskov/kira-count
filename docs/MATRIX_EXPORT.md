@@ -9,6 +9,23 @@ Choose `--out-format mtx-bundle --output counts-dir` to preserve both axes:
 - `features.tsv.gz` contains one feature identifier per row.
 - `samples.tsv.gz` contains one sample label per column.
 - `metadata.json` identifies the axis semantics, shape, numeric field and units.
+- CLI bundles include `sample_qc.jsonl` in column order, with per-sample
+  record counts, assignment diagnostics and decimal weights.
+
+The CLI requires every selected annotation contig in each input dictionary.
+Region queries and headerless inputs cannot certify whole-assay coverage.
+Dictionary coverage alone does not guarantee that an upstream BAM is complete.
+For partial data use a table or plain matrix and retain the run summary.
+The CLI stages nonzero coordinates on disk and releases each column before
+reading the next. Preserve coordinate indices when importing column-major data.
+
+`counting_unit` identifies read, fragment or alignment. `source_unit` equals
+that unit for integer counts and is `weighted-count` for real matrices.
+Older kira-matrix builds that lack fragment and alignment units reject the
+new integer labels. Upgrade the reader together with the producer. The
+low-level array writer lacks the original run settings and emits only basic
+axis metadata. The native `run` command records settings in `config` and
+per-column QC in `samples` in summary.json.
 
 Provide distinct input paths as sample labels. A bundle destination must be
 absent. Integer matrices retain raw assignment counts. Fractional matrices

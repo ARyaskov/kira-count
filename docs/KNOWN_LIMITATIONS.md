@@ -3,7 +3,7 @@
 ## Evidence and scope
 
 The [reference suite](COMPATIBILITY.md) checks synthetic alignments and
-annotations. It does not estimate accuracy on a cohort, validate a reference
+annotations. [Airway validation](VALIDATION.md) covers a small real subset. It does not estimate accuracy on a cohort, validate a reference
 assembly or establish equivalence to every version of the reference tools.
 The GenSum, RustQC, summarizeOverlaps, STAR, UMI-tools and alevin-fry
 interfaces have no corresponding differential result here. There is no

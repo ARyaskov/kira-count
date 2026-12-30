@@ -49,13 +49,14 @@ over entries `0..=i` (nondecreasing by construction).
 
 **Query.** For each covered block, binary search the prefix maxima for the
 first end greater than the query start. Find the first start at or beyond
-the query end within the validated bin range. Scan between the bounds and
-retain true overlaps. Union mode avoids building elementary intervals.
+the query end within the validated bin range. A maximum-end tree prunes
+subtrees with no possible hits, then the query scans matching groups of
+up to 64 entries. Smaller chromosomes use a direct scan. Union mode avoids building elementary intervals.
 Merged lengths are cached per feature across all reference sequences.
 
 **Cost.** `O(log n)` to locate plus `O(t)` for the `t` entries in the overlap range. Memory
 is `3·n` machine words of entries + `n` words of prefix maxima per chromosome (plus the
-shared interned name vectors). Identical block lists of the same feature on the same
+shared interned name vectors and two words per padded tree leaf). Identical block lists of the same feature on the same
 chromosome are deduplicated; different block lists (isoforms) coalesce into one merged
 segment list per feature.
 
@@ -73,8 +74,8 @@ cannot be divided across leaves. Each leaf is grouped by name and sorted
 before resolving read group, mate end and locus. Initial routing costs
 O(N). Each extra level reads and writes the records it splits.
 
-With `--order name`, a set verifies contiguity. A repeat or exhausted
-validation budget triggers a full retry for a reopenable input. Alignment
+With `--order name`, the validator spills exact names to hash partitions
+when its set fills. A repeated group triggers a retry for a reopenable input. Alignment
 units bypass grouping. See [resource allocation](ARCHITECTURE.md).
 
 ## 4. Fixed-point fractional accumulation (i128, SCALE = 1e9)

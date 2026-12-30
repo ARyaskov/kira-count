@@ -68,7 +68,7 @@ special counter (HTSeq names):
    none`, where the unit is classified `__alignment_not_unique` immediately (real
    featureCounts detects NH>1 reads before feature assignment). A **missing** `NH` tag is
    *not* treated as confirmed unique: it is tracked separately in `stats.missing_nh` and
-   contributes weight as if `nh == 1`.
+   uses the missing-NH policy described below.
 5. **Pairing / fragment length** — `--require-proper-pair`, `--skip-unmapped-mate`,
    `--min-fragment-len`, `--max-fragment-len` (a TLEN of 0 always passes the length
    bounds). If all fail → counted in `stats.filtered` (no special counter).
@@ -109,7 +109,12 @@ excludes 0x100 secondary alignments and retains 0x800 supplementary records.
 
 Native `--multimapping` resolves loci and `--assignment` resolves features
 within a locus. `--multimapping loci` requires a positive NH and, when NH
-exceeds one, a positive HI. `--missing-nh` accepts include, exclude or error.
+exceeds one, a positive HI. Strict evidence checks apply after record
+eligibility. Scoring supplementary segments as independent loci is rejected.
+Native CLI `--missing-nh detect` rejects observed secondary mappings with
+incomplete NH under unique-only counting. In alignment mode a primary cannot
+see other records. The library default and `include` assume multiplicity one
+when no NH exists. Use `exclude` to drop missing evidence or `error` to fail.
 The following legacy options are also supported.
 
 * **Feature ambiguity** — one unit overlaps several distinct meta-features. Default: the
@@ -132,8 +137,9 @@ recorded rather than silently equated with a confirmed unique alignment.
   share and read2 must oppose the feature strand.
 * **Reverse** — the same with both expectations inverted.
 
-Unstranded features (`.`, missing strand) always match any protocol. A feature with
-conflicting strand records in the annotation degrades to unstranded.
+Unstranded features (`.`, missing strand) always match any protocol. Conflicting
+known strands within a feature cause an index construction error. HTSeq
+stranded counting tests the blocks of each end independently.
 
 ## HTSeq vs featureCounts defaults are different
 

@@ -1,6 +1,6 @@
 # Parser smoke tests
 
-This standalone workspace declares two libFuzzer binaries. The KCI target
+This standalone workspace builds both libFuzzer binaries against the parent checkout. The KCI target
 loads arbitrary bytes and checks successful loads against validation.
 The annotation target exercises GTF, GFF3, BED and SAF.
 

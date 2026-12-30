@@ -181,7 +181,7 @@ pub struct FeatureRecord {
     /// For GTF this exposes the last occurrence of a key. Grouping is resolved
     /// separately from the complete ordered list of source values.
     pub attrs: BTreeMap<String, String>,
-    /// Covered blocks within `[start, end)`; a single interval except BED12.
+    /// Covered blocks. Circular GFF3 features can wrap outside the source span.
     pub blocks: Vec<Interval>,
     /// Parent identifiers (GFF3 `Parent`); otherwise empty.
     pub parents: Vec<String>,
@@ -780,9 +780,7 @@ fn parse_gff3(
         let line = line?;
         let line = line.trim_end_matches(['\r', '\n']);
         if line.starts_with("##FASTA") {
-            return Err(Error::Unsupported(
-                "embedded FASTA in GFF3 is not supported".to_string(),
-            ));
+            break;
         }
         if let Some(directive) = line.strip_prefix("##sequence-region ") {
             let fields: Vec<_> = directive.split_whitespace().collect();
@@ -838,7 +836,11 @@ fn parse_gff3(
         let fields = tab_fields(line, 9, "GFF3")?;
         let context = format!("GFF3 line {}", line_number + 1);
         let (start, end) = one_based_span(fields[3], fields[4], &context)?;
-        let strand = parse_strand(fields[6], &context)?;
+        let strand = if fields[6] == "?" {
+            Strand::Unknown
+        } else {
+            parse_strand(fields[6], &context)?
+        };
         if !matches!(fields[7], "." | "0" | "1" | "2") {
             return Err(Error::Format(format!(
                 "{context}: invalid phase `{}`",
@@ -1918,11 +1920,14 @@ mod tests {
     }
 
     #[test]
-    fn gff3_embedded_fasta_is_unsupported() {
-        let path = write_fixture("fasta.gff3", b"##FASTA\n>chr1\nACGT\n");
-        let err = parse(Path::new(&path), AnnotationFormat::Gff3, "exon", "ID", None)
-            .expect_err("embedded FASTA must be rejected");
-        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+    fn gff3_embedded_fasta_follows_annotation() {
+        let path = write_fixture(
+            "fasta.gff3",
+            b"chr1\ts\texon\t1\t2\t.\t?\t.\tID=e\n##FASTA\n>chr1\nACGT\n",
+        );
+        let records = parse(Path::new(&path), AnnotationFormat::Gff3, "exon", "ID", None).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].strand, Strand::Unknown);
     }
 
     /// Minimal gzip encoder for the fixture helper: stores one raw-deflate

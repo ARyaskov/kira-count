@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::counting::{Assignment, AssignmentStatus, SCALE, Stats};
+use crate::error::{Error, Result};
 
 /// Special HTSeq-style counters.
 pub const SPECIAL_NO_FEATURE: &str = "__no_feature";
@@ -115,33 +116,86 @@ impl Counter {
     /// Exact integer sums make the result independent of order; the fixed
     /// order only pins stats/warnings ordering.
     pub fn merge_thread_counters(counters: Vec<Counter>) -> Counter {
+        Self::try_merge_thread_counters(counters).expect("invalid counters passed to merge")
+    }
+
+    /// Merges counters after validating their dimensions and arithmetic bounds.
+    pub fn try_merge_thread_counters(counters: Vec<Counter>) -> Result<Counter> {
         let mut iter = counters.into_iter();
         let Some(mut merged) = iter.next() else {
-            return Counter::new(0);
+            return Ok(Counter::new(0));
         };
+        let validate = |counter: &Counter| -> Result<()> {
+            if counter.integer.len() != counter.n_features
+                || (!counter.fractional.is_empty()
+                    && counter.fractional.len() != counter.n_features)
+            {
+                return Err(Error::Config(
+                    "counter vectors do not match their feature count".into(),
+                ));
+            }
+            Ok(())
+        };
+        validate(&merged)?;
         for other in iter {
-            let shared = merged.n_features.min(other.n_features);
+            validate(&other)?;
             if other.n_features != merged.n_features {
-                merged.stats.warnings.push(format!(
+                return Err(Error::Config(format!(
                     "counter feature count {} differs from {}",
                     other.n_features, merged.n_features
-                ));
+                )));
             }
             if !other.fractional.is_empty() && merged.fractional.is_empty() {
                 merged.fractional.resize(merged.n_features, 0);
             }
-            for i in 0..shared {
-                merged.integer[i] += other.integer[i];
+            for i in 0..merged.n_features {
+                merged.integer[i] = merged.integer[i]
+                    .checked_add(other.integer[i])
+                    .ok_or_else(|| Error::Config("integer counter overflow".into()))?;
                 if !other.fractional.is_empty() {
-                    merged.fractional[i] += other.fractional[i];
+                    merged.fractional[i] = merged.fractional[i]
+                        .checked_add(other.fractional[i])
+                        .ok_or_else(|| Error::Config("fractional counter overflow".into()))?;
                 }
             }
             for (key, value) in &other.special {
-                *merged.special.entry(*key).or_insert(0) += value;
+                let slot = merged.special.entry(*key).or_insert(0);
+                *slot = slot
+                    .checked_add(*value)
+                    .ok_or_else(|| Error::Config("special counter overflow".into()))?;
             }
+            macro_rules! check_stats {
+                ($($field:ident),+ $(,)?) => { $(
+                    merged.stats.$field.checked_add(other.stats.$field)
+                        .ok_or_else(|| Error::Config(concat!("statistics overflow: ", stringify!($field)).into()))?;
+                )+ };
+            }
+            check_stats!(
+                total_records,
+                total_units,
+                assigned,
+                rounding_loss_upper_bound,
+                no_feature,
+                ambiguous,
+                too_low_qual,
+                not_aligned,
+                alignment_not_unique,
+                secondary,
+                filtered,
+                singleton,
+                read_type,
+                chimera,
+                fragment_length,
+                duplicate,
+                overlap_length,
+                multimapping,
+                missing_nh,
+                observed_multimapping,
+                unknown_chromosome
+            );
             merged.stats.merge(&other.stats);
         }
-        merged
+        Ok(merged)
     }
 
     /// Total assigned units in fixed-point scale (1.0 == `SCALE`).
@@ -176,6 +230,21 @@ mod tests {
     use super::*;
     use crate::counting::{Assignment, AssignmentStatus, SCALE};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn checked_merge_rejects_mismatched_axes_and_overflow() {
+        assert!(
+            Counter::try_merge_thread_counters(vec![Counter::new(1), Counter::new(2)]).is_err()
+        );
+        let mut malformed = Counter::new(2);
+        malformed.integer.pop();
+        assert!(Counter::try_merge_thread_counters(vec![malformed]).is_err());
+        let mut a = Counter::new(1);
+        a.integer[0] = u64::MAX;
+        let mut b = Counter::new(1);
+        b.integer[0] = 1;
+        assert!(Counter::try_merge_thread_counters(vec![a, b]).is_err());
+    }
 
     #[test]
     fn lazy_fractional_counter_allocates_only_when_needed() {

@@ -825,7 +825,7 @@ fn count_units(
     if let Some(error) = producer_error {
         return Err(error);
     }
-    Ok(Counter::merge_thread_counters(worker_counters))
+    Counter::try_merge_thread_counters(worker_counters)
 }
 
 #[derive(Default)]

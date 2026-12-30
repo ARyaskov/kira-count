@@ -126,7 +126,7 @@ with an explicit conflict error. Verified by the integration tests
 Root cause: `src/pairing.rs` name-order streaming assumed all records of
 a QNAME are consecutive; a reappearing QNAME became a second fragment.
 Current behavior: the name-order strategy checks for repeated QNAME groups
-within its memory budget. A repeat or an exhausted validation budget triggers
+using external validation when its set fills. A repeat triggers
 a recount with external grouping for file inputs. Native `count` defaults
 to external grouping for unknown order. The HTSeq-compatible command
 retains `-r name` as its default.

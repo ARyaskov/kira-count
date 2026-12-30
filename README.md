@@ -158,10 +158,9 @@ This command reports throughput on synthetic data generated in memory.
 * **SAM** text and **BAM** (BGZF): grouping is independent of input order. The native
   default, `--order unsorted`, and `--order pos` buffer QNAME groups in memory and
   spill to disk when the grouping budget is exceeded. With `--order name`,
-  contiguous QNAME groups stream and are checked for repeated names within
-  the configured memory budget. For files, a repeat or budget exhaustion
-  causes an automatic recount with external grouping. For stdin, use `--order unsorted`
-  when contiguous grouping and validation capacity cannot be guaranteed. Alignment-unit
+  contiguous groups stream. When the in-memory set fills, validation spills
+  exact names to disk. A genuinely repeated group triggers a retry for a
+  file. Use `--order unsorted` on stdin if groups may recur. Alignment-unit
   counting streams individual records without collating QNAMEs.
 * **GTF/GFF3**: 9-column text, 1-based inclusive, attributes parsed as `key "value";` (GTF)
   or `key=value;` (GFF3). Malformed attribute text is an error, never silently dropped.
@@ -212,7 +211,12 @@ kira-count count --bam a.bam --bam b.bam --annotation genes.gtf --out-format mtx
 See [matrix export](https://github.com/ARyaskov/kira-count/blob/main/docs/MATRIX_EXPORT.md) for sample and barcode axes and
 [workflow examples](https://github.com/ARyaskov/kira-count/blob/main/docs/COUNT_WORKFLOW_EXAMPLES.md) for validated sample identities.
 Use `--multimapping` and `--assignment` to control the two sources of ambiguity
-separately. Missing NH, secondary records and discordant pairs have explicit policies.
+separately. The native CLI defaults to `--missing-nh detect`. An eligible
+secondary hit with incomplete NH evidence rejects the grouped template under
+unique-only counting. Alignment mode sees one record at a time. Use
+`--missing-nh include` for the old permissive behavior, or `error` when the
+producer promises NH. See [aligner interoperability](docs/ALIGNER_PROFILE.md),
+[GFF3 topology](docs/GFF3.md) and [bulk export](docs/MATRIX_EXPORT.md).
 
 ## Validation
 

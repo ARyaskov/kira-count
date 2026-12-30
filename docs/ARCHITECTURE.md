@@ -100,13 +100,17 @@ buffer of up to 64 KiB, computing the existing checksums and fingerprints
 during the read. KREF loading uses the configured working budget for
 resident tables and places overflow in the configured temporary directory.
 
-The counting phase reserves half for encoded collation, one quarter for
+The counting phase reserves half for collation (encoded and estimated decoded sizes), one quarter for
 worker counters and one quarter for live batches. At least one unit and one
 counter must fit in process memory. Decoded groups, the annotation index,
-previous sample columns, reader buffers and allocator overhead are additional.
+previous sample columns in collecting APIs, reader buffers and allocator overhead are additional.
 The budget is applied to individual phases and does not cap process RSS.
 Native and HTSeq CLI paths release the raw annotation rows after index creation.
 The public `run_count` API keeps them for callers needing feature metadata.
+`for_each_count_column` moves each completed counter to a callback. The CLI
+uses it for bulk bundles. A tree of maximum ends over 64-entry blocks prunes
+large candidate ranges. Its storage is included in the KCI counting estimate.
+Simple union queries reuse worker-local CIGAR blocks and candidate IDs.
 
 Full KCI inspection and validation check section payloads with bounded input
 buffers. They stream interval entries, prefix maxima and bins together and
