@@ -75,10 +75,12 @@ impl Counter {
             AssignmentStatus::Assigned | AssignmentStatus::Ambiguous => {
                 for &(fid, weight) in &assignment.contributions {
                     if fid as usize >= self.n_features {
-                        self.stats.warnings.push(format!(
-                            "contribution references feature id {fid} outside 0..{}",
-                            self.n_features
-                        ));
+                        self.stats.warn(|| {
+                            format!(
+                                "contribution references feature id {fid} outside 0..{}",
+                                self.n_features
+                            )
+                        });
                         continue;
                     }
                     if weight == SCALE {

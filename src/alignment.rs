@@ -823,6 +823,7 @@ impl Reader {
             }
             self.seen_paired = true;
         }
+        self.validate_coordinates(&record)?;
         // Supply the occurrence before grouping or dispatch to workers.
         // SOH is outside SAM's printable QNAME alphabet.
         if let Some(ordinal) = self.anonymous_ordinal.as_mut()
@@ -833,6 +834,40 @@ impl Reader {
             record.qname = format!("\x01{ordinal}");
         }
         Ok(Some(record))
+    }
+
+    fn validate_coordinates(&self, record: &AlignmentRecord) -> Result<()> {
+        let Some(start) = record.pos.filter(|_| !SamFlags(record.flag).unmapped()) else {
+            return Ok(());
+        };
+        let span = record.cigar.as_ref().map_or(Ok(0), Cigar::reference_span)?;
+        let end = start.checked_add(span).ok_or_else(|| {
+            Error::InvalidCoordinate(format!(
+                "read `{}`: alignment reference position overflows u64",
+                record.qname
+            ))
+        })?;
+        if let Some(id) = record.ref_id {
+            let circular = self.header.circular_length(id);
+            let known = self
+                .sequences
+                .get(id as usize)
+                .and_then(|identity| identity.length);
+            if let Some(length) = circular.or(known)
+                && (start >= length || (circular.is_none() && end > length))
+            {
+                let topology = if circular.is_some() {
+                    "circular"
+                } else {
+                    "linear"
+                };
+                return Err(Error::InvalidCoordinate(format!(
+                    "read `{}`: alignment range [{start}, {end}) is outside {topology} reference length {length}",
+                    record.qname
+                )));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn distinguish_anonymous_reads(&mut self) {
@@ -1620,12 +1655,12 @@ mod tests {
     use std::io::Cursor;
 
     /// SAM header with two references, mirrored by the BAM binary header.
-    const HEADER_TEXT: &str = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:1000\n@SQ\tSN:chr2\tLN:2000\n";
+    const HEADER_TEXT: &str = "@HD\tVN:1.6\n@SQ\tSN:chr1\tLN:2000\n@SQ\tSN:chr2\tLN:2000\n";
 
     /// Four records: paired mapped, spliced reverse, unmapped, secondary.
     const SAM_TEXT: &str = concat!(
         "@HD\tVN:1.6\n",
-        "@SQ\tSN:chr1\tLN:1000\n",
+        "@SQ\tSN:chr1\tLN:2000\n",
         "@SQ\tSN:chr2\tLN:2000\n",
         "read1\t0\tchr1\t101\t30\t4M\t=\t105\t300\tACGT\tIIII\tNH:i:1\tCB:Z:AAAC-1\tNM:i:3\n",
         "read2\t16\tchr1\t301\t255\t2M1000N2M\tchr2\t201\t-300\tGGTT\t!!!!\tNH:i:2\tUB:Z:ACGT\n",
@@ -1671,7 +1706,7 @@ mod tests {
     /// Serializes the BAM header (magic, text, reference entries with the
     /// NUL byte included in `l_name`, as htslib writes them).
     fn bam_header() -> Vec<u8> {
-        bam_header_for(HEADER_TEXT, &[("chr1", 1000), ("chr2", 2000)])
+        bam_header_for(HEADER_TEXT, &[("chr1", 2000), ("chr2", 2000)])
     }
 
     fn bam_header_for(text: &str, refs: &[(&str, u32)]) -> Vec<u8> {

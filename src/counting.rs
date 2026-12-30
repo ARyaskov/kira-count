@@ -335,9 +335,21 @@ pub struct Stats {
     pub unknown_chromosome: u64,
     /// Non-fatal diagnostics.
     pub warnings: Vec<String>,
+    /// Additional diagnostics beyond the retained examples.
+    pub warnings_omitted: u64,
 }
 
 impl Stats {
+    const MAX_WARNINGS: usize = 16;
+
+    pub(crate) fn warn(&mut self, message: impl FnOnce() -> String) {
+        if self.warnings.len() < Self::MAX_WARNINGS {
+            self.warnings.push(message());
+        } else {
+            self.warnings_omitted = self.warnings_omitted.saturating_add(1);
+        }
+    }
+
     /// Adds another pass's counters into this one (thread merge).
     pub fn merge(&mut self, other: &Stats) {
         for (total, add) in [
@@ -371,7 +383,10 @@ impl Stats {
         self.missing_nh += other.missing_nh;
         self.observed_multimapping += other.observed_multimapping;
         self.unknown_chromosome += other.unknown_chromosome;
-        self.warnings.extend(other.warnings.iter().cloned());
+        for message in &other.warnings {
+            self.warn(|| message.clone());
+        }
+        self.warnings_omitted = self.warnings_omitted.saturating_add(other.warnings_omitted);
     }
 }
 
@@ -786,9 +801,7 @@ pub(crate) fn assign_with_scratch(
             stats.missing_nh += 1;
         }
         if observed_multiple && stats.observed_multimapping == 0 {
-            stats
-                .warnings
-                .push("Secondary alignment observed without complete NH evidence".into());
+            stats.warn(|| "Secondary alignment observed without complete NH evidence".into());
         }
         stats.observed_multimapping += u64::from(observed_multiple);
         if multimapping {
@@ -913,11 +926,13 @@ fn overlap_candidates(
         if let Some(ref_id) = record.ref_id
             && ref_id as usize >= header.ref_names.len()
         {
-            stats.warnings.push(format!(
-                "read `{}`: reference id {ref_id} is outside the header ({} references)",
-                qname,
-                header.ref_names.len()
-            ));
+            stats.warn(|| {
+                format!(
+                    "read `{}`: reference id {ref_id} is outside the header ({} references)",
+                    qname,
+                    header.ref_names.len()
+                )
+            });
         }
         if record.ref_id.is_none() {
             if SamFlags(record.flag).unmapped() {
@@ -946,7 +961,7 @@ fn overlap_candidates(
                     header.circular_length(ref_id),
                     &mut scratch.blocks,
                 ) {
-                    stats.warnings.push(format!("read `{qname}`: {message}"));
+                    stats.warn(|| format!("read `{qname}`: {message}"));
                     continue;
                 }
                 for block in &scratch.blocks {
@@ -994,7 +1009,7 @@ fn overlap_candidates(
                         .extend(blocks)
                 }
                 Ok(_) => {}
-                Err(message) => stats.warnings.push(format!("read `{}`: {message}", qname)),
+                Err(message) => stats.warn(|| format!("read `{}`: {message}", qname)),
             }
         } else if cigar.covered_bases().is_ok_and(|n| n > 0) {
             unannotated_blocks = true;
@@ -1003,9 +1018,7 @@ fn overlap_candidates(
     if unknown_ref {
         stats.unknown_chromosome += 1;
         if stats.unknown_chromosome == 1 {
-            stats
-                .warnings
-                .push("reference name missing from SAM dictionary or annotation".into());
+            stats.warn(|| "reference name missing from SAM dictionary or annotation".into());
         }
     }
     // HTSeq aborts feature lookup for the entire paired unit when any
@@ -1145,7 +1158,7 @@ fn overlap_candidates(
                 // Saturating on overflow keeps a pathological CIGAR from
                 // passing the threshold; real reads never approach u64.
                 Ok(span) => query_span = query_span.saturating_add(span),
-                Err(message) => stats.warnings.push(format!("read `{}`: {message}", qname)),
+                Err(message) => stats.warn(|| format!("read `{}`: {message}", qname)),
             }
         }
     }

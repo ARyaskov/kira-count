@@ -771,7 +771,7 @@ pub(crate) fn for_each_count_column_ready(
                 identity_confirmed: check.warning.is_none(),
             });
             if let Some(reason) = check.warning {
-                counter.stats.warnings.push(reason);
+                counter.stats.warn(|| reason);
             }
         }
         consume(input, &index, counter)?;
@@ -911,9 +911,9 @@ pub(crate) fn count_reader(
     }
     let (read, emitted) = source.record_counts();
     if read != emitted {
-        merged.stats.warnings.push(format!(
-            "pairing read {read} records but placed {emitted} into fragments"
-        ));
+        merged
+            .stats
+            .warn(|| format!("pairing read {read} records but placed {emitted} into fragments"));
     }
     Ok(merged)
 }

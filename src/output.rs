@@ -1243,7 +1243,7 @@ pub(crate) fn sample_qc(name: &str, counter: &Counter) -> serde_json::Value {
         "missing_nh": s.missing_nh, "multimapping": s.multimapping, "secondary": s.secondary,
         "observed_multimapping": s.observed_multimapping, "unknown_chromosome": s.unknown_chromosome,
         "rounding_loss_upper_bound": fmt_fixed(i128::from(s.rounding_loss_upper_bound)),
-        "warnings": s.warnings
+        "warnings": s.warnings, "warnings_omitted": s.warnings_omitted
     })
 }
 
