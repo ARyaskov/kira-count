@@ -416,6 +416,7 @@ impl CountRun {
     pub fn row_entity(&self) -> Option<&str> {
         match (self.annotation_format.as_str(), self.group_by.as_str()) {
             ("gtf" | "gff3" | "kref", "gene_id") => Some("gene"),
+            ("gff3" | "kref", "gene_locus") => Some("gene"),
             ("gtf" | "gff3" | "kref", "transcript_id") => Some("transcript"),
             ("gff3", "ID") => Some(&self.feature_type),
             _ => None,

@@ -939,7 +939,7 @@ fn parse_gff3(
         }
         let ids = if group_by == "Parent" {
             record.parents.clone()
-        } else if matches!(group_by, "gene_id" | "transcript_id") {
+        } else if matches!(group_by, "gene_id" | "gene_locus" | "transcript_id") {
             graph.groups(i, group_by)?
         } else {
             select_group_values(
@@ -1056,7 +1056,12 @@ impl GffGraph<'_> {
     }
 
     fn groups(&self, index: usize, group_by: &str) -> Result<Vec<String>> {
-        let direct = strict_gff3_value(group_by, &self.group_values[index], "GFF3")?;
+        let structural = group_by == "gene_locus";
+        let direct = if structural {
+            None
+        } else {
+            strict_gff3_value(group_by, &self.group_values[index], "GFF3")?
+        };
         let mut visited = BTreeSet::new();
         let mut ids = BTreeSet::new();
         let mut pending = vec![index];
@@ -1067,7 +1072,7 @@ impl GffGraph<'_> {
             let record = &self.records[i];
             let kind = record.feature_type.as_str();
             let is_target = match group_by {
-                "gene_id" => matches!(
+                "gene_id" | "gene_locus" => matches!(
                     kind,
                     "gene"
                         | "pseudogene"
@@ -1090,7 +1095,12 @@ impl GffGraph<'_> {
                 _ => false,
             };
             if is_target {
-                let id = strict_gff3_value(group_by, &self.group_values[i], "GFF3")?
+                let attribute = if structural {
+                    None
+                } else {
+                    strict_gff3_value(group_by, &self.group_values[i], "GFF3")?
+                };
+                let id = attribute
                     .or_else(|| record.attrs.get("ID").map(String::as_str))
                     .ok_or_else(|| Error::Format(format!("GFF3: {kind} ancestor has no ID")))?;
                 ids.insert(id.to_owned());

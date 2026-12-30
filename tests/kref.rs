@@ -642,3 +642,98 @@ fn library_count_exposes_verification_options_and_typed_evidence() {
     );
     assert!(strict.reference_report().strict_dictionary);
 }
+
+#[test]
+fn biological_owner_contract_matches_text_and_indexed_kref() {
+    let root = TestDirectory::new("kref-group-owner");
+    let rows = concat!(
+        "##gff-version 3\n",
+        "x\ts\tgene\t1\t12\t.\t+\t.\tID=gene-locus;gene_id=gene-label\n",
+        "x\ts\tmRNA\t1\t12\t.\t+\t.\tID=tx;Parent=gene-locus\n",
+        "x\ts\texon\t1\t3\t.\t+\t.\tParent=tx\n",
+    );
+    let sam = root.0.join("reads.sam");
+    fs::write(
+        &sam,
+        "@SQ\tSN:x\tLN:12\nr\t0\tx\t1\t60\t3M\t*\t0\t0\tAAA\tIII\n",
+    )
+    .unwrap();
+    let text = root.0.join("genes.gff3");
+    let kref = root.0.join("genes.kref");
+    fs::write(&text, rows).unwrap();
+    let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+    builder
+        .add_annotation(rows.as_bytes(), Format::Gff3)
+        .unwrap();
+    builder.finish(&kref).unwrap();
+
+    for source in [&text, &kref] {
+        for (key, expected) in [
+            ("gene_id", "gene-label\t1\n"),
+            ("gene_locus", "gene-locus\t1\n"),
+            ("transcript_id", "tx\t1\n"),
+        ] {
+            let index = source.with_extension(format!("{key}.kci"));
+            let build = Command::new(env!("CARGO_BIN_EXE_kira-count"))
+                .args(["index", "--group-by", key, "--annotation"])
+                .arg(source)
+                .arg("--output")
+                .arg(&index)
+                .output()
+                .unwrap();
+            assert!(build.status.success(), "{build:?}");
+            for (flag, annotation) in [("--annotation", source), ("--index", &index)] {
+                let count = |policy| {
+                    Command::new(env!("CARGO_BIN_EXE_kira-count"))
+                        .args([
+                            "count",
+                            "--unit",
+                            "alignment",
+                            "--group-by",
+                            key,
+                            "--group-values",
+                            policy,
+                            "--bam",
+                        ])
+                        .arg(&sam)
+                        .arg(flag)
+                        .arg(annotation)
+                        .output()
+                        .unwrap()
+                };
+                let valid = count("strict");
+                assert!(valid.status.success(), "{valid:?}");
+                assert_eq!(valid.stdout, expected.as_bytes());
+                if key == "gene_locus" {
+                    let bundle = annotation.with_extension("bundle");
+                    let run = Command::new(env!("CARGO_BIN_EXE_kira-count"))
+                        .args(["count", "--unit", "alignment", "--group-by", key, "--bam"])
+                        .arg(&sam)
+                        .arg(flag)
+                        .arg(annotation)
+                        .args(["--out-format", "mtx-bundle", "--output"])
+                        .arg(&bundle)
+                        .output()
+                        .unwrap();
+                    assert!(run.status.success(), "{run:?}");
+                    let metadata: serde_json::Value =
+                        serde_json::from_slice(&fs::read(bundle.join("metadata.json")).unwrap())
+                            .unwrap();
+                    assert_eq!(metadata["row_entity"], "gene");
+                    fs::remove_dir_all(bundle).unwrap();
+                }
+                for policy in ["first", "all"] {
+                    let invalid = count(policy);
+                    assert!(!invalid.status.success(), "{invalid:?}");
+                    assert!(invalid.stdout.is_empty());
+                    let error = String::from_utf8_lossy(&invalid.stderr);
+                    assert!(
+                        error.contains("strict group value")
+                            || error.contains("conflicts with the KCI"),
+                        "{error}"
+                    );
+                }
+            }
+        }
+    }
+}
