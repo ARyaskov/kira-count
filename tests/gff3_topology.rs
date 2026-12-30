@@ -437,3 +437,63 @@ fn polycistronic_and_trans_spliced_transcripts_accept_non_containing_gene_parent
     ]);
     assert!(!ok && err.contains("cycle in parent graph"), "{err}");
 }
+
+#[test]
+fn multipart_gff3_parent_sets_ignore_order_and_duplicate_edges() {
+    let tmp = TempDir::new();
+    let sam = tmp.0.join("reads.sam");
+    let gff = tmp.0.join("parts.gff3");
+    let kci = tmp.0.join("parts.kci");
+    let input = concat!(
+        "c\ts\texon\t2\t4\t.\t+\t.\tID=e;Parent=t1,t2\n",
+        "c\ts\texon\t7\t9\t.\t+\t.\tID=e;Parent=t2,t1,t2\n",
+        "c\ts\tmRNA\t2\t5\t.\t+\t.\tID=t1;Parent=g\n",
+        "c\ts\tmRNA\t6\t9\t.\t+\t.\tID=t1;Parent=g\n",
+        "c\ts\tmRNA\t2\t9\t.\t+\t.\tID=t2;Parent=g\n",
+        "c\ts\tgene\t2\t9\t.\t+\t.\tID=g\n",
+    );
+    fs::write(&gff, input).unwrap();
+    fs::write(
+        &sam,
+        "@SQ\tSN:c\tLN:100\na\t0\tc\t3\t60\t1M\t*\t0\t0\tA\t*\nb\t0\tc\t8\t60\t1M\t*\t0\t0\tA\t*\n",
+    )
+    .unwrap();
+    let (ok, _, err) = run(&["index", "--annotation", path(&gff), "--output", path(&kci)]);
+    assert!(ok, "{err}");
+    for (flag, source) in [("--annotation", &gff), ("--index", &kci)] {
+        let (ok, counts, err) = run(&[
+            "count",
+            "--unit",
+            "alignment",
+            "--bam",
+            path(&sam),
+            flag,
+            path(source),
+        ]);
+        assert!(ok, "{err}");
+        assert_eq!(counts, "g\t2\n");
+    }
+    for (modified, expected) in [
+        (
+            input.replace("Parent=t2,t1,t2", "Parent=t2"),
+            "inconsistent records",
+        ),
+        (
+            input.replace("ID=g\n", "ID=g;Parent=e\n"),
+            "cycle in parent graph",
+        ),
+    ] {
+        fs::write(&gff, modified).unwrap();
+        let (ok, out, err) = run(&[
+            "count",
+            "--unit",
+            "alignment",
+            "--bam",
+            path(&sam),
+            "--annotation",
+            path(&gff),
+        ]);
+        assert!(!ok && out.is_empty(), "{out} {err}");
+        assert!(err.contains(expected), "{err}");
+    }
+}

@@ -872,6 +872,8 @@ fn parse_gff3(
                 )));
             }
         }
+        attributes.parents.sort_unstable();
+        attributes.parents.dedup();
         group_values.push(attributes.grouping);
         all.push(FeatureRecord {
             group_id: String::new(),
@@ -926,12 +928,10 @@ fn parse_gff3(
         }
     }
 
-    let graph = GffGraph {
-        records: &all,
-        group_values: &group_values,
-        by_id,
-    };
-    graph.validate()?;
+    let (graph, ordered) = GffGraph::new(&all, &group_values, by_id)?;
+    let owner_groups = matches!(group_by, "gene_id" | "gene_locus" | "transcript_id")
+        .then(|| graph.resolve_owners(feature_type, group_by, &ordered))
+        .transpose()?;
     let mut selected = BTreeMap::new();
     for (i, record) in all.iter().enumerate() {
         if record.feature_type != feature_type {
@@ -939,8 +939,8 @@ fn parse_gff3(
         }
         let ids = if group_by == "Parent" {
             record.parents.clone()
-        } else if matches!(group_by, "gene_id" | "gene_locus" | "transcript_id") {
-            graph.groups(i, group_by)?
+        } else if let Some(owners) = &owner_groups {
+            graph.groups(i, group_by, owners)?
         } else {
             select_group_values(
                 group_by,
@@ -988,14 +988,28 @@ struct GffGraph<'a> {
     records: &'a [FeatureRecord],
     group_values: &'a [Vec<String>],
     by_id: BTreeMap<String, Vec<usize>>,
+    representatives: Vec<usize>,
 }
 
-impl GffGraph<'_> {
-    fn validate(&self) -> Result<()> {
-        for (id, parts) in &self.by_id {
-            let first = &self.records[parts[0]];
+/// Information shared by the physical children of one logical owner path.
+#[derive(Default)]
+struct GffOwners<'a> {
+    labels: BTreeSet<&'a str>,
+    unresolved_parent: Option<&'a str>,
+    dead_end: Option<&'a str>,
+}
+
+impl<'a> GffGraph<'a> {
+    fn new(
+        records: &'a [FeatureRecord],
+        group_values: &'a [Vec<String>],
+        by_id: BTreeMap<String, Vec<usize>>,
+    ) -> Result<(Self, Vec<usize>)> {
+        let mut representatives: Vec<_> = (0..records.len()).collect();
+        for (id, parts) in &by_id {
+            let first = &records[parts[0]];
             for &part in &parts[1..] {
-                let record = &self.records[part];
+                let record = &records[part];
                 if record.feature_type != first.feature_type
                     || record.parents != first.parents
                     || record.chr != first.chr
@@ -1005,43 +1019,39 @@ impl GffGraph<'_> {
                         "GFF3: inconsistent records for ID `{id}`"
                     )));
                 }
+                representatives[part] = parts[0];
             }
         }
-        // Kahn's algorithm detects cycles without recursive descent through
-        // potentially very deep untrusted annotations.
-        let mut incoming = vec![0usize; self.records.len()];
-        let mut edges = vec![Vec::new(); self.records.len()];
-        for (child, record) in self.records.iter().enumerate() {
+        // Validate one part-of edge per logical ID pair. Kahn's algorithm
+        // keeps even deep annotations off the call stack.
+        let mut incoming = vec![0usize; records.len()];
+        let mut edges = vec![Vec::new(); records.len()];
+        let nodes = (0..records.len()).filter(|&i| representatives[i] == i);
+        for child in nodes.clone() {
+            let record = &records[child];
             for parent in &record.parents {
-                if let Some(parts) = self.by_id.get(parent) {
-                    // GFF3 Parent describes a part-of relationship. Distant
-                    // regulatory elements and polycistronic or trans-spliced
-                    // transcripts can extend beyond a parent's interval.
-                    for &part in parts {
-                        let model = &self.records[part];
-                        if model.chr != record.chr
-                            || (model.strand != Strand::Unknown
-                                && record.strand != Strand::Unknown
-                                && model.strand != record.strand)
-                        {
-                            return Err(Error::Format(format!(
-                                "GFF3: conflicting chromosome or strand for parent `{parent}`"
-                            )));
-                        }
-                        edges[part].push(child);
-                        incoming[child] += 1;
+                if let Some(parts) = by_id.get(parent) {
+                    let parent_node = parts[0];
+                    let model = &records[parent_node];
+                    if model.chr != record.chr
+                        || (model.strand != Strand::Unknown
+                            && record.strand != Strand::Unknown
+                            && model.strand != record.strand)
+                    {
+                        return Err(Error::Format(format!(
+                            "GFF3: conflicting chromosome or strand for parent `{parent}`"
+                        )));
                     }
+                    edges[parent_node].push(child);
+                    incoming[child] += 1;
                 }
             }
         }
-        let mut ready: Vec<usize> = incoming
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &n)| (n == 0).then_some(i))
-            .collect();
-        let mut visited = 0;
+        let total = nodes.clone().count();
+        let mut ready: Vec<_> = nodes.filter(|&i| incoming[i] == 0).collect();
+        let mut ordered = Vec::with_capacity(total);
         while let Some(parent) = ready.pop() {
-            visited += 1;
+            ordered.push(parent);
             for &child in &edges[parent] {
                 incoming[child] -= 1;
                 if incoming[child] == 0 {
@@ -1049,89 +1059,162 @@ impl GffGraph<'_> {
                 }
             }
         }
-        if visited != self.records.len() {
+        if ordered.len() != total {
             return Err(Error::Format("GFF3: cycle in parent graph".into()));
         }
-        Ok(())
+        Ok((
+            Self {
+                records,
+                group_values,
+                by_id,
+                representatives,
+            },
+            ordered,
+        ))
     }
 
-    fn groups(&self, index: usize, group_by: &str) -> Result<Vec<String>> {
-        let structural = group_by == "gene_locus";
-        let direct = if structural {
-            None
-        } else {
-            strict_gff3_value(group_by, &self.group_values[index], "GFF3")?
-        };
-        let mut visited = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        let mut pending = vec![index];
-        while let Some(i) = pending.pop() {
-            if !visited.insert(i) {
+    fn resolve_owners(
+        &self,
+        feature_type: &str,
+        group_by: &str,
+        ordered: &[usize],
+    ) -> Result<Vec<Option<GffOwners<'a>>>> {
+        let mut needed = vec![false; self.records.len()];
+        for &node in ordered.iter().rev() {
+            let row = &self.records[node];
+            if !needed[node] && row.feature_type != feature_type {
                 continue;
             }
-            let record = &self.records[i];
-            let kind = record.feature_type.as_str();
-            let is_target = match group_by {
-                "gene_id" | "gene_locus" => matches!(
-                    kind,
-                    "gene"
-                        | "pseudogene"
-                        | "SO:0000704"
-                        | "SO:0000336"
-                        | "ncRNA_gene"
-                        | "protein_coding_gene"
-                ),
-                "transcript_id" => {
-                    matches!(
-                        kind,
-                        "transcript"
-                            | "SO:0000673"
-                            | "primary_transcript"
-                            | "pseudogenic_transcript"
-                            | "SO:0000234"
-                            | "miscRNA"
-                    ) || kind.ends_with("RNA")
-                }
-                _ => false,
-            };
-            if is_target {
-                let attribute = if structural {
-                    None
-                } else {
-                    strict_gff3_value(group_by, &self.group_values[i], "GFF3")?
-                };
-                let id = attribute
-                    .or_else(|| record.attrs.get("ID").map(String::as_str))
-                    .ok_or_else(|| Error::Format(format!("GFF3: {kind} ancestor has no ID")))?;
-                ids.insert(id.to_owned());
-                continue;
-            }
-            if i != index && record.parents.is_empty() {
-                return Err(Error::Format(format!(
-                    "GFF3: missing {group_by} ancestor for {kind}"
-                )));
-            }
-            for parent in &record.parents {
-                match self.by_id.get(parent) {
-                    Some(parts) => pending.extend(parts),
-                    // Keep supporting text subsets with an explicit group and
-                    // omitted parent declarations.
-                    None if direct.is_some() => {}
-                    None => {
-                        return Err(Error::Format(format!("GFF3: unresolved parent `{parent}`")));
+            needed[node] = true;
+            if !gff_owner(row, group_by) {
+                for parent in &row.parents {
+                    if let Some(parts) = self.by_id.get(parent) {
+                        needed[parts[0]] = true;
                     }
                 }
             }
         }
+        let mut resolved: Vec<Option<GffOwners>> = std::iter::repeat_with(|| None)
+            .take(self.records.len())
+            .collect();
+        for &node in ordered.iter().filter(|&&node| needed[node]) {
+            let row = &self.records[node];
+            let mut owners = GffOwners::default();
+            if gff_owner(row, group_by) {
+                let parts = row
+                    .attrs
+                    .get("ID")
+                    .and_then(|id| self.by_id.get(id))
+                    .map_or(std::slice::from_ref(&node), Vec::as_slice);
+                for &part in parts {
+                    let label = self.owner_label(part, group_by)?;
+                    owners.labels.insert(label);
+                }
+            } else {
+                if row.parents.is_empty() {
+                    owners.dead_end = Some(row.feature_type.as_str());
+                }
+                for parent in &row.parents {
+                    let Some(parts) = self.by_id.get(parent) else {
+                        owners.unresolved_parent.get_or_insert(parent);
+                        continue;
+                    };
+                    let from = resolved[parts[0]]
+                        .as_ref()
+                        .expect("parent resolved before child");
+                    owners.labels.extend(from.labels.iter().copied());
+                    owners.unresolved_parent = owners.unresolved_parent.or(from.unresolved_parent);
+                    owners.dead_end = owners.dead_end.or(from.dead_end);
+                }
+            }
+            resolved[node] = Some(owners);
+        }
+        Ok(resolved)
+    }
+
+    fn owner_label(&self, index: usize, group_by: &str) -> Result<&'a str> {
+        let row = &self.records[index];
+        let attribute = if group_by == "gene_locus" {
+            None
+        } else {
+            strict_gff3_value(group_by, &self.group_values[index], "GFF3")?
+        };
+        attribute
+            .or_else(|| row.attrs.get("ID").map(String::as_str))
+            .ok_or_else(|| Error::Format(format!("GFF3: {} ancestor has no ID", row.feature_type)))
+    }
+
+    fn groups(
+        &self,
+        index: usize,
+        group_by: &str,
+        resolved: &[Option<GffOwners<'a>>],
+    ) -> Result<Vec<String>> {
+        let row = &self.records[index];
+        if gff_owner(row, group_by) {
+            return Ok(vec![self.owner_label(index, group_by)?.to_owned()]);
+        }
+        let direct = if group_by == "gene_locus" {
+            None
+        } else {
+            strict_gff3_value(group_by, &self.group_values[index], "GFF3")?
+        };
+        let owners = resolved[self.representatives[index]]
+            .as_ref()
+            .expect("selected node resolved");
+        if !row.parents.is_empty()
+            && let Some(kind) = owners.dead_end
+        {
+            return Err(Error::Format(format!(
+                "GFF3: missing {group_by} ancestor for {kind}"
+            )));
+        }
         if let Some(label) = direct {
-            if !ids.is_empty() && (ids.len() != 1 || !ids.contains(label)) {
+            if !owners.labels.is_empty()
+                && (owners.labels.len() != 1 || !owners.labels.contains(label))
+            {
                 return Err(Error::Format(format!(
-                    "GFF3: feature {group_by} disagrees with its parent graph ({ids:?})"
+                    "GFF3: feature {group_by} disagrees with its parent graph ({:?})",
+                    owners.labels
                 )));
             }
-            ids.insert(label.to_owned());
+            return Ok(vec![label.to_owned()]);
         }
-        Ok(ids.into_iter().collect())
+        if let Some(parent) = owners.unresolved_parent {
+            return Err(Error::Format(format!("GFF3: unresolved parent `{parent}`")));
+        }
+        Ok(owners
+            .labels
+            .iter()
+            .map(|&label| label.to_owned())
+            .collect())
+    }
+}
+
+fn gff_owner(row: &FeatureRecord, group_by: &str) -> bool {
+    let kind = row.feature_type.as_str();
+    match group_by {
+        "gene_id" | "gene_locus" => matches!(
+            kind,
+            "gene"
+                | "pseudogene"
+                | "SO:0000704"
+                | "SO:0000336"
+                | "ncRNA_gene"
+                | "protein_coding_gene"
+        ),
+        "transcript_id" => {
+            matches!(
+                kind,
+                "transcript"
+                    | "SO:0000673"
+                    | "primary_transcript"
+                    | "pseudogenic_transcript"
+                    | "SO:0000234"
+                    | "miscRNA"
+            ) || kind.ends_with("RNA")
+        }
+        _ => false,
     }
 }
 
