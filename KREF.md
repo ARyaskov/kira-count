@@ -3,8 +3,8 @@
 Build with Rust 1.100.1 or later and `cargo build --locked --features kref`
 to use kira-reference 0.1.0 from crates.io. The default features are unchanged.
 
-This checkout uses kira-bam 0.6.4 from `../kira-bam`.
-Cargo needs the sibling checkout even when the optional feature is disabled.
+With `hts` enabled, `kref` also enables KREF support in kira-bam 0.6.4
+for CRAM decoding. Cargo resolves both packages from crates.io.
 
 When counting against a KREF annotation or a KREF-derived KCI, the alignment's
 @SQ lengths and M5 checksums are compared with the shared reference dictionary.

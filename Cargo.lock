@@ -439,6 +439,8 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "kira-bam"
 version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e590c20e82aec7bd8abc29ad83939e05c8f25021fdd2bf451dc9e100d97bb73"
 dependencies = [
  "anyhow",
  "bstr",
