@@ -29,8 +29,8 @@ use crate::output::{
 };
 use crate::pairing::InputOrder;
 use crate::pipeline::{
-    CountOptions, GroupValueRequirement, ReferenceCheckOptions, ReferenceCoverage,
-    annotation_format_name, count_reader, parse_annotation_format,
+    AnnotationPolicy, CountOptions, ExecutionOptions, GroupValueRequirement, ReferenceCheckOptions,
+    ReferenceCoverage, annotation_format_name, count_reader, parse_annotation_format,
 };
 
 pub use crate::pipeline::{CountInput, CountParams, CountRun, run_count};
@@ -347,6 +347,12 @@ struct CountArgs {
     /// Feature type filter
     #[arg(long = "feature", visible_alias = "feature-type", value_name = "TYPE")]
     feature_type: Option<String>,
+    /// Assign features by interval overlap or exact transcript compatibility.
+    #[arg(long, value_enum, default_value_t = AnnotationPolicy::Overlap)]
+    annotation_policy: AnnotationPolicy,
+    /// Count one gene per complete NH/HI group in single-end transcript mode.
+    #[arg(long, conflicts_with_all = ["skip_secondary", "primary_only", "multimapping", "secondary", "missing_nh"])]
+    resolve_gene_hits: bool,
     /// Grouping attribute
     #[arg(long = "group-by", value_name = "ATTR")]
     group_by: Option<String>,
@@ -694,15 +700,19 @@ fn cmd_index(
 }
 
 impl CountArgs {
-    fn count_options(&self) -> CountOptions {
-        CountOptions {
-            reference: ReferenceCheckOptions {
-                verification: self.reference_verification,
-                coverage: self.reference_coverage,
-                strict: self.strict_reference,
+    fn count_options(&self) -> ExecutionOptions {
+        ExecutionOptions {
+            count: CountOptions {
+                reference: ReferenceCheckOptions {
+                    verification: self.reference_verification,
+                    coverage: self.reference_coverage,
+                    strict: self.strict_reference,
+                },
+                group_values: GroupValuePolicy::default(),
+                retain_annotation_records: false,
             },
-            group_values: GroupValuePolicy::default(),
-            retain_annotation_records: false,
+            annotation_policy: self.annotation_policy,
+            resolve_gene_hits: self.resolve_gene_hits,
         }
     }
 }
@@ -1095,9 +1105,12 @@ fn cmd_htseq(
         .fractional();
     let (run, columns) = collect_count_columns(
         &params,
-        &CountOptions {
-            retain_annotation_records: false,
-            ..CountOptions::default()
+        &ExecutionOptions {
+            count: CountOptions {
+                retain_annotation_records: false,
+                ..CountOptions::default()
+            },
+            ..ExecutionOptions::default()
         },
         GroupValueRequirement::Inherit,
         fractional,
@@ -1243,7 +1256,7 @@ fn cmd_featurecounts(
     };
     let (run, columns) = collect_count_columns(
         &params,
-        &CountOptions::default(),
+        &ExecutionOptions::default(),
         GroupValueRequirement::Inherit,
         fractional,
         CohortOrder::Feature,

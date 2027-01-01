@@ -1,0 +1,8 @@
+21	.	exon	8761276	8761335	.	+	.	gene_id "ENSG00000279579"; transcript_id "ENST00000623794";
+21	.	exon	8759077	8759861	.	+	.	gene_id "ENSG00000279579"; transcript_id "ENST00000623794";
+21	.	exon	8761276	8761335	.	+	.	gene_id "ENSG00000279579"; transcript_id "ENST00000624813";
+21	.	exon	9368466	9368775	.	+	.	gene_id "ENSG00000278932"; transcript_id "ENST00000622961";
+21	.	exon	14818843	14824415	.	-	.	gene_id "ENSG00000235609"; transcript_id "ENST00000432230";
+21	.	exon	14823118	14823309	.	-	.	gene_id "ENSG00000281903"; transcript_id "ENST00000630354";
+21	.	exon	44222991	44229044	.	-	.	gene_id "ENSG00000160223"; transcript_id "ENST00000407780";
+21	.	exon	44251127	44251520	.	+	.	gene_id "ENSG00000232010"; transcript_id "ENST00000442785";

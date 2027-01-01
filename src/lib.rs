@@ -26,6 +26,7 @@ pub mod pairing;
 pub mod pipeline;
 pub mod profile;
 pub mod simd;
+pub mod transcript;
 
 /// Crate version, taken from the package manifest at compile time.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

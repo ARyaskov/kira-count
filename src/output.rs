@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::index::FeatureIndex;
 use crate::interval::{Interval, Strand, merge_segments};
 use crate::pipeline::{
-    CountOptions, CountParams, CountRun, GroupValueRequirement, for_each_count_column_ready,
+    CountParams, CountRun, ExecutionOptions, GroupValueRequirement, for_each_count_column_ready,
 };
 
 /// Delimited text table flavor for native output.
@@ -844,7 +844,7 @@ pub(crate) struct CountColumns {
 
 pub(crate) fn collect_count_columns(
     params: &CountParams,
-    options: &CountOptions,
+    options: &ExecutionOptions,
     group: GroupValueRequirement,
     fractional: bool,
     order: CohortOrder,
@@ -1175,7 +1175,7 @@ pub fn write_count_run_bundle(
 pub(crate) fn stream_bulk_bundle(
     dir: &Path,
     params: &crate::pipeline::CountParams,
-    options: &crate::pipeline::CountOptions,
+    options: &ExecutionOptions,
     group: crate::pipeline::GroupValueRequirement,
     fractional: bool,
     spool_limit: Option<u64>,
@@ -1187,10 +1187,12 @@ pub(crate) fn stream_bulk_bundle(
         let mut out = CoordinateSpool::create(&coords, spool_limit)?;
         let mut samples = Vec::with_capacity(params.inputs.len());
         let mut nnz = 0u64;
-        let run = crate::pipeline::for_each_count_column(
+        let run = for_each_count_column_ready(
             params,
             options,
             group,
+            options.count.retain_annotation_records,
+            |_| Ok(()),
             |input, index, counter| {
                 if samples.is_empty() {
                     validate_labels(

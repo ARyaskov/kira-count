@@ -357,6 +357,7 @@ impl ReferenceVerification {
 
 pub(crate) struct AnnotationLoadOptions {
     pub(crate) retain_gtf_attributes: bool,
+    pub(crate) transcript_exons: bool,
     verify: ReferenceVerification,
     #[cfg(feature = "kref")]
     memory_limit: usize,
@@ -377,6 +378,7 @@ impl AnnotationLoadOptions {
         Self {
             verify,
             retain_gtf_attributes: true,
+            transcript_exons: false,
             #[cfg(feature = "kref")]
             memory_limit: _memory_limit,
             #[cfg(feature = "kref")]
@@ -483,14 +485,9 @@ fn parse_annotation(
             options.require_text_verification()?;
             let lines = read_lines(path)?;
             let records = match format {
-                AnnotationFormat::Gtf => parse_gtf(
-                    lines,
-                    feature_type,
-                    group_by,
-                    alias,
-                    policy,
-                    options.retain_gtf_attributes,
-                ),
+                AnnotationFormat::Gtf => {
+                    parse_gtf(lines, feature_type, group_by, alias, policy, &options)
+                }
                 AnnotationFormat::Gff3 => unreachable!("GFF3 handled above"),
                 AnnotationFormat::Saf => parse_saf(lines, alias),
                 AnnotationFormat::Bed3 | AnnotationFormat::Bed6 | AnnotationFormat::Bed12 => {
@@ -751,7 +748,7 @@ fn parse_gtf(
     group_by: &str,
     alias: Option<&AliasMap>,
     policy: GroupValuePolicy,
-    retain_attributes: bool,
+    options: &AnnotationLoadOptions,
 ) -> Result<Vec<FeatureRecord>> {
     let mut resolver = AliasResolver::new(alias);
     let mut records = Vec::new();
@@ -782,9 +779,22 @@ fn parse_gtf(
         .into_iter()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-        let attrs = if retain_attributes {
+        if options.transcript_exons {
+            select_group_values(
+                "transcript_id",
+                groups
+                    .get("transcript_id")
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+                GroupValuePolicy::Strict,
+                &context,
+            )?;
+        }
+        let attrs = if options.retain_gtf_attributes || options.transcript_exons {
             groups
                 .into_iter()
+                .filter(|(key, _)| options.retain_gtf_attributes || key == "transcript_id")
                 .filter_map(|(key, mut values)| values.pop().map(|value| (key, value)))
                 .collect()
         } else {
@@ -1868,7 +1878,10 @@ mod tests {
                 "gene_id",
                 None,
                 GroupValuePolicy::default(),
-                retain,
+                &AnnotationLoadOptions {
+                    retain_gtf_attributes: retain,
+                    ..AnnotationLoadOptions::default()
+                },
             )
         };
         let valid = "a\ts\texon\t1\t5\t.\t+\t.\tgene_id \"id\"; note \"one;two\";\n";

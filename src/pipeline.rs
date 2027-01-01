@@ -24,6 +24,9 @@ use crate::interval::OverlapMode;
 use crate::kci;
 use crate::pairing::{self, InputOrder};
 
+mod transcript;
+use crate::transcript::TranscriptIndex;
+
 pub use crate::annotation::ReferenceVerification;
 
 /// One alignment input for [`run_count`].
@@ -199,6 +202,16 @@ pub struct ReferenceCheckOptions {
     pub strict: bool,
 }
 
+/// Rule used to assign a single-end alignment to one gene.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum AnnotationPolicy {
+    /// Use the configured interval overlap policy.
+    #[default]
+    Overlap,
+    /// Require every aligned block and splice junction to match a transcript.
+    Transcript,
+}
+
 /// Optional counting behavior shared by the library and native CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CountOptions {
@@ -222,6 +235,14 @@ impl Default for CountOptions {
             retain_annotation_records: true,
         }
     }
+}
+
+/// Native CLI options kept separate from the stable public counting options.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ExecutionOptions {
+    pub count: CountOptions,
+    pub annotation_policy: AnnotationPolicy,
+    pub resolve_gene_hits: bool,
 }
 
 /// Select how to interpret repeated grouping attributes for a count.
@@ -542,7 +563,7 @@ impl CountRun {
     pub(crate) fn settings(
         &self,
         params: &CountParams,
-        options: &CountOptions,
+        options: &ExecutionOptions,
     ) -> Result<serde_json::Value> {
         let resolved = params.resolve_counting_config()?;
         let policy = resolved.resolved_policy();
@@ -579,8 +600,8 @@ impl CountRun {
             "nonunique": format!("{:?}", params.nonunique).to_lowercase(),
             "multimapping": format!("{:?}", policy.mapping).to_lowercase(),
             "assignment": format!("{:?}", policy.assignment).to_lowercase(),
-            "reference_coverage": options.reference.coverage.name(), "strict_reference": options.reference.strict,
-            "reference_verification": options.reference.verification.name(),
+            "reference_coverage": options.count.reference.coverage.name(), "strict_reference": options.count.reference.strict,
+            "reference_verification": options.count.reference.verification.name(),
             "threads": params.threads, "memory_limit_bytes": params.memory_limit, "filters": filters
         });
         let mut metadata = self.feature_metadata();
@@ -588,6 +609,10 @@ impl CountRun {
             (metadata.as_object_mut(), fields)
         {
             metadata.extend(fields);
+            if options.annotation_policy == AnnotationPolicy::Transcript {
+                metadata.insert("annotation_policy".into(), "transcript".into());
+                metadata.insert("resolve_gene_hits".into(), options.resolve_gene_hits.into());
+            }
         }
         Ok(metadata)
     }
@@ -697,7 +722,10 @@ pub fn for_each_count_column(
 ) -> Result<CountRun> {
     for_each_count_column_ready(
         params,
-        options,
+        &ExecutionOptions {
+            count: *options,
+            ..ExecutionOptions::default()
+        },
         group_requirement,
         options.retain_annotation_records,
         |_| Ok(()),
@@ -707,7 +735,7 @@ pub fn for_each_count_column(
 
 pub(crate) fn for_each_count_column_ready(
     params: &CountParams,
-    options: &CountOptions,
+    options: &ExecutionOptions,
     group_requirement: GroupValueRequirement,
     retain_gtf_attributes: bool,
     ready: impl FnOnce(&FeatureIndex) -> Result<()>,
@@ -722,8 +750,71 @@ pub(crate) fn for_each_count_column_ready(
             },
         retain_annotation_records,
         ..
-    } = *options;
+    } = options.count;
     let config = params.resolve_counting_config()?;
+    let transcript_assignment = options.annotation_policy == AnnotationPolicy::Transcript;
+    if options.resolve_gene_hits && !transcript_assignment {
+        return Err(Error::Config(
+            "--resolve-gene-hits requires --annotation-policy transcript".into(),
+        ));
+    }
+    if transcript_assignment {
+        let Some(annotation) = &params.annotation else {
+            return Err(Error::Config(
+                "transcript assignment requires a source GTF annotation".into(),
+            ));
+        };
+        let format = match &params.annotation_format {
+            Some(format) => parse_annotation_format(format)?,
+            None => AnnotationFormat::detect(annotation)?,
+        };
+        if format != AnnotationFormat::Gtf
+            || params.feature_type != "exon"
+            || params.group_by != "gene_id"
+        {
+            return Err(Error::Config(
+                "transcript assignment requires GTF exons grouped by gene_id".into(),
+            ));
+        }
+        let f = &config.filters;
+        if params.unit != CountingUnit::Read
+            || params.region.is_some()
+            || params.library_check == LibraryCheck::RequiresPaired
+        {
+            return Err(Error::Config(
+                "transcript assignment requires whole-input single-end --unit read".into(),
+            ));
+        }
+        if params.mode != OverlapMode::Union
+            || params.nonunique != NonUnique::None
+            || f.assignment_policy.is_some()
+            || f.multimapping_policy.is_some()
+            || f.fractional
+            || f.assign_to_all
+            || f.largest_overlap
+            || f.min_overlap_bases != 0
+            || f.min_read_overlap_fraction != 0.0
+            || f.min_feature_overlap_fraction != 0.0
+        {
+            return Err(Error::Config("transcript assignment cannot use overlap thresholds, alternate overlap modes or weighted assignments".into()));
+        }
+        if f.require_proper_pair
+            || f.skip_unmapped_mate
+            || f.min_fragment_len.is_some()
+            || f.max_fragment_len.is_some()
+            || f.exclude_unpaired
+            || f.discordant != crate::counting::DiscordantPolicy::Include
+        {
+            return Err(Error::Config(
+                "transcript assignment cannot use paired-fragment filters".into(),
+            ));
+        }
+        if options.resolve_gene_hits && (f.skip_secondary || f.primary_only) {
+            return Err(Error::Config(
+                "--resolve-gene-hits requires secondary alignments".into(),
+            ));
+        }
+    }
     let LoadedFeatures {
         feature_type,
         group_by,
@@ -741,7 +832,11 @@ pub(crate) fn for_each_count_column_ready(
         verify,
         coverage,
         retain_gtf_attributes,
+        transcript_assignment,
     )?;
+    let transcripts = transcript_assignment
+        .then(|| TranscriptIndex::build(&records))
+        .transpose()?;
     if strict_reference && dictionary.is_none() {
         return Err(Error::Config(
             "--strict-reference requires sequence identities from a KREF annotation or KCI index"
@@ -825,7 +920,21 @@ pub(crate) fn for_each_count_column_ready(
         if let Some(reason) = check.as_ref().and_then(|check| check.warning.as_ref()) {
             progress(params, format!("warning: {reason}"));
         }
-        let mut counter = match count_reader(reader, params, &index, &config, params.order) {
+        let count = |reader, order| {
+            if let Some(transcripts) = &transcripts {
+                transcript::count_transcript_reader(
+                    reader,
+                    params,
+                    &index,
+                    transcripts,
+                    options.resolve_gene_hits,
+                    order,
+                )
+            } else {
+                count_reader(reader, params, &index, &config, order)
+            }
+        };
+        let mut counter = match count(reader, params.order) {
             Ok(counter) => counter,
             // Reopen only when the name validator finds a repeat. Stdin cannot be replayed for external grouping.
             Err(Error::InputOrder(reason)) if input.path != "-" => {
@@ -833,13 +942,7 @@ pub(crate) fn for_each_count_column_ready(
                     params,
                     format!("pairing: {reason}; recounting with complete external QNAME grouping"),
                 );
-                count_reader(
-                    open_input()?.0,
-                    params,
-                    &index,
-                    &config,
-                    InputOrder::Unsorted,
-                )?
+                count(open_input()?.0, InputOrder::Unsorted)?
             }
             Err(Error::InputOrder(reason)) => {
                 return Err(Error::Config(format!(
@@ -1507,6 +1610,7 @@ fn load_features(
     verify: ReferenceVerification,
     coverage: ReferenceCoverage,
     retain_gtf_attributes: bool,
+    transcript_exons: bool,
 ) -> Result<LoadedFeatures> {
     let memory_limit = usize::try_from(params.memory_limit).unwrap_or(usize::MAX);
     if let Some(index_path) = &params.index {
@@ -1592,6 +1696,7 @@ fn load_features(
         AnnotationLoadOptions::new(verify, memory_limit, params.tmp_dir.as_deref())
             .with_reference_order(coverage == ReferenceCoverage::Ordered);
     load_options.retain_gtf_attributes = retain_gtf_attributes;
+    load_options.transcript_exons = transcript_exons;
     let annotation::ParsedAnnotation {
         records,
         dictionary,

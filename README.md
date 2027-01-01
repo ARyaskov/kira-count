@@ -113,6 +113,37 @@ Key `count` options: `--unit alignment|read|fragment`, `--stranded unstranded|fo
 `--skip-supplementary`, `--skip-duplicate`, `--skip-qc-fail`, `--require-proper-pair`,
 `--skip-unmapped-mate`, `--min-fragment-len`, `--max-fragment-len`, `--threads`, `--seed`.
 
+### Transcript-compatible gene counts
+
+With single-end RNA alignments and an exon GTF containing `gene_id` and
+`transcript_id`, use exact transcript geometry for gene assignment.
+
+```sh
+kira-count count --bam sample.bam --annotation genes.gtf --stranded forward \
+    --unit read --annotation-policy transcript --resolve-gene-hits
+```
+
+Each reference-consuming CIGAR block must fit one exon of the same transcript.
+Each splice junction must match two consecutive exon boundaries. A deletion
+consumes reference within a block. Compatible transcripts can share a gene.
+Multiple compatible genes make the read ambiguous. Overlap behavior remains
+the default for native counting and the compatibility commands.
+
+`--resolve-gene-hits` groups records by read name and read group and requires
+one primary, positive NH, and unique HI values covering 1 through NH for
+multiple loci. Missing, inconsistent, or partial sets fail the run. NH=1
+records may omit HI. Supplementary segments are ignored. Missing gene evidence
+at one locus does not veto a gene supported by another locus. The primary
+controls MAPQ, duplicate and QC flag filters. Without this option, transcript
+assignment uses individual primary records and excludes NH>1. Existing
+collation limits apply to complete hit resolution, including for coordinate
+sorted inputs and stdin. This policy counts reads with integer weights.
+The result is independent of cellular barcodes and UMI deduplication.
+
+Rust callers can use `transcript::TranscriptIndex::from_gtf`, `TranscriptScratch`
+and `GeneHits`. Group records by read identity and enforce any molecular tag
+requirements before submitting each record and its gene evidence to `GeneHits`.
+
 ### HTSeq-count-compatible interface
 
 ```sh
