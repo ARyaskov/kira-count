@@ -1,17 +1,13 @@
 # kira-count
 
-`kira-count` is a Rust library and command-line tool for counting reads and
-fragments against genomic annotations. It accepts SAM, BAM and CRAM alignments
-and GTF, GFF3, BED and SAF annotations. The native interface defaults to
-unstranded fragment counting with the union overlap rule.
-
-Use the resulting integer counts for gene-level analyses. Fractional and
-multi-assignment modes change the meaning of each column total. The tool
-does not estimate transcript abundances, call cells or deduplicate UMIs.
+`kira-count` is a CLI and Rust library for gene-level RNA-seq quantification. It
+assigns reads or paired fragments from SAM, BAM or CRAM alignments to features in
+GTF, GFF3, BED or SAF annotations and produces count tables for downstream
+expression analysis.
 
 ## Installation
 
-Rust 1.100.1 or later is required to build from source.
+Install from [crates.io](https://crates.io/crates/kira-count) with Rust 1.100.1 or newer.
 
 ```sh
 cargo install kira-count --locked
@@ -23,6 +19,12 @@ For the Rust library, add `kira-count` to your dependencies and import
 `&CountParams` and returns counts in input order.
 
 ## Scope
+
+The native interface counts unstranded fragments using the union overlap rule by default.
+
+Use the resulting integer counts for gene-level analyses. Fractional and
+multi-assignment modes change the meaning of each column total. The tool
+does not estimate transcript abundances, call cells or deduplicate UMIs.
 
 * Read SAM and BGZF-compressed BAM from files or stdin (`-`). For CRAM,
   use a named input file and the matching reference FASTA.
