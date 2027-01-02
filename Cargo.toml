@@ -1,6 +1,6 @@
 [package]
 name = "kira-count"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
@@ -59,7 +59,7 @@ noodles-bgzf = "=0.55.0"
 noodles-sam = "=0.96.0"
 noodles-core = "=0.21.0"
 noodles-csi = "=0.65.0"
-kira-bam = { version = "=0.6.4", optional = true }
+kira-bam = { version = "=0.6.5", optional = true }
 flate2 = "=1.2.0"
 thiserror = "=2.0.27"
 clap = { version = "=4.6.10", features = ["derive"] }

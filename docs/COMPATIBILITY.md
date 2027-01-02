@@ -1,6 +1,6 @@
 # Compatibility
 
-This document maps `kira-count` 0.2.0 working-tree behavior, feature by feature, against the
+This document maps `kira-count` 0.2.1 working-tree behavior, feature by feature, against the
 reference tools whose documented defaults its profiles mirror.
 
 ## Reproducible differential checks

@@ -240,3 +240,49 @@ fn reference_option_without_hts_has_an_explicit_error() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(feature = "hts")]
+#[test]
+fn pbmc_cram_resolves_complete_star_solo_hits() {
+    let input = std::path::Path::new("tests/fixtures/pbmc_transcript");
+    let dir = std::env::temp_dir().join(format!("kira-pbmc-cram-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::copy(input.join("windows.gtf"), dir.join("genes.gtf")).unwrap();
+    let cram = input.join("windows.cram");
+    // The CRAM reader may create a FASTA index next to the reference.
+    let fasta = dir.join("windows.fa");
+    fs::copy(input.join("windows.fa"), &fasta).unwrap();
+    let verify = |reference: &std::path::Path| {
+        let mut args = vec![
+            "--unit",
+            "read",
+            "--stranded",
+            "forward",
+            "--annotation-policy",
+            "transcript",
+            "--reference",
+            reference.to_str().unwrap(),
+        ];
+        let filtered = count(&dir, &cram, &args);
+        assert!(filtered.status.success(), "{filtered:?}");
+        assert_eq!(filtered.stdout, b"ENSG00000160223\t0\nENSG00000232010\t0\n");
+
+        args.push("--resolve-gene-hits");
+        let resolved = count(&dir, &cram, &args);
+        assert!(resolved.status.success(), "{resolved:?}");
+        assert_eq!(resolved.stdout, b"ENSG00000160223\t1\nENSG00000232010\t1\n");
+    };
+    verify(&fasta);
+    #[cfg(feature = "kref")]
+    {
+        use kira_reference::{BuildOptions, ReferenceBuilder};
+        let kref = dir.join("windows.kref");
+        let mut builder = ReferenceBuilder::new(BuildOptions::default()).unwrap();
+        builder
+            .add_fasta(Cursor::new(fs::read(fasta).unwrap()))
+            .unwrap();
+        builder.finish(&kref).unwrap();
+        verify(&kref);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
